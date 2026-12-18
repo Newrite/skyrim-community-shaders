@@ -44,7 +44,96 @@ bool GrassOptimizations::EnsureCullBucketCapacity(uint32_t slots)
 	return true;
 }
 
-bool GrassOptimizations::UploadCullBucketConstants(ID3D11DeviceContext* ctx)
+void GrassOptimizations::ConfigureAdaptiveLod(const GrassBucket& bucket, const CullParamsCB& params, CullBucketEntry& entry, AdaptiveLodSample& sample)
+{
+	entry.adaptiveMidPx = params.midLODPixelSize;
+	entry.adaptiveFarPx = params.farLODPixelSize;
+	entry.adaptiveBandPx = params.meshLODBandPx;
+
+	const auto& key = bucket.drawResources.key;
+	const auto* mid = bucket.lodMeshes[0];
+	if (!sample.screenHeight || !key.mesh || key.draw.pbrMaterial || !mid || !std::isfinite(params.midLODPixelSize) ||
+		!std::isfinite(params.farLODPixelSize) || !std::isfinite(params.meshLODBandPx))
+		return;
+
+	struct Profile
+	{
+		const char* stem;
+		const char* texture;
+		uint32_t fullTriangles;
+		AdaptiveLodClass type;
+		float balancedMid, balancedFar;
+		float performanceMid, performanceFar;
+	};
+	// These source stems and materials were identified in the Late captures.
+	// Unknown assets retain the configured thresholds even when they are expensive.
+	static constexpr Profile profiles[] = {
+		{ "complexgrassdrj11", "textures\\landscape\\grass\\complexgrasshybriddrj_skinny.dds", 162, AdaptiveLodClass::Hybrid, 26, 12, 40, 18 },
+		{ "complexgrassdrj11_tall", "textures\\landscape\\grass\\complexgrasshybriddrj_skinny.dds", 162, AdaptiveLodClass::TallHybrid, 22, 10, 32, 14 },
+		{ "complexgrassdrj11_y_tall", "textures\\landscape\\grass\\complexgrasshybridydrj_skinny.dds", 162, AdaptiveLodClass::TallHybrid, 22, 10, 32, 14 },
+		{ "complexgrasssndrj10", "textures\\landscape\\grass\\complexgrasshybridsndrj_skinny.dds", 137, AdaptiveLodClass::SnowHybrid, 20, 10, 28, 14 }
+	};
+	const auto* texture = bucket.drawResources.diffuseTexture->name.c_str();
+	const auto profile = std::ranges::find_if(profiles, [&](const auto& candidate) {
+		return key.triCount == candidate.fullTriangles && _stricmp(key.mesh->stem.c_str(), candidate.stem) == 0 &&
+		       _stricmp(texture, candidate.texture) == 0;
+	});
+	if (profile == std::end(profiles))
+		return;
+
+	// A loose replacement may keep the same stem while changing its silhouette.
+	// Protect meshes whose bounds or signed canopy no longer resemble the source.
+	const float baseCanopy = entry.cull.canopyHeights[0];
+	const float baseExtent = key.draw.modelRadius + std::hypot(key.draw.boundCenter[0], key.draw.boundCenter[1], key.draw.boundCenter[2]);
+	const auto comparable = [&](const GrassMeshLibrary::LODMesh& lod) {
+		const float canopyRatio = lod.canopyHeight / baseCanopy;
+		const float extentRatio = lod.boundExtent / baseExtent;
+		return canopyRatio >= 0.67f && canopyRatio <= 1.5f && extentRatio >= 0.7f && extentRatio <= 1.35f;
+	};
+	if (!comparable(*mid))
+		return;
+
+	// Require useful index savings before moving a transition. The larger gain
+	// is reached gradually and capped at the captured class's pixel limits.
+	const auto gain = [](uint32_t reference, uint32_t candidate) {
+		return std::clamp((0.8f - static_cast<float>(candidate) / static_cast<float>(reference)) / 0.25f, 0.0f, 1.0f);
+	};
+	const bool performance = sample.mode == AdaptiveLodMode::Performance;
+	const float pixelScale = sample.screenHeight / kAdaptiveReferenceHeight;
+	const float midPx = performance ? profile->performanceMid : profile->balancedMid;
+	const float farPx = performance ? profile->performanceFar : profile->balancedFar;
+	const auto threshold = [pixelScale](float baseline, float reference, float saving) {
+		if (saving <= 0.0f || reference <= baseline)
+			return baseline;
+		return std::max(baseline, std::lerp(baseline, reference, saving) * pixelScale);
+	};
+	entry.adaptiveMidPx = threshold(params.midLODPixelSize, midPx, gain(key.triCount * 3, mid->indexCount));
+	if (const auto* farMesh = bucket.lodMeshes[1]; farMesh && comparable(*farMesh)) {
+		const float proposal = threshold(params.farLODPixelSize, farPx, gain(mid->indexCount, farMesh->indexCount));
+		entry.adaptiveFarPx = std::min(proposal, entry.adaptiveMidPx);
+	}
+
+	if (entry.adaptiveMidPx == params.midLODPixelSize && entry.adaptiveFarPx == params.farLODPixelSize)
+		return;
+
+	// A world-position seed staggers neighbouring instances during a camera
+	// move. Keep the two transition bands apart when there is room.
+	const float midShift = entry.adaptiveMidPx - params.midLODPixelSize;
+	const float farShift = entry.adaptiveFarPx - params.farLODPixelSize;
+	float bandPx = std::min((performance ? 7.0f : 5.0f) * pixelScale, entry.adaptiveMidPx - entry.adaptiveFarPx);
+	// Widening must not move either edge of a changed band's transition
+	// toward the camera far enough to restore a more expensive mesh.
+	if (midShift > 0.0f)
+		bandPx = std::min(bandPx, params.meshLODBandPx + 2.0f * midShift);
+	if (farShift > 0.0f)
+		bandPx = std::min(bandPx, params.meshLODBandPx + 2.0f * farShift);
+	entry.adaptiveBandPx = std::max(params.meshLODBandPx, bandPx);
+	const size_t type = static_cast<size_t>(profile->type);
+	++sample.adjustedBuckets[type];
+	sample.adjustedGroups[type] += bucket.groupCount;
+}
+
+bool GrassOptimizations::UploadCullBucketConstants(ID3D11DeviceContext* ctx, const CullParamsCB& params, AdaptiveLodSample& adaptive)
 {
 	if (!EnsureCullBucketCapacity((uint32_t)visibleBuckets.size()))
 		return false;
@@ -140,7 +229,13 @@ bool GrassOptimizations::UploadCullBucketConstants(ID3D11DeviceContext* ctx)
 		};
 
 		data.cull = cull;
-		cullEntries.push_back({ .cull = cull });
+		CullBucketEntry entry{ .cull = cull };
+		if (adaptive.mode != AdaptiveLodMode::Off) {
+			++adaptive.buckets;
+			adaptive.groups += bucket->groupCount;
+			ConfigureAdaptiveLod(*bucket, params, entry, adaptive);
+		}
+		cullEntries.push_back(entry);
 		++slot;
 	}
 

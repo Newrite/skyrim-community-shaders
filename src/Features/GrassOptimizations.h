@@ -1,5 +1,8 @@
 #pragma once
 
+#include <chrono>
+#include <mutex>
+
 #include <d3d11_1.h>
 
 #include "Buffer.h"
@@ -84,9 +87,46 @@ public:
 	/** @brief Sets up the native or optimized path and reports which path owns the pass. */
 	GrassPassSetup SetupGrassPass(RE::BSShader* shader, RE::BSRenderPass* pass);
 
+	/** @brief Controls the session-only adaptive LOD trial and reports submitted compute work. */
+	json Control(const json& args);
+
 private:
 	/** @brief Lazily compiles the culling shader. */
 	ID3D11ComputeShader* GetCullCS();
+	ID3D11ComputeShader* GetAdaptiveCullCS();
+
+	enum class AdaptiveLodMode
+	{
+		Off,
+		Balanced,
+		Performance
+	};
+
+	enum class AdaptiveLodClass : uint32_t
+	{
+		Hybrid,
+		TallHybrid,
+		SnowHybrid,
+		Count
+	};
+
+	struct AdaptiveLodSample
+	{
+		AdaptiveLodMode mode = AdaptiveLodMode::Off;
+		uint64_t revision = 0;
+		uint32_t frame = 0;
+		uint32_t buckets = 0;
+		uint32_t groups = 0;
+		std::array<uint32_t, static_cast<size_t>(AdaptiveLodClass::Count)> adjustedBuckets{};
+		std::array<uint32_t, static_cast<size_t>(AdaptiveLodClass::Count)> adjustedGroups{};
+		float screenHeight = 0.0f;
+		const char* reason = "pending";
+	};
+
+	inline static constexpr float kAdaptiveReferenceHeight = 1440.0f;
+	AdaptiveLodSample BeginAdaptiveLodSample(float screenHeight);
+	bool IsAdaptiveLodCurrent(const AdaptiveLodSample& sample);
+	void PublishAdaptiveLodSample(const AdaptiveLodSample& sample, const char* reason);
 
 	struct alignas(16) CullParamsCB
 	{
@@ -182,11 +222,15 @@ private:
 	struct alignas(16) CullBucketEntry
 	{
 		CullBucketCB cull;
-		uint32_t pad0[2]{};
+		float adaptiveMidPx = 0.0f;
+		float adaptiveFarPx = 0.0f;
 		uint32_t dispatchStart = 0;
-		uint32_t pad1 = 0;
+		float adaptiveBandPx = 0.0f;
 	};
-	static_assert(sizeof(CullBucketEntry) == 112 && offsetof(CullBucketEntry, dispatchStart) == 104);
+	static_assert(sizeof(CullBucketEntry) == 112 && offsetof(CullBucketEntry, adaptiveMidPx) == 96 &&
+				  offsetof(CullBucketEntry, adaptiveFarPx) == 100 && offsetof(CullBucketEntry, dispatchStart) == 104 &&
+				  offsetof(CullBucketEntry, adaptiveBandPx) == 108);
+	static void ConfigureAdaptiveLod(const GrassBucket& bucket, const CullParamsCB& params, CullBucketEntry& entry, AdaptiveLodSample& sample);
 
 	/** @brief Sizes the cull dispatch over every CullBucketEntry, matching DispatchParams in GrassCullingCS. */
 	struct alignas(16) CullDispatchCB
@@ -310,6 +354,7 @@ private:
 	{
 		RE::NiPoint3 eyePosition;
 		DirectX::SimpleMath::Matrix viewProj;  // PerFrame layout
+		bool perFrameProjection = false;
 	};
 
 	/** @brief Uploads admitted data and culls grass once per frame using the validated main camera. */
@@ -356,10 +401,10 @@ private:
 	static bool IsMainCameraPerFrame(const RE::NiPoint3& eyePosition);
 
 	/** @brief Uploads resources, builds Hi-Z, and dispatches grass culling. */
-	void UploadCullState(ID3D11DeviceContext* ctx, CullParamsCB& params);
+	void UploadCullState(ID3D11DeviceContext* ctx, CullParamsCB& params, float screenHeight, bool perspective);
 
 	/** @brief Fills every visible bucket's slot of the per-bucket constant buffer with one map. */
-	bool UploadCullBucketConstants(ID3D11DeviceContext* ctx);
+	bool UploadCullBucketConstants(ID3D11DeviceContext* ctx, const CullParamsCB& params, AdaptiveLodSample& adaptive);
 
 	/** @brief Uploads this frame's visible slice ranges, growing the table when needed. */
 	bool UploadSliceTable(ID3D11DeviceContext* ctx);
@@ -402,8 +447,16 @@ private:
 	winrt::com_ptr<ID3D11DeviceContext1> ctx1;
 
 	winrt::com_ptr<ID3D11ComputeShader> cullCS;
+	winrt::com_ptr<ID3D11ComputeShader> adaptiveCullCS;
 	// Cache invalidation permits another compile attempt after a failure.
 	bool cullCSFailed = false;
+	bool adaptiveCullCSFailed = false;
+	std::mutex adaptiveLodMutex;
+	AdaptiveLodMode adaptiveLodMode = AdaptiveLodMode::Off;
+	std::chrono::steady_clock::time_point adaptiveLodExpires{};
+	uint64_t adaptiveLodRevision = 0;
+	uint64_t adaptiveLodDispatches = 0;
+	AdaptiveLodSample adaptiveLodLastSample;
 	// Startup capability decision for replacing engine grass draws.
 	std::atomic<bool> ownsGrass{ false };
 

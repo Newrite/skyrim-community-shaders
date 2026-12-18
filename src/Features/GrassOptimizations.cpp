@@ -274,7 +274,119 @@ void GrassOptimizations::ClearShaderCache()
 {
 	cullCS = nullptr;
 	cullCSFailed = false;
+	adaptiveCullCS = nullptr;
+	adaptiveCullCSFailed = false;
 	bucketStore.meshLibrary.ClearShaderCache();
+}
+
+json GrassOptimizations::Control(const json& args)
+{
+	using namespace std::chrono;
+	if (!args.is_object() || (args.contains("action") && !args["action"].is_string()))
+		return { { "ok", false }, { "error", "Expected an action string" } };
+	const auto action = args.value("action", "status");
+	const auto now = steady_clock::now();
+	std::lock_guard lock(adaptiveLodMutex);
+	if (action == "set") {
+		if (!args.contains("mode") || !args["mode"].is_string())
+			return { { "ok", false }, { "error", "Expected mode off, balanced or performance" } };
+		const auto& mode = args["mode"].get_ref<const std::string&>();
+		AdaptiveLodMode next;
+		if (mode == "off")
+			next = AdaptiveLodMode::Off;
+		else if (mode == "balanced")
+			next = AdaptiveLodMode::Balanced;
+		else if (mode == "performance")
+			next = AdaptiveLodMode::Performance;
+		else
+			return { { "ok", false }, { "error", "Expected mode off, balanced or performance" } };
+		if (args.contains("seconds") && (!args["seconds"].is_number_integer() || args["seconds"] < 30 || args["seconds"] > 120))
+			return { { "ok", false }, { "error", "seconds must be an integer from 30 to 120" } };
+		adaptiveLodMode = next;
+		adaptiveLodExpires = now + seconds(args.value("seconds", 60));
+		++adaptiveLodRevision;
+		adaptiveLodDispatches = 0;
+		adaptiveLodLastSample = {};
+	} else if (action != "status") {
+		return { { "ok", false }, { "error", "Expected action status or set" } };
+	}
+
+	const auto name = [](AdaptiveLodMode mode) {
+		if (mode == AdaptiveLodMode::Balanced)
+			return "balanced";
+		if (mode == AdaptiveLodMode::Performance)
+			return "performance";
+		return "off";
+	};
+	const auto& sample = adaptiveLodLastSample;
+	const bool expired = adaptiveLodMode != AdaptiveLodMode::Off && now >= adaptiveLodExpires;
+	const bool requested = adaptiveLodMode != AdaptiveLodMode::Off && !expired;
+	const bool current = requested && sample.revision == adaptiveLodRevision;
+	const bool available = OwnsGrass();
+	const bool active = current && available && std::string_view(sample.reason) == "dispatched";
+	const char* reason = current ? sample.reason : "pending";
+	if (requested && !available)
+		reason = "grass_unavailable";
+	else if (!requested)
+		reason = expired ? "expired" : "off";
+	const auto classCounts = [&](const auto& counts) -> json {
+		return {
+			{ "hybrid", active ? counts[0] : 0u },
+			{ "tallHybrid", active ? counts[1] : 0u },
+			{ "snowHybrid", active ? counts[2] : 0u }
+		};
+	};
+	return {
+		{ "ok", true },
+		{ "requestedMode", name(adaptiveLodMode) },
+		{ "appliedMode", name(active ? sample.mode : AdaptiveLodMode::Off) },
+		{ "active", active },
+		{ "reason", reason },
+		{ "revision", adaptiveLodRevision },
+		{ "remainingMs", requested ? duration_cast<milliseconds>(adaptiveLodExpires - now).count() : 0 },
+		{ "dispatches", adaptiveLodDispatches },
+		{ "dispatchFrame", active ? json(sample.frame) : json(nullptr) },
+		{ "buckets", current ? sample.buckets : 0 },
+		{ "groups", current ? sample.groups : 0 },
+		{ "adjustedBuckets", classCounts(sample.adjustedBuckets) },
+		{ "adjustedGroups", classCounts(sample.adjustedGroups) },
+		{ "screenHeight", current ? sample.screenHeight : 0.0f },
+		{ "referenceHeight", kAdaptiveReferenceHeight }
+	};
+}
+
+GrassOptimizations::AdaptiveLodSample GrassOptimizations::BeginAdaptiveLodSample(float screenHeight)
+{
+	std::lock_guard lock(adaptiveLodMutex);
+	AdaptiveLodSample sample;
+	if (adaptiveLodMode != AdaptiveLodMode::Off && std::chrono::steady_clock::now() < adaptiveLodExpires) {
+		sample.mode = adaptiveLodMode;
+		sample.revision = adaptiveLodRevision;
+		sample.frame = globals::state->frameCount;
+		sample.screenHeight = screenHeight;
+	}
+	return sample;
+}
+
+bool GrassOptimizations::IsAdaptiveLodCurrent(const AdaptiveLodSample& sample)
+{
+	std::lock_guard lock(adaptiveLodMutex);
+	return sample.revision == adaptiveLodRevision && std::chrono::steady_clock::now() < adaptiveLodExpires;
+}
+
+void GrassOptimizations::PublishAdaptiveLodSample(const AdaptiveLodSample& sample, const char* reason)
+{
+	if (sample.mode == AdaptiveLodMode::Off)
+		return;
+
+	std::lock_guard lock(adaptiveLodMutex);
+	if (sample.revision != adaptiveLodRevision || std::chrono::steady_clock::now() >= adaptiveLodExpires)
+		return;
+
+	adaptiveLodLastSample = sample;
+	adaptiveLodLastSample.reason = reason;
+	if (std::string_view(reason) == "dispatched")
+		++adaptiveLodDispatches;
 }
 
 RE::NiDirectionalLight* GrassOptimizations::GetSunLight()
@@ -677,7 +789,7 @@ void GrassOptimizations::Hooks::BSGrassShader_SetupGeometry::thunk(RE::BSShader*
 			const auto& frameBuffer = globals::game::frameBufferCached;
 			const auto& posAdjust = frameBuffer.GetCameraPosAdjust();
 
-			self.UpdateGrass(cam, { { posAdjust.x, posAdjust.y, posAdjust.z }, frameBuffer.GetCameraViewProj() });
+			self.UpdateGrass(cam, { { posAdjust.x, posAdjust.y, posAdjust.z }, frameBuffer.GetCameraViewProj(), true });
 			self.lastFrame = frame;
 		} else if (worldEye && frame - self.mainCameraFrame > 2) {
 			if (const auto* view = worldCamera->GetViewData()) {

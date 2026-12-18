@@ -77,10 +77,19 @@ struct CullBucket
 	float3 CanopyHeights;
 	// Lowest alpha threshold among depth-writing draws.
 	float AlphaTestRef;
+#if defined(GRASS_ADAPTIVE_LOD)
+	float AdaptiveMidPx;
+	float AdaptiveFarPx;
+#else
 	uint2 _entryPad0;
+#endif
 	// Buckets are sorted by DispatchStart for lookup.
 	uint DispatchStart;
+#if defined(GRASS_ADAPTIVE_LOD)
+	float AdaptiveBandPx;
+#else
 	uint _entryPad1;
+#endif
 };
 StructuredBuffer<CullBucket> Buckets : register(t4);
 
@@ -240,6 +249,16 @@ uint CullInstance(uint idx, GrassInstance::CullGroup group, out float2 wind, out
 	const uint2 rand = Random::pcg2d(asuint(world.xy) ^ asuint(world.z));
 
 	const float h = RandFloat(rand.y);
+#if defined(GRASS_ADAPTIVE_LOD)
+	uint tier = 0;
+	// Protect either tier that still uses its configured threshold.
+	const float midBand = Bucket.AdaptiveMidPx > MidLODPixelSize ? Bucket.AdaptiveBandPx : MeshLODBandPx;
+	const float farBand = Bucket.AdaptiveFarPx > FarLODPixelSize ? Bucket.AdaptiveBandPx : MeshLODBandPx;
+	if (Bucket.MidLODEnabled > 0.5 && h < saturate((Bucket.AdaptiveMidPx + midBand * 0.5 - projPx) * (1.0 / max(midBand, 1e-4))))
+		tier = 1;
+	if (Bucket.FarLODEnabled > 0.5 && h < saturate((Bucket.AdaptiveFarPx + farBand * 0.5 - projPx) * (1.0 / max(farBand, 1e-4))))
+		tier = 2;
+#else
 	const float halfBand = MeshLODBandPx * 0.5;
 	const float bandRcp = 1.0 / max(MeshLODBandPx, 1e-4);
 
@@ -248,6 +267,7 @@ uint CullInstance(uint idx, GrassInstance::CullGroup group, out float2 wind, out
 		tier = 1;
 	if (Bucket.FarLODEnabled > 0.5 && h < saturate((FarLODPixelSize + halfBand - projPx) * bandRcp))
 		tier = 2;
+#endif
 
 	const float meshCost = tier == 1 ? Bucket.MidLODMeshCost : (tier == 2 ? Bucket.FarLODMeshCost : Bucket.MinPixelScale);
 	const float costRamp = saturate((dist - CostBiasStartDist) / max(CostBiasStartDist, 1e-4));

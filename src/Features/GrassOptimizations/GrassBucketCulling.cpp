@@ -121,7 +121,7 @@ void GrassOptimizations::CullGrass(const RE::NiCamera* camera, const CullView& v
 
 	globals::profiler->EndPass();
 
-	UploadCullState(ctx, params);
+	UploadCullState(ctx, params, static_cast<float>(screenHeight), view.perFrameProjection && !viewFrustum.bOrtho);
 }
 
 ID3D11ComputeShader* GrassOptimizations::GetCullCS()
@@ -135,6 +135,18 @@ ID3D11ComputeShader* GrassOptimizations::GetCullCS()
 	}
 
 	return cullCS.get();
+}
+
+ID3D11ComputeShader* GrassOptimizations::GetAdaptiveCullCS()
+{
+	if (!adaptiveCullCS && !adaptiveCullCSFailed) {
+		adaptiveCullCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(
+			L"Data\\Shaders\\GrassOptimizations\\GrassCullingCS.hlsl", { { "GRASS_ADAPTIVE_LOD", "1" } }, "cs_5_0")));
+		adaptiveCullCSFailed = !adaptiveCullCS;
+		if (adaptiveCullCSFailed)
+			logger::warn("[GRASS OPTIMIZATIONS] adaptive cull shader unavailable; using configured LOD thresholds");
+	}
+	return adaptiveCullCS.get();
 }
 
 bool GrassOptimizations::DispatchCull(ID3D11DeviceContext* ctx)
@@ -596,12 +608,19 @@ void GrassOptimizations::DisableOptimizedDraws()
 	visibleBuckets.clear();
 }
 
-void GrassOptimizations::UploadCullState(ID3D11DeviceContext* ctx, CullParamsCB& params)
+void GrassOptimizations::UploadCullState(ID3D11DeviceContext* ctx, CullParamsCB& params, float screenHeight, bool perspective)
 {
+	auto adaptive = BeginAdaptiveLodSample(screenHeight);
 	if (visibleBuckets.empty()) {
 		bucketStore.PrepareCullOutputs({});
+		PublishAdaptiveLodSample(adaptive, "no_visible_buckets");
 		return;
 	}
+
+	const bool useAdaptiveProjection = perspective && std::isfinite(screenHeight) && screenHeight > 0.0f &&
+	                                   std::isfinite(params.projScale) && params.projScale > 0.0f;
+	if (!useAdaptiveProjection)
+		adaptive.screenHeight = 0.0f;
 
 	// End setup before Hi-Z opens its own profiler passes.
 	globals::profiler->BeginPass("GrassOptimizations::CullSetup");
@@ -609,12 +628,16 @@ void GrassOptimizations::UploadCullState(ID3D11DeviceContext* ctx, CullParamsCB&
 	ID3D11ShaderResourceView* nullInstanceView = nullptr;
 	ctx->VSSetShaderResources(2, 1, &nullInstanceView);
 
-	const bool prepared = bucketStore.PrepareCullOutputs(visibleBuckets) && UploadCullBucketConstants(ctx) && UploadSliceTable(ctx);
+	const bool prepared = bucketStore.PrepareCullOutputs(visibleBuckets) && UploadCullBucketConstants(ctx, params, adaptive) && UploadSliceTable(ctx);
 	globals::profiler->EndPass();
 	if (!prepared) {
+		PublishAdaptiveLodSample(adaptive, "cull_upload_failed");
 		DisableOptimizedDraws();
 		return;
 	}
+
+	const bool adjustsBuckets = std::ranges::any_of(adaptive.adjustedBuckets, [](auto count) { return count != 0; });
+	auto* adaptiveShader = adjustsBuckets ? GetAdaptiveCullCS() : nullptr;
 
 	// Hi-Z changes compute bindings, so build it before binding the culling shader.
 	const bool useHiZ = settings.EnableOcclusionCulling && globals::hiZPyramid->Build(globals::d3d::device, ctx);
@@ -626,9 +649,12 @@ void GrassOptimizations::UploadCullState(ID3D11DeviceContext* ctx, CullParamsCB&
 	params.hiZMipCount = (float)globals::hiZPyramid->GetMipCount();
 	cullParamsCB->Update(params);
 
+	if (adaptiveShader && !IsAdaptiveLodCurrent(adaptive))
+		adaptiveShader = nullptr;
+
 	ID3D11Buffer* paramsCB = cullParamsCB->CB();
 	ctx->CSSetConstantBuffers(0, 1, &paramsCB);
-	ctx->CSSetShader(cullCS.get(), nullptr, 0);
+	ctx->CSSetShader(adaptiveShader ? adaptiveShader : cullCS.get(), nullptr, 0);
 
 	const uint32_t argumentCount = (uint32_t)visibleBuckets.size() * kTierCount * kArgsStride / sizeof(uint32_t);
 	cullArguments.assign(argumentCount, 0);
@@ -660,9 +686,15 @@ void GrassOptimizations::UploadCullState(ID3D11DeviceContext* ctx, CullParamsCB&
 	globals::profiler->EndPass();
 
 	if (!dispatched) {
+		PublishAdaptiveLodSample(adaptive, "cull_dispatch_failed");
 		DisableOptimizedDraws();
 		return;
 	}
+
+	const char* reason = useAdaptiveProjection ? "no_eligible_buckets" : "unsupported_projection";
+	if (adjustsBuckets)
+		reason = adaptiveShader ? "dispatched" : "shader_fallback";
+	PublishAdaptiveLodSample(adaptive, reason);
 
 	// Present can destroy buckets, so do not retain their pointers across frames.
 	visibleBuckets.clear();
