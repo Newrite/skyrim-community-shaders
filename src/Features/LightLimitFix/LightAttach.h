@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+
 /**
  * Skips the engine's per-frame attach walk for dynamic lights whose state has not changed.
  *
@@ -9,8 +11,12 @@
  */
 namespace LightAttach
 {
+	// Longest run of frames an unchanged light skips its walk.
+	inline constexpr std::uint32_t RefreshFrames = 60;
+
 	/** @brief True once the gate is installed, which needs a runtime whose per-frame dynamic light call was verified. */
 	[[nodiscard]] bool IsSupported();
+	[[nodiscard]] bool IsDirectCall();
 
 	/** @brief Replaces the per-frame dynamic light enable call so unchanged lights skip their attach walk. */
 	void Install();

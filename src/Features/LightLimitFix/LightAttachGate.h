@@ -11,6 +11,16 @@ namespace LightAttachGate
 	/** @brief Everything that decides what an attach walk produces for one light. */
 	using Signature = std::array<std::uint32_t, 20>;
 
+	enum class Decision
+	{
+		Disabled,
+		FirstVisit,
+		SignatureChanged,
+		Refresh,
+		Reuse,
+		Count
+	};
+
 	/** @brief Remembers each light's state at its last attach walk and decides when the next walk can be skipped. */
 	class Tracker
 	{
@@ -24,19 +34,24 @@ namespace LightAttachGate
 		 */
 		bool ShouldWalk(const void* a_light, const Signature& a_signature, std::uint64_t a_frame, std::uint32_t a_refreshFrames)
 		{
+			return Evaluate(a_light, a_signature, a_frame, a_refreshFrames) != Decision::Reuse;
+		}
+
+		Decision Evaluate(const void* a_light, const Signature& a_signature, std::uint64_t a_frame, std::uint32_t a_refreshFrames)
+		{
 			if (a_refreshFrames == 0)
-				return true;
+				return Decision::Disabled;
 			if (entries.size() >= kMaxTrackedLights)
 				entries.clear();
 			const auto [it, inserted] = entries.try_emplace(a_light);
 			Entry& entry = it->second;
 			if (inserted) {
 				entry.phase = nextPhase++;
-				return true;
+				return Decision::FirstVisit;
 			}
 			if (entry.signature != a_signature)
-				return true;
-			return (a_frame + entry.phase) % a_refreshFrames == 0;
+				return Decision::SignatureChanged;
+			return (a_frame + entry.phase) % a_refreshFrames == 0 ? Decision::Refresh : Decision::Reuse;
 		}
 
 		/** @brief Stores a_light's state after a walk, so the next frame compares against what the walk left behind. */
