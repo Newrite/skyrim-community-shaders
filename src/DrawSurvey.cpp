@@ -3,6 +3,7 @@
 #include "LabShadow.h"
 #include "LabIndirect.h"
 #include "LabPreSubmit.h"
+#include "LabTriangleOrder.h"
 #include "LabInstances.h"
 #include "ShadowLab.h"
 
@@ -249,6 +250,7 @@ namespace DrawSurvey
 				{ "shadow", state.depthStencil == RE::RENDER_TARGETS_DEPTHSTENCIL::kSHADOWMAPS },
 				{ "main", state.depthStencil == RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN }
 			};
+			LabTriangleOrder::Tag(ib.get(), row);
 			if (lodMaterial) {
 				row["lodMaterial"] = std::move(material);
 				row["alphaTestEnabled"] = static_cast<bool>(state.alphaTestEnabled);
@@ -481,7 +483,7 @@ namespace DrawSurvey
 			const auto& s = cap.stats;
 			return {
 				{ "id", sequence }, { "frames", cap.elapsed }, { "detail", cap.details }, { "clipped", cap.clipped },
-				{ "calls", cap.counts }, { "grassRuns", cap.grass.size() },
+				{ "calls", cap.counts }, { "grassRuns", cap.grass.size() }, { "triangleOrder", LabTriangleOrder::Report() },
 				{ "probe", cap.probe }, { "ms", cap.elapsedMs }, { "matched", cap.matched },
 				{ "matchedTriangles", cap.matchedTriangles }, { "omitted", cap.omitted },
 				{ "omittedTriangles", cap.omittedTriangles }, { "cards", cap.cards }, { "cards16", cap.cards16 },

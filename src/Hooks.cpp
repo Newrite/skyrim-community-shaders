@@ -8,6 +8,7 @@
 #include "Deferred.h"
 #include "LabInstances.h"
 #include "LabTransforms.h"
+#include "LabTriangleUpload.h"
 #include "Features/TerrainBlending.h"
 #include "LodBatches.h"
 
@@ -672,9 +673,13 @@ struct ID3D11Device_CreateBuffer
 {
 	static HRESULT STDMETHODCALLTYPE thunk(ID3D11Device* This, const D3D11_BUFFER_DESC* pDesc, const D3D11_SUBRESOURCE_DATA* pInitialData, ID3D11Buffer** ppBuffer)
 	{
-		const HRESULT hr = func(This, pDesc, pInitialData, ppBuffer);
+		LabTriangleOrder::Creation candidate;
+		const auto* data = ppBuffer ? candidate.Prepare(pDesc, pInitialData) : pInitialData;
+		const HRESULT hr = func(This, pDesc, data, ppBuffer);
 		if (FAILED(hr) && ppBuffer)
 			*ppBuffer = nullptr;
+		else if (hr == S_OK && ppBuffer)
+			candidate.Created(*ppBuffer);
 		return hr;
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
@@ -789,7 +794,7 @@ namespace Hooks
 
 			stl::detour_vfunc<23, ID3D11Device_CreateSamplerState>(globals::d3d::device);
 
-			if (RenderDoc::IsLoaded())
+			if (LabTriangleOrder::Install() || RenderDoc::IsLoaded())
 				stl::detour_vfunc<3, ID3D11Device_CreateBuffer>(globals::d3d::device);
 
 			globals::InstallD3DHooks(globals::d3d::context);
