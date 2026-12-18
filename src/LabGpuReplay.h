@@ -1,5 +1,7 @@
 #pragma once
 
+#include "LabPacketStats.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -30,6 +32,7 @@ namespace LabGpuReplay
 		uint64_t cpuTriangles{}, gpuTriangles{};
 		std::optional<double> cpuMs, gpuMs;
 		bool usedDepth{};
+		PacketStats submitted;
 		std::string depthStatus;
 		std::vector<uint32_t> falseRejects;
 	};
@@ -43,7 +46,7 @@ namespace LabGpuReplay
 		uint32_t instances{};
 		uint32_t missedSamples{};
 		uint32_t layout{}, roots{}, spatialRecords{};
-		bool frustumOnly{}, timing{}, prepass{};
+		bool frustumOnly{}, timing{}, prepass{}, paired{};
 		std::string error;
 		std::string depthFile;
 		std::vector<Sample> samples;
@@ -52,7 +55,7 @@ namespace LabGpuReplay
 	/// Queue a bounded diagnostic capture from another thread.
 	bool Arm(std::filesystem::path manifest, std::filesystem::path shader, uint32_t frames = 4,
 		float minimumPixels = 0.0f, bool saveDepth = false, uint32_t layout = 0, bool frustumOnly = false,
-		bool timing = false, bool prepass = false, uint32_t* captureId = nullptr, float boxPadding = -1.f);
+		bool timing = false, bool prepass = false, uint32_t* captureId = nullptr, float boxPadding = -1.f, bool paired = false);
 
 	/// Both endpoints are safe from the control thread. The render thread
 	/// releases all D3D resources on its next Present, even outside the world.

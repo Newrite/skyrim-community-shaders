@@ -870,10 +870,13 @@ namespace
 				constexpr auto shader = R"(Data\SKSE\Plugins\CommunityShaders\LabCulling.hlsl)";
 				const bool saveDepth = args.value("saveDepth", false);
 				uint32_t id{};
+				const bool paired = args.value("paired", false);
+				if (paired && !DrawSurvey::Installed())
+					return { { "error", "Paired replay requires DrawSurvey.enable at startup" } };
 				const auto queued = LabGpuReplay::Arm(manifest, shader, args.value("frames", saveDepth ? 1u : 4u),
 					args.value("minimumPixels", 0.f), saveDepth, args.value("layout", 0u),
 					args.value("frustumOnly", false), args.value("timing", false), args.value("prepass", false), &id,
-					args.value("boxPadding", -1.f));
+					args.value("boxPadding", -1.f), paired);
 				return { { "queued", queued }, { "id", id } };
 			}
 			if (action != "status")
@@ -889,12 +892,15 @@ namespace
 			for (auto& f : report->samples)
 				rows.push_back({ { "frame", f.frame }, { "cpuVisible", f.cpuVisible }, { "gpuVisible", f.gpuVisible },
 					{ "cpuTriangles", f.cpuTriangles }, { "gpuTriangles", f.gpuTriangles },
+					{ "submitted", { { "paired", f.submitted.paired }, { "packets", f.submitted.Count() },
+						{ "full", f.submitted.full }, { "mixed", f.submitted.mixed }, { "empty", f.submitted.empty },
+						{ "original", f.submitted.original }, { "nativeSpan", f.submitted.nativeSpan }, { "compact", f.submitted.compact } } },
 					{ "extraVisible", f.extraVisible }, { "cpuMs", f.cpuMs ? json(*f.cpuMs) : json(nullptr) },
 					{ "gpuMs", f.gpuMs ? json(*f.gpuMs) : json(nullptr) },
 					{ "invalidOutput", f.invalidOutput }, { "usedDepth", f.usedDepth }, { "depthStatus", f.depthStatus }, { "falseRejects", f.falseRejects } });
 			return { { "busy", false }, { "ready", true }, { "requested", report->framesRequested }, { "error", report->error },
 				{ "id", report->id }, { "sceneKey", report->sceneKey },
-				{ "boxPadding", report->boxPadding }, { "boxMembers", report->boxMembers },
+				{ "boxPadding", report->boxPadding }, { "boxMembers", report->boxMembers }, { "paired", report->paired },
 				{ "groups", report->groups }, { "instances", report->instances }, { "missed", report->missedSamples },
 				{ "layout", report->layout }, { "roots", report->roots }, { "spatialRecords", report->spatialRecords },
 				{ "frustumOnly", report->frustumOnly }, { "timing", report->timing }, { "prepass", report->prepass },
@@ -1318,7 +1324,7 @@ namespace DevBenchBridge
 			R"({"description":"Bounded reflection test. 0 observe, 1 allow deferral under four frames, 2 under six, 3 adaptive deferral, 4 predict adaptive deferral with all faces kept.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status"]},"mode":{"type":"integer","minimum":0,"maximum":4},"milliseconds":{"type":"integer","minimum":100,"maximum":15000}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.reflectiontrial", reflectionDesc, &ReflectionsToolHandler, nullptr);
 		static constexpr const char* gpuDesc =
-			R"({"description":"Diagnostic GPU visibility replay. Layouts 0 material packets, 1 flat, 2 spatial BVH. Optional single frame exports depth with projection and viewport.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status","state","cancel"]},"id":{"type":"integer","minimum":1},"frames":{"type":"integer","minimum":1,"maximum":32},"boxPadding":{"type":"number","minimum":-1,"maximum":256},"saveDepth":{"type":"boolean"},"layout":{"type":"integer","minimum":0,"maximum":2},"prepass":{"type":"boolean"},"frustumOnly":{"type":"boolean"},"timing":{"type":"boolean"},"minimumPixels":{"type":"number","minimum":0}},"required":["action"]}})";
+			R"({"description":"Diagnostic GPU visibility replay. Layouts 0 material packets, 1 flat, 2 spatial BVH. Optional single frame exports depth with projection and viewport.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status","state","cancel"]},"id":{"type":"integer","minimum":1},"frames":{"type":"integer","minimum":1,"maximum":32},"paired":{"type":"boolean"},"boxPadding":{"type":"number","minimum":-1,"maximum":256},"saveDepth":{"type":"boolean"},"layout":{"type":"integer","minimum":0,"maximum":2},"prepass":{"type":"boolean"},"frustumOnly":{"type":"boolean"},"timing":{"type":"boolean"},"minimumPixels":{"type":"number","minimum":0}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.gpureplay", gpuDesc, &GpuReplayToolHandler, nullptr);
 
 		static constexpr const char* waterDesc =

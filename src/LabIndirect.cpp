@@ -80,6 +80,7 @@ namespace LabIndirect
 			uint32_t slot = 0;
 			uint32_t indexCount = 0;
 			bool ambiguous = false;
+			uint32_t eligibleDraws = 0;
 		};
 
 		struct Tag
@@ -99,6 +100,7 @@ namespace LabIndirect
 			uint32_t requested = 0;
 			uint64_t id = 0;
 			const char* status = "disabled";
+			bool collectPackets = false;
 		};
 
 		struct ArgumentBuffer
@@ -182,6 +184,48 @@ namespace LabIndirect
 			Util::SetResourceName(arguments.buffer.Get(), "LabIndirect::Packet arguments");
 			return true;
 		}
+	}
+
+	uint64_t BeginPacketAudit() noexcept
+	{
+		std::scoped_lock lock(mutex);
+		if (REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97 || requested.load())
+			return 0;
+		for (auto& metric : metrics)
+			metric.store(0, std::memory_order_relaxed);
+		trial = { Mode::Audit, 120, 120, trial.id + 1, "queued", true };
+		requested.store(true);
+		return trial.id;
+	}
+
+	uint64_t PacketAuditEpoch(uint64_t id) noexcept
+	{
+		std::scoped_lock lock(mutex);
+		return id && trial.collectPackets && trial.id == id && activeMode.load() == Mode::Audit ? CurrentEpoch() : 0;
+	}
+
+	bool SnapshotPacketAudit(uint64_t id, uint64_t frame, std::span<uint32_t> submitted) noexcept
+	{
+		std::scoped_lock lock(mutex);
+		if (!frame || !id || trial.id != id || !trial.collectPackets || activeMode.load() != Mode::Audit ||
+			CurrentEpoch() != frame || sealedEpoch != frame || submitted.empty() || submitted.size() > bySlot.size())
+			return false;
+		for (size_t i = 0; i < bySlot.size(); ++i) {
+			const auto& packet = bySlot[i];
+			if (packet.epoch != frame || !packet.eligibleDraws)
+				continue;
+			if (i >= submitted.size() || packet.ambiguous || packet.eligibleDraws != 1)
+				return false;
+			submitted[i] = packet.indexCount;
+		}
+		return true;
+	}
+
+	void EndPacketAudit(uint64_t id) noexcept
+	{
+		std::scoped_lock lock(mutex);
+		if (id && trial.collectPackets && trial.id == id && requested.load())
+			Stop("complete");
 	}
 
 	void BeginFrame() noexcept
@@ -417,6 +461,8 @@ namespace LabIndirect
 			return false;
 		}
 		Inc(Count::Eligible);
+		if (trial.collectPackets && activeMode.load() == Mode::Audit)
+			++bySlot[expected.slot].eligibleDraws;
 		if (activeMode.load() != Mode::On)
 			return false;
 		if (!ReadyArguments(context)) {

@@ -39,6 +39,13 @@ namespace LabIndirect
 		bool entered_ = false;
 	};
 
+	// Bounded, observation-only companion to the prepass visibility replay.
+	// Snapshot runs at Present, before BeginFrame advances the epoch.
+	uint64_t BeginPacketAudit() noexcept;
+	uint64_t PacketAuditEpoch(uint64_t id) noexcept;
+	bool SnapshotPacketAudit(uint64_t id, uint64_t frame, std::span<uint32_t> submitted) noexcept;
+	void EndPacketAudit(uint64_t id) noexcept;
+
 	bool Busy() noexcept;
 	bool Active() noexcept;
 	bool MayTag() noexcept;

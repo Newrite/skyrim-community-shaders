@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #ifndef LAB_CULLING_STANDALONE
+#include "LabIndirect.h"
 #include <spdlog/spdlog.h>
 #endif
 
@@ -46,6 +47,7 @@ namespace LabGpuReplay
 			bool frustumOnly, timing, prepass;
 			uint32_t id;
 			float boxPadding;
+			uint64_t auditId;
 		};
 
 		struct Slot
@@ -61,6 +63,8 @@ namespace LabGpuReplay
 			uint32_t textureWidth = 0, textureHeight = 0;
 			uint32_t frame = 0;
 			uint32_t age = 0;
+			uint64_t packetEpoch{};
+			std::vector<uint32_t> submitted;
 		};
 
 		struct Capture
@@ -101,6 +105,10 @@ namespace LabGpuReplay
 			std::sort(active->report.samples.begin(), active->report.samples.end(),
 				[](const Sample& a, const Sample& b) { return a.frame < b.frame; });
 			std::scoped_lock lock(mutex);
+#ifndef LAB_CULLING_STANDALONE
+			if (active->request.auditId)
+				LabIndirect::EndPacketAudit(active->request.auditId);
+#endif
 			completed = std::move(active->report);
 			active.reset();
 			early = false;
@@ -168,6 +176,8 @@ namespace LabGpuReplay
 			uint32_t sceneKey = 2166136261u;
 			const auto mix = [&](uint32_t bits) { sceneKey = (sceneKey ^ bits) * 16777619u; };
 			for (const auto& packet : packets) {
+				if (capture.request.auditId && packet.at("index").get<size_t>() != capture.groups.size())
+					throw std::runtime_error("native packet slot differs from manifest order");
 				const auto& leaves = packet.at("members");
 				if (!leaves.is_array() || leaves.empty() || capture.instances.size() + leaves.size() > 100000)
 					throw std::runtime_error("invalid manifest member count");
@@ -232,6 +242,9 @@ namespace LabGpuReplay
 		void Setup(ID3D11Device* device, Capture& capture)
 		{
 			LoadManifest(capture);
+			capture.report.paired = capture.request.auditId != 0;
+			if (capture.report.paired && capture.groups.size() > 4096)
+				throw std::runtime_error("too many groups for packet audit");
 			const auto spatial = capture.request.shader.parent_path() / L"LabSpatial.hlsl";
 			capture.report.layout = capture.request.layout;
 			capture.report.frustumOnly = capture.request.frustumOnly;
@@ -244,6 +257,8 @@ namespace LabGpuReplay
 			capture.report.spatialRecords = capture.culling.SpatialRecords();
 			const auto indices = IndicesBuffer(capture);
 			for (auto& slot : capture.slots) {
+				if (capture.report.paired)
+					slot.submitted.resize(capture.groups.size());
 				const D3D11_QUERY_DESC query{ D3D11_QUERY_EVENT, 0 };
 				Check(device->CreateQuery(&query, &slot.ready), "create readback event");
 				Util::SetResourceName(slot.ready.Get(), "LabGpuReplay::Readback event");
@@ -472,6 +487,8 @@ namespace LabGpuReplay
 			}
 			sample.usedDepth = !depth.empty();
 			sample.depthStatus = slot.depthStatus;
+			sample.submitted.paired = capture.report.paired;
+			PacketRange packet;
 			for (UINT i = 0; i < capture.instances.size(); ++i) {
 				const auto& draw = capture.draws[i];
 				const auto& gpu = args[i];
@@ -490,6 +507,16 @@ namespace LabGpuReplay
 					sample.gpuTriangles += draw.indexCount / 3;
 				if (leafVisible && !gpuVisible)
 					sample.falseRejects.push_back(i);
+				if (capture.report.paired) {
+					const auto group = capture.instances[i].group;
+					if (slot.submitted[group] && !packet.Add(draw.startIndex, draw.indexCount, gpuVisible))
+						throw std::runtime_error("invalid packet member ranges");
+					if (i + 1 == capture.instances.size() || capture.instances[i+1].group != group) {
+						if (!packet.Finish(slot.submitted[group], sample.submitted))
+							throw std::runtime_error("observed draw differs from full packet");
+						packet = {};
+					}
+				}
 			}
 			if (capture.request.saveDepth) {
 				if (depth.empty())
@@ -517,11 +544,11 @@ namespace LabGpuReplay
 	}
 
 	bool Arm(std::filesystem::path manifest, std::filesystem::path shader, uint32_t frames, float minimumPixels,
-		bool saveDepth, uint32_t layout, bool frustumOnly, bool timing, bool prepass, uint32_t* captureId, float boxPadding)
+		bool saveDepth, uint32_t layout, bool frustumOnly, bool timing, bool prepass, uint32_t* captureId, float boxPadding, bool paired)
 	{
 		if (boxPadding != -1.f && !(boxPadding >= .125f && boxPadding <= 256.f))
 			return false;
-		if (layout > 2 || (frustumOnly && (saveDepth || prepass)))
+		if (layout > 2 || (frustumOnly && (saveDepth || prepass)) || (paired && (!prepass || saveDepth)))
 			return false;
 		if (manifest.empty() || shader.empty() || !frames || frames > 32 || (saveDepth && frames != 1) || !std::isfinite(minimumPixels) || minimumPixels < 0)
 			return false;
@@ -530,7 +557,15 @@ namespace LabGpuReplay
 			return false;
 		if (!++sequence)
 			++sequence;
-		request = Request{ std::move(manifest), std::move(shader), frames, minimumPixels, saveDepth, layout, frustumOnly, timing, prepass, sequence, boxPadding };
+		uint64_t auditId{};
+		if (paired) {
+#ifndef LAB_CULLING_STANDALONE
+			auditId = LabIndirect::BeginPacketAudit();
+#endif
+			if (!auditId)
+				return false;
+		}
+		request = Request{ std::move(manifest), std::move(shader), frames, minimumPixels, saveDepth, layout, frustumOnly, timing, prepass, sequence, boxPadding, auditId };
 		if (captureId)
 			*captureId = sequence;
 		cancel = false;
@@ -552,6 +587,23 @@ namespace LabGpuReplay
 	{
 		if (!busy)
 			return;
+#ifndef LAB_CULLING_STANDALONE
+		// All opaque draws have been issued and the next epoch has not begun.
+		// Save just the confirmed per-packet index counts for async readback.
+		if (active && active->request.auditId && !cancel) {
+			for (auto& slot : active->slots) {
+				if (!slot.packetEpoch)
+					continue;
+				std::ranges::fill(slot.submitted, 0u);
+				if (!LabIndirect::SnapshotPacketAudit(active->request.auditId, slot.packetEpoch, slot.submitted)) {
+					active->report.error = "missing, stale or ambiguous opaque packet epoch";
+					Publish();
+					return;
+				}
+				slot.packetEpoch = 0;
+			}
+		}
+#endif
 		// No deferred pass is guaranteed in menus. Count consecutive Presents
 		// without a matching source, independently of the D3D query timeout.
 		uint32_t id{};
@@ -574,6 +626,7 @@ namespace LabGpuReplay
 			if (!request)
 				return;
 			active.emplace();
+			active->request.auditId = request->auditId;
 			active->report.id = request->id;
 			active->report.framesRequested = request->frames;
 			request.reset();
@@ -630,6 +683,21 @@ namespace LabGpuReplay
 				cancel = true;
 				return;
 			}
+			uint64_t packetEpoch{};
+#ifndef LAB_CULLING_STANDALONE
+			if (capture.report.paired) {
+				// Do not queue another pass or read back its predecessor before
+				// OnPresent has paired the first one with its observed draws.
+				for (const auto& s : capture.slots)
+					if (s.packetEpoch)
+						return;
+				if (capture.queued < capture.request.frames) {
+					packetEpoch = LabIndirect::PacketAuditEpoch(capture.request.auditId);
+					if (!packetEpoch)
+						return;
+				}
+			}
+#endif
 			reachedPass = true;
 			++capture.frame;
 			for (auto& slot : capture.slots)
@@ -646,9 +714,10 @@ namespace LabGpuReplay
 				return;
 			}
 			auto slot = std::find_if(capture.slots.begin(), capture.slots.end(), [](const Slot& s) { return s.frame == 0; });
-			if (slot != capture.slots.end())
+			if (slot != capture.slots.end()) {
 				Queue(device.Get(), context, capture, *slot, frame, depth, input);
-			else
+				slot->packetEpoch = packetEpoch;
+			} else
 				++capture.report.missedSamples;
 		} catch (const std::exception& e) {
 			capture.report.error = e.what();
