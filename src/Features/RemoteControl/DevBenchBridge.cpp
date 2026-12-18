@@ -23,6 +23,8 @@
 #	include "Features/Upscaling.h"
 #	include "Globals.h"
 #	include "OfflineBatches.h"
+#	include "DrawSurvey.h"
+#	include "WaterTiles.h"
 #	include "Profiler.h"
 #	include "CSEditor/SceneManager/SceneSettingsManager.h"
 #	include "ShaderCache.h"
@@ -824,6 +826,18 @@ namespace
 		RunHandler("communityshaders.batches", &OfflineBatches::Control, a_argsJson, a_sink, a_write);
 	}
 
+	void SurveyToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.survey", &DrawSurvey::Control, a_argsJson, a_sink, a_write);
+	}
+
+	void WaterTilesToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.watertiles", [](const json& args) -> json {
+			return RunOnMainThread([args] { return OfflineBatches::WaterControl(args); });
+		}, a_argsJson, a_sink, a_write);
+	}
+
 	/**
 	 * @brief Builds a JSON response for global settings operations.
 	 *
@@ -1013,6 +1027,14 @@ namespace DevBenchBridge
 		static constexpr const char* batchesDesc =
 			R"({"description":"Query offline batches or request a temporary toggle. Poll status until settled. Diagnostic counters are cumulative across Presents and count lighting geometry setups, including unbatched WRFenceBase shapes.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","enable","disable"]}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.batches", batchesDesc, &BatchToolHandler, nullptr);
+
+		static constexpr const char* surveyDesc =
+			R"({"description":"Opt-in D3D11 frame survey. Capture 1 to 600 frames, or a single detail frame. Poll status until busy is false. Export a completed detail id into the SKSE log directory.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status","export"]},"frames":{"type":"integer"},"detail":{"type":"boolean"},"id":{"type":"integer"}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.survey", surveyDesc, &SurveyToolHandler, nullptr);
+
+		static constexpr const char* waterDesc =
+			R"({"description":"Toggle or inspect the loaded offline Unified Water tile groups. Changes are temporary.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","enable","disable"]}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.watertiles", waterDesc, &WaterTilesToolHandler, nullptr);
 
 		static constexpr const char* settingsDesc =
 			R"({"description":"Save, load, or reset the GLOBAL Community Shaders user configuration (Data/SKSE/Plugins/CommunityShaders/*.json). Action-dispatched, all fire-and-forget on the main thread. save: persist current settings (State::Save). load: re-read settings from disk and apply (State::Load). reset: restore every feature to its defaults then persist. Use after communityshaders.feature set/reset to make changes durable, or to roll an A/B session back to the saved baseline.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["save","load","reset"]}},"required":["action"]}})";

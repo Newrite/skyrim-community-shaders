@@ -1,5 +1,6 @@
 #include "Hooks.h"
 #include "OfflineBatches.h"
+#include "DrawSurvey.h"
 
 #include "ShaderTools/BSShaderHooks.h"
 #include "ShaderTools/LegacyGraphicsCompatibility.h"
@@ -250,6 +251,8 @@ namespace LightingExtensions
 		static void thunk(RE::BSShader* shader, RE::BSRenderPass* pass, uint32_t renderFlags)
 		{
 			globals::state->UpdateLightingShaderPermutation(pass);
+			if (DrawSurvey::detailed.load(std::memory_order_relaxed))
+				DrawSurvey::Tag(pass);
 			if (OfflineBatches::diagnostics.load(std::memory_order_relaxed))
 				OfflineBatches::CountLightingPass(pass->geometry);
 			func(shader, pass, renderFlags);
@@ -266,6 +269,8 @@ namespace EffectExtensions
 		{
 			func(shader, pass, renderFlags);
 			ExternalEmittance::UpdatePermutation(pass);
+			if (DrawSurvey::detailed.load(std::memory_order_relaxed))
+				DrawSurvey::Tag(pass);
 			globals::state->UpdateEffectShaderPermutation(pass);
 			globals::state->permutationData.EffectRadius = pass->geometry->worldBound.radius;
 		}
@@ -280,6 +285,8 @@ namespace SkyExtensions
 		static void thunk(RE::BSShader* shader, RE::BSRenderPass* pass, uint32_t renderFlags)
 		{
 			globals::state->UpdateSkyShaderPermutation(pass);
+			if (DrawSurvey::detailed.load(std::memory_order_relaxed))
+				DrawSurvey::Tag(pass);
 			VanillaBinding::BindSkyResources(pass);
 			if (globals::features::effects11.loaded)
 				globals::features::effects11.ModifySky(pass);
@@ -503,6 +510,7 @@ struct IDXGISwapChain_Present
 	{
 		// Nsight Perf passes span one frame's rendering: ended before the overlay and Present, begun after.
 		NvPerf::OnPresentBegin();
+		DrawSurvey::EndFrame();
 
 		HRESULT retval = globals::features::hdrDisplay.HandleSwapChainPresent(
 			This,
@@ -518,6 +526,7 @@ struct IDXGISwapChain_Present
 		OfflineBatches::QueueUpdate();
 
 		NvPerf::OnPresentEnd();
+		DrawSurvey::BeginFrame();
 
 		TracyD3D11Collect(globals::state->tracyCtx);
 
@@ -758,6 +767,7 @@ namespace Hooks
 				stl::detour_vfunc<3, ID3D11Device_CreateBuffer>(globals::d3d::device);
 
 			globals::InstallD3DHooks(globals::d3d::context);
+			DrawSurvey::Install(globals::d3d::context);
 
 			globals::menu->Init();
 		}

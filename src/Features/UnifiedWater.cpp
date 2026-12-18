@@ -1,6 +1,8 @@
 ﻿#include "UnifiedWater.h"
 
 #include "I18n/I18n.h"
+#include "DrawSurvey.h"
+#include "WaterTiles.h"
 #include "Menu.h"
 #include "Menu/ThemeManager.h"
 #include "UnifiedWater/LoadWatchdog.h"
@@ -303,6 +305,7 @@ void UnifiedWater::DataLoaded()
 		return;
 	}
 	waterMesh = RE::NiPointer(waterShape);
+	OfflineBatches::LoadWaterTiles();
 	logger::debug("[Unified Water] Water mesh loaded");
 	if (!DisableVanillaWaterLOD()) {
 		fail("Could not disable vanilla water LOD");
@@ -741,6 +744,7 @@ void UnifiedWater::BGSTerrainChunk_Attach::thunk(RE::BGSTerrainChunk* block)
 		}
 
 		// Detach by index because DetachChild mutates the child list
+		OfflineBatches::ForgetWaterTiles(water.get());
 		auto count = water->GetChildren().size();
 		while (count > 0) {
 			const auto child = water->GetChildren()[count - 1];
@@ -750,13 +754,25 @@ void UnifiedWater::BGSTerrainChunk_Attach::thunk(RE::BGSTerrainChunk* block)
 			water->DetachChildAt(--count);
 		}
 
-		for (auto& instruction : *instructions) {
-			if (!instruction.form.ptr)
+		// In the normal mode, resolve batches before cloning any individual tiles.
+		// Keep both versions only for explicit comparison runs.
+		const bool compare = OfflineBatches::CompareWaterTiles();
+		built.reserve(instructions->size());
+		for (const auto& instruction : *instructions) {
+			if (instruction.form.ptr)
+				built.emplace_back(nullptr, &instruction);
+		}
+		if (!compare)
+			OfflineBatches::AppendWaterTiles(water.get(), worldSpace, lodLevel, node->baseCellX, node->baseCellY, built);
+		for (auto& [shape, record] : built) {
+			if (shape)
 				continue;
+			const auto& instruction = *record;
 
-			RE::NiCloningProcess cloningProcess;
+			RE::NiCloningProcess cloningProcess{};
+			cloningProcess.scale = { 1, 1, 1 };
 
-			RE::BSTriShape* shape = singleton.waterMesh->CreateClone(cloningProcess)->AsTriShape();
+			shape = singleton.waterMesh->CreateClone(cloningProcess)->AsTriShape();
 
 			const auto posX = (instruction.x - node->baseCellX) * 4096.0f + instruction.size * 2048.0f;
 			const auto posY = (instruction.y - node->baseCellY) * 4096.0f + instruction.size * 2048.0f;
@@ -764,15 +780,15 @@ void UnifiedWater::BGSTerrainChunk_Attach::thunk(RE::BGSTerrainChunk* block)
 			shape->local.translate = { posX, posY, instruction.waterHeight };
 
 			water->AttachChild(shape, true);
-			built.emplace_back(shape, &instruction);
-
-			block->waterAttached = true;
 		}
 
+		if (compare)
+			OfflineBatches::AppendWaterTiles(water.get(), worldSpace, lodLevel, node->baseCellX, node->baseCellY, built);
 		if (built.empty()) {
 			// If every UW tile failed to build, keep the original water visible
 			block->chunk->AttachChild(water.get(), true);
 		} else {
+			block->waterAttached = true;
 			attaching = true;
 		}
 	}
@@ -854,6 +870,7 @@ void UnifiedWater::BGSTerrainChunk_Detach::thunk(RE::BGSTerrainChunk* block)
 
 	if (wasWaterAttached) {
 		// Drop generated child tiles before parking the reusable water node
+		OfflineBatches::ForgetWaterTiles(water.get());
 		auto count = water->GetChildren().size();
 		while (count > 0) {
 			water->DetachChildAt(--count);
@@ -877,6 +894,8 @@ void UnifiedWater::BGSTerrainChunk_Detach::thunk(RE::BGSTerrainChunk* block)
 
 void UnifiedWater::BSWaterShader_SetupGeometry::thunk(RE::BSShader* waterShader, RE::BSRenderPass* pass, uint32_t renderFlags)
 {
+	if (DrawSurvey::detailed.load(std::memory_order_relaxed))
+		DrawSurvey::Tag(pass);
 	auto& singleton = globals::features::unifiedWater;
 
 	if (singleton.IsExteriorWorldspaceActive() && singleton.flowmap && pass && pass->geometry) {

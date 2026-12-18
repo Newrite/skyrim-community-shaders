@@ -1,4 +1,5 @@
 #include "GrassOptimizations.h"
+#include "DrawSurvey.h"
 
 #include "Profiler.h"
 #if defined(CS_GPU_PASS_DIAGNOSTICS)
@@ -485,12 +486,17 @@ void GrassOptimizations::DrawBucket(GrassBucket& b)
 		ID3D11ShaderResourceView* instanceViews[4] = { bucketStore.cullOutput.compactedSRVs[tier].get(), bucketStore.InstancePoolSRV(), bucketStore.GroupPoolSRV(), b.complexSRV };
 		ctx->VSSetShaderResources(2, std::exchange(bindSharedViews, false) ? 4 : 1, instanceViews);
 
-		ctx->DrawIndexedInstancedIndirect(bucketStore.arguments->resource.get(), (b.cullSlot * kTierCount + tier) * kArgsStride);
+		auto offset = (b.cullSlot * kTierCount + tier) * kArgsStride;
+		if (DrawSurvey::detailed.load(std::memory_order_relaxed))
+			DrawSurvey::Grass(bucketStore.arguments->resource.get(), offset, tier, b.drawResources.diffuseTexture->name.c_str());
+		ctx->DrawIndexedInstancedIndirect(bucketStore.arguments->resource.get(), offset);
 	}
 }
 
 void GrassOptimizations::EndDrawPass()
 {
+	if (DrawSurvey::detailed.load(std::memory_order_relaxed))
+		DrawSurvey::EndGrass();
 	leanCommitReady = false;
 	if (std::exchange(drawPassOpen, false))
 		globals::profiler->EndPass();

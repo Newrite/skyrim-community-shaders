@@ -1,4 +1,7 @@
 #include "OfflineBatches.h"
+#include "WaterTiles.h"
+#include <map>
+#include <mutex>
 
 #include <atomic>
 #include <chrono>
@@ -385,6 +388,233 @@ namespace OfflineBatches
 			{ "originalPasses", originalPasses.load() }, { "batchPasses", batchPasses.load() },
 			{ "originalTriangles", originalTriangles.load() }, { "batchTriangles", batchTriangles.load() }
 		};
+	}
+
+	namespace
+	{
+		using Tile = std::array<int, 3>;
+		using GroupKey = std::array<int, 3>;
+		struct WaterGroup
+		{
+			RE::FormID form;
+			float z;
+			int x, y;
+			uint32_t mesh;
+		};
+
+		struct WaterSet
+		{
+			RE::NiPointer<Shape> batch;
+			std::vector<RE::NiPointer<Shape>> originals;
+			size_t sources{};
+
+			void Apply(bool enabled)
+			{
+				batch->SetAppCulled(!enabled);
+				for (auto& obj : originals)
+					obj->SetAppCulled(enabled);
+			}
+		};
+
+		struct TileLibrary
+		{
+			RE::NiPointer<RE::NiNode> root;
+			std::vector<std::vector<Tile>> patterns;
+			std::map<GroupKey, std::vector<WaterGroup>> plan;
+			std::mutex mutex;
+			bool enabled = true;
+			bool comparison{};
+			uint32_t unmatched{}, failed{}, visited{}, planned{};
+			std::map<RE::BSMultiBoundNode*, std::vector<WaterSet>> live;
+		};
+		std::atomic<TileLibrary*> tiles{};
+	}
+
+	void LoadWaterTiles()
+	{
+		if (REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97 || tiles.load())
+			return;
+		std::ifstream in(R"(Data\SKSE\Plugins\CommunityShaders\WaterTiles.json)", std::ios::binary | std::ios::ate);
+		if (!in)
+			return;
+		try {
+			Require(in.tellg() > 0 && in.tellg() < 8 * 1024 * 1024);
+			in.seekg(0);
+			const auto doc = Json::parse(in);
+			Require(doc.at("version") == 2 && doc.at("world") == "Tamriel");
+			Verify("water\\watermesh.nif", doc.at("source"));
+			Verify("csbatches\\watertiles.nif", doc);
+			auto lib = std::make_unique<TileLibrary>();
+			lib->comparison = doc.at("comparison").get<bool>();
+			lib->patterns = doc.at("patterns").get<std::vector<std::vector<Tile>>>();
+			Require(!lib->patterns.empty() && lib->patterns.size() <= 4096);
+			const auto& groups = doc.at("groups");
+			Require(groups.is_array() && !groups.empty() && groups.size() <= 65536);
+			lib->planned = static_cast<uint32_t>(groups.size());
+			for (const auto& row : groups) {
+				const auto key = row.at("chunk").get<GroupKey>();
+				const auto origin = row.at("origin").get<std::array<int, 2>>();
+				const auto index = row.at("index").get<uint32_t>();
+				const auto form = row.at("form").get<uint32_t>();
+				const auto height = row.at("z").get<float>();
+				const auto level = key[0];
+				Require(level == 8 || level == 16 || level == 32);
+				Require(index < lib->patterns.size() && form && std::abs(height) < 50000);
+				for (size_t j = 0; j < 2; ++j) {
+					Require(key[j + 1] >= -32768 && key[j + 1] <= 32768);
+					Require(origin[j] >= key[j + 1] && origin[j] < key[j + 1] + level);
+				}
+				lib->plan[key].push_back({ form, height, origin[0], origin[1], index });
+			}
+
+			RE::BSModelDB::DBTraits::ArgsType args{};
+			args.unk8 = false;
+			args.unkA = false;
+			args.postProcess = false;
+			Require(RE::BSModelDB::Demand("meshes\\csbatches\\watertiles.nif", lib->root, args) == RE::BSResource::ErrorCode::kNone);
+			Require(lib->root && lib->root->GetChildren().size() == lib->patterns.size());
+			for (size_t i = 0; i < lib->patterns.size(); ++i) {
+				const auto& pattern = lib->patterns[i];
+				Require(pattern.size() >= 2 && pattern.size() <= 1024);
+				for (auto& t : pattern)
+					Require(t[0] >= -32 && t[0] <= 32 && t[1] >= -32 && t[1] <= 32 && t[2] > 0 && t[2] <= 32);
+				auto& child = lib->root->GetChildren()[static_cast<uint16_t>(i)];
+				auto* shape = child ? child->AsTriShape() : nullptr;
+				Require(shape && shape->GetTrishapeRuntimeData().triangleCount == 2 * pattern.size() &&
+						shape->GetTrishapeRuntimeData().vertexCount == 4 * pattern.size() &&
+						shape->GetGeometryRuntimeData().rendererData && shape->GetGeometryRuntimeData().shaderProperty);
+			}
+			logger::info("[WaterTiles] {} layouts, {} planned groups, comparison={}", lib->patterns.size(), groups.size(), lib->comparison);
+			tiles.store(lib.release());
+		} catch (const std::exception& e) {
+			logger::warn("[WaterTiles] keeping standard water: {}", e.what());
+		}
+	}
+
+	bool CompareWaterTiles()
+	{
+		const auto* lib = tiles.load();
+		return lib && lib->comparison;
+	}
+
+	void AppendWaterTiles(RE::BSMultiBoundNode* water, RE::TESWorldSpace* world, int level, int x, int y, std::vector<WaterRow>& built)
+	{
+		auto* lib = tiles.load();
+		if (!lib || !world || world->GetFormID() != 0x3c || level <= 4)
+			return;
+		const auto plan = lib->plan.find({ level, x, y });
+		if (plan == lib->plan.end())
+			return;
+		std::scoped_lock lock(lib->mutex);
+		if (lib->live.contains(water))
+			return;
+		// Match actual resolved UW data, never just the chunk or the cell count.
+		lib->visited += static_cast<uint32_t>(plan->second.size());
+		std::map<Tile, size_t> remaining;
+		for (size_t i = 0; i < built.size(); ++i) {
+			const auto& row = built[i];
+			auto* t = row.second;
+			if (!t || !t->form.ptr || (lib->comparison && (!row.first || row.first->GetAppCulled())) ||
+				!remaining.emplace(Tile{ t->x, t->y, static_cast<int>(t->size) }, i).second) {
+				lib->unmatched += static_cast<uint32_t>(plan->second.size());
+				return;
+			}
+		}
+
+		std::vector<size_t> matched;
+		for (const auto& group : plan->second) {
+			WaterSet set;
+			matched.clear();
+			const auto& pattern = lib->patterns[group.mesh];
+			const WaterCache::Instruction* representative = nullptr;
+			for (const auto& t : pattern) {
+				const auto it = remaining.find({ group.x + t[0], group.y + t[1], t[2] });
+				if (it == remaining.end())
+					break;
+				auto [shape, record] = built[it->second];
+				if (record->form.ptr->GetFormID() != group.form || record->waterHeight != group.z)
+					break;
+				representative = record;
+				if (lib->comparison)
+					set.originals.emplace_back(shape);
+				matched.push_back(it->second);
+				remaining.erase(it);
+			}
+			if (matched.size() != pattern.size()) {
+				++lib->unmatched;
+				continue;
+			}
+
+			auto* source = lib->root->GetChildren()[static_cast<uint16_t>(group.mesh)]->AsTriShape();
+			RE::NiCloningProcess process{};
+			process.scale = { 1, 1, 1 };
+			RE::NiPointer<RE::NiObject> clone(source->CreateClone(process));
+			auto* shape = clone ? clone->AsTriShape() : nullptr;
+			if (!shape || shape == source || shape->parent || !shape->GetGeometryRuntimeData().shaderProperty) {
+				++lib->failed;
+				continue;
+			}
+			shape->local.scale = 1.0f;
+			shape->local.translate = { (group.x - x) * 4096.0f + 2048.0f, (group.y - y) * 4096.0f + 2048.0f, group.z };
+			shape->name = "CSWaterTileGroup";
+			water->AttachChild(shape, true);
+			if (shape->parent != water) {
+				++lib->failed;
+				continue;
+			}
+			// Retire input rows only after a complete match and a successful attach.
+			// Remaining rows are processed by UW's standard path.
+			if (!lib->comparison) {
+				for (auto i : matched)
+					built[i].second = nullptr;
+			}
+			set.sources = matched.size();
+			built.emplace_back(shape, representative);
+			set.batch.reset(shape);
+			set.Apply(lib->enabled);
+			lib->live[water].emplace_back(std::move(set));
+		}
+		if (!lib->comparison)
+			std::erase_if(built, [](const auto& row) { return !row.second; });
+	}
+
+	void ForgetWaterTiles(RE::BSMultiBoundNode* water)
+	{
+		if (auto* lib = tiles.load()) {
+			std::scoped_lock lock(lib->mutex);
+			lib->live.erase(water);
+		}
+	}
+
+	Json WaterControl(const Json& args)
+	{
+		auto* lib = tiles.load();
+		if (!lib)
+			return { { "available", false } };
+		std::scoped_lock lock(lib->mutex);
+		const auto action = args.value("action", "status");
+		if (action != "status" && action != "enable" && action != "disable")
+			return { { "error", "expected status, enable or disable" } };
+		if (action != "status" && !lib->comparison)
+			return { { "error", "Rebuild with --comparison to keep the original water tiles" } };
+		if (action != "status")
+			lib->enabled = action == "enable";
+		size_t groups = 0, sources = 0, mixed = 0;
+		for (auto& [parent, sets] : lib->live) {
+			for (auto& set : sets) {
+				if (action != "status")
+					set.Apply(lib->enabled);
+				++groups;
+				sources += set.sources;
+				if (set.batch->GetAppCulled() == lib->enabled ||
+					std::ranges::any_of(set.originals, [lib](const auto& obj) { return obj->GetAppCulled() != lib->enabled; }))
+					++mixed;
+			}
+		}
+		return { { "available", true }, { "enabled", lib->enabled }, { "chunks", lib->live.size() },
+			{ "groups", groups }, { "tiles", sources }, { "mixed", mixed }, { "comparison", lib->comparison },
+			{ "planned", lib->planned }, { "visited", lib->visited }, { "unmatched", lib->unmatched },
+			{ "failed", lib->failed }, { "rejected", lib->unmatched + lib->failed } };
 	}
 
 	void Reset()

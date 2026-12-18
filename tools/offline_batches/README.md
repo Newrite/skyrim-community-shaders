@@ -97,3 +97,67 @@ shape sizes for those calls. These counters do not measure API draw calls
 or rasterized pixels. The updateNs delta divided by the frames delta
 estimates wall-clock nanoseconds per Present spent inside the scene update,
 excluding time waiting for the task to run. Omit --diagnostics for normal use.
+
+## Unified Water batches
+
+The water compiler runs independently of the fence experiment. It can
+run alongside Faster Objects. It targets Skyrim SE 1.5.97, the CS Unified
+Water implementation in this fork, and the Tamriel worldspace only. Use
+the resolved cache from the same mod list and the matching water mesh.
+Let CS generate the cache once, then close the game before compiling.
+Use Python 3.10+ and NumPy from the repository root.
+
+~~~powershell
+python -B -m unittest discover -s tools/offline_batches
+python -B tools/offline_batches/water.py --cache "C:\Resolved\SKSE\Plugins\CommunityShaders\UnifiedWaterCache\Tamriel_cache.wc" --watermesh "C:\Resolved\meshes\water\watermesh.nif" --width 8 --out "C:\Build\WaterTiles"
+~~~
+
+Replace the example paths with the actual winning files and a new output
+directory. Install that directory as a local MO2 mod. Keep the CS assets,
+water feature and dependencies enabled. The DLL built from this fork must
+win conflicts. There is no ESP or save data. To revert, disable this mod
+and the DLL override after quitting Skyrim. Rebuild whenever the water
+cache, winning mesh or load order changes. Keep generated assets local.
+
+Only LOD 8, 16 and 32 are candidates. LOD 4 is culled per attached cell.
+The compiler groups two or more quads by terrain chunk, water form, exact
+height and grid bucket. Widths 4/8/16/32 set the bucket size in cells for
+the lower corner of each quad. An individual large quad can extend beyond
+that bucket. Each original diagonal, vertex payload and flowmap coordinate
+is preserved. A larger bucket reduces calls but can submit more triangles
+outside the frustum. The default width is 8.
+
+The loader checks the template and generated mesh fingerprints, then
+matches placements to actual cache instructions before retiring the input
+rows. A missing file, stale record or failed clone leaves regular UW water
+for the affected area. These checks assume trusted local files. The
+compact build skips cloning the covered originals. Adding --comparison
+keeps both alternatives and exposes temporary enable/disable operations
+through communityshaders.watertiles in DevBench.
+
+Use the status action to inspect the number of loaded chunks, groups and
+tiles. The planned count covers Tamriel. The visited count includes
+repeated attachments. Unmatched records and failed attachments are
+cumulative, while mixed counts visibility conflicts on loaded groups.
+Loaded groups can be hidden by their parent, including inside interiors.
+Check actual D3D11 submissions to confirm rendering.
+
+### Optional D3D11 survey
+
+Create Data/SKSE/Plugins/CommunityShaders/DrawSurvey.enable in an isolated
+test mod before launch. The immediate context hooks are installed only
+with that file present on SSE 1.5.97. Use communityshaders.survey through
+DevBench. For example, request {"action":"capture","frames":90}, then
+poll {"action":"status"} until busy is false. Use a single frame with
+"detail":true for full draw records. Request {"action":"export","id":1}
+with the returned capture ID. Find the JSON in the SKSE log directory.
+The calls vector contains Indexed, Draw, IndexedInstanced, Instanced,
+IndexedInstancedIndirect, InstancedIndirect, Auto, Dispatch and
+DispatchIndirect in that order. Pipeline statistics come from the GPU.
+
+Detailed frames read graphics state and stage indirect grass arguments.
+Measure frame time separately. Resource IDs are local to one capture.
+Optional geometry tags require matching vertex and index buffers. Tags,
+shader categories and binding signatures are diagnostic hints. They
+cannot establish equality of per-object constants, lifetime, culling or
+material semantics. Remove the marker and restart for normal play.
