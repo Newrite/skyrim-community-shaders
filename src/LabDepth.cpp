@@ -58,6 +58,7 @@ namespace LabDepth
 			uint32_t frames{};
 			uint32_t stride{};
 			uint32_t budget{};
+			DepthOcclusion::Mode mode{};
 		};
 
 		std::atomic<Phase> occlusionPhase{ Phase::Idle };
@@ -66,7 +67,7 @@ namespace LabDepth
 		DepthOcclusion::Probe occlusionProbe;
 		ID3D11DeviceContext* occlusionContext{};
 		thread_local bool occlusionDepthActive{};
-		thread_local DepthOcclusion::Material occlusionMaterial{ DepthOcclusion::Material::Other };
+		thread_local DepthOcclusion::Dispatch occlusionDispatch;
 
 		void PublishOcclusion(DepthOcclusion::Report result, uint32_t measuredFrames)
 		{
@@ -240,14 +241,15 @@ namespace LabDepth
 		fullScopes = 0;
 	}
 
-	bool ArmOcclusion(uint32_t frames, uint32_t stride, uint32_t budget)
+	bool ArmOcclusion(uint32_t frames, uint32_t stride, uint32_t budget, DepthOcclusion::Mode mode)
 	{
-		if (!frames || frames > 360 || !stride || stride > 32768 || !budget || budget > 16)
+		if (!frames || frames > 360 || !stride || stride > 32768 || !budget || budget > 16 ||
+			mode > DepthOcclusion::Mode::GpuControl)
 			return false;
 		std::scoped_lock lock(mutex);
 		if (OcclusionBusy() || phase.load() != Phase::Idle)
 			return false;
-		occlusionRequest = { ++sequence, frames, stride, budget };
+		occlusionRequest = { ++sequence, frames, stride, budget, mode };
 		occlusionPhase.store(Phase::Queued);
 		return true;
 	}
@@ -269,12 +271,13 @@ namespace LabDepth
 		if (state == Phase::Idle)
 			return;
 		if (state == Phase::Queued) {
-			const auto [id, frames, stride, budget] = occlusionRequest;
-			if (!drawHookAvailable || !occlusionProbe.Arm(deviceContext, frames, stride, budget)) {
+			const auto [id, frames, stride, budget, mode] = occlusionRequest;
+			if (!drawHookAvailable || !occlusionProbe.Arm(deviceContext, frames, stride, budget, mode)) {
 				DepthOcclusion::Report failed{};
 				failed.frames = frames;
 				failed.stride = stride;
 				failed.budget = budget;
+				failed.mode = mode;
 				failed.queryFailure = true;
 				PublishOcclusion(std::move(failed), 0);
 				return;
@@ -304,9 +307,8 @@ namespace LabDepth
 	{
 		if (!depth || occlusionDepthActive || occlusionPhase.load() != Phase::Recording)
 			return;
-		occlusionProbe.BeginDepth(depth);
-		occlusionDepthActive = true;
-		opened = true;
+		opened = occlusionProbe.BeginDepth(depth);
+		occlusionDepthActive = opened;
 	}
 
 	OcclusionDepth::~OcclusionDepth()
@@ -317,21 +319,23 @@ namespace LabDepth
 		}
 	}
 
-	void OcclusionMaterial::Set(DepthOcclusion::Material material)
+	void OcclusionMaterial::Set(DepthOcclusion::Material material, const void* geometry, uint32_t technique,
+		ID3D11Buffer* vertexBuffer, ID3D11Buffer* indexBuffer)
 	{
-		previous = occlusionMaterial;
-		occlusionMaterial = material;
+		if (!previous)
+			previous = occlusionDispatch;
+		occlusionDispatch = occlusionProbe.MarkDispatch(material, geometry != nullptr, technique, vertexBuffer, indexBuffer);
 	}
 
 	OcclusionMaterial::~OcclusionMaterial()
 	{
 		if (previous)
-			occlusionMaterial = *previous;
+			occlusionDispatch = *previous;
 	}
 
 	DepthOcclusion::Probe::Draw OcclusionDraw(ID3D11DeviceContext* deviceContext, uint32_t indexCount)
 	{
-		return DepthOcclusion::Probe::Draw(occlusionProbe, deviceContext, occlusionMaterial, indexCount);
+		return DepthOcclusion::Probe::Draw(occlusionProbe, deviceContext, occlusionDispatch, indexCount);
 	}
 	bool Counting() noexcept
 	{

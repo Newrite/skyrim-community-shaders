@@ -93,7 +93,8 @@ namespace LabDepth
 		DepthOcclusion::Report report;
 	};
 
-	bool ArmOcclusion(uint32_t frames, uint32_t stride, uint32_t budget);
+	bool ArmOcclusion(uint32_t frames, uint32_t stride, uint32_t budget,
+		DepthOcclusion::Mode mode = DepthOcclusion::Mode::Visibility);
 	bool OcclusionBusy() noexcept;
 	std::shared_ptr<const OcclusionResult> ReadOcclusion();
 	void BeginOcclusionFrame(ID3D11DeviceContext* context, bool drawHookAvailable);
@@ -116,13 +117,14 @@ namespace LabDepth
 	{
 	public:
 		OcclusionMaterial() = default;
-		void Set(DepthOcclusion::Material material);
+		void Set(DepthOcclusion::Material material, const void* geometry = nullptr, uint32_t technique = 0,
+			ID3D11Buffer* vertexBuffer = nullptr, ID3D11Buffer* indexBuffer = nullptr);
 		~OcclusionMaterial();
 		OcclusionMaterial(const OcclusionMaterial&) = delete;
 		OcclusionMaterial& operator=(const OcclusionMaterial&) = delete;
 
 	private:
-		std::optional<DepthOcclusion::Material> previous;
+		std::optional<DepthOcclusion::Dispatch> previous;
 	};
 	class Scope
 	{
