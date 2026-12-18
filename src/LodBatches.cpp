@@ -207,19 +207,25 @@ namespace LodBatches
 		bool OwnedPath(Shape* shape, Node* root, bool requireVisible = true);
 		enum class LightingMatch : uint8_t
 		{
-			Ready, OutputMissing, Material, Fade, Transform, Alpha, Property, Effects, Shader, Parameters, LightList, AdditionalLights, Count
+			Ready, OutputMissing, Material, Fade, Transform, Alpha, Property, Effects, Shader, Parameters, LightList, AdditionalLights,
+			Blend, MissingAlphaTest, FadeNode, Snow, Count
 		};
 		constexpr std::array lightingKeys{
 			"ready", "outputMissing", "material", "fade", "transform", "alpha", "property", "effectsOrFadeNode",
-			"shaderFlagsOrAlpha", "parameters", "lightList", "additionalLights"
+			"shaderFlagsOrAlpha", "parameters", "lightList", "additionalLights",
+			"blended", "missingAlphaTest", "differentFadeNode", "multiIndexSnow"
 		};
 		static_assert(lightingKeys.size() == static_cast<size_t>(LightingMatch::Count));
 		LightingMatch CheckLighting(Shape* original, Shape* baked, bool alphaTest);
 
-		bool Opaque(const Shape& shape)
+		// Skyrim can attach a runtime alpha-test property to an opaque BTO.
+		// Keep the native pass and its exact threshold. Blending needs draw order.
+		bool SameNonBlendedAlpha(const Shape& source, const Shape& packet)
 		{
-			const auto* alpha = shape.GetGeometryRuntimeData().alphaProperty.get();
-			return !alpha || (!alpha->GetAlphaBlending() && !alpha->GetAlphaTesting());
+			const auto* a = source.GetGeometryRuntimeData().alphaProperty.get();
+			const auto* b = packet.GetGeometryRuntimeData().alphaProperty.get();
+			return (!a && !b) || (a && b && !a->GetAlphaBlending() &&
+				a->alphaFlags == b->alphaFlags && a->alphaThreshold == b->alphaThreshold);
 		}
 
 		LodSegments::Snapshot ReadSegments(RE::BSGeometry& geometry, const LodSegments::Layout& layout)
@@ -432,12 +438,12 @@ namespace LodBatches
 							++sent;
 							if (epoch && !fallback && !secondary && plan->mode == 4 && c.alpha == -1 &&
 								target->objectArray.size() == beforeAppend + 1 && target->objectArray.back().get() == b.mesh.get() &&
-								!b.liveMask && !b.alphaTest && Opaque(*b.mesh)) {
+								!b.liveMask && !b.alphaTest) {
 								const auto count = static_cast<uint32_t>(std::popcount(b.full));
 								bool allSegmentsVisible = true;
 								for (uint32_t j = 0; j < count && allSegmentsVisible; ++j) {
 									const auto& input = plan->inputs[b.firstInput + j];
-									allSegmentsVisible = Opaque(*input.shape) &&
+									allSegmentsVisible = SameNonBlendedAlpha(*input.shape, *b.mesh) &&
 										ReadSegments(*input.shape, input.segments).result == LodSegments::Result::Full;
 								}
 								if (allSegmentsVisible)
@@ -765,16 +771,24 @@ namespace LodBatches
 			const auto& originalData = original->GetGeometryRuntimeData();
 			const auto& bakedData = baked->GetGeometryRuntimeData();
 			const auto* alpha = originalData.alphaProperty.get();
-			if (alphaTest ? (!alpha || alpha->GetAlphaBlending() || !alpha->GetAlphaTesting()) : !Opaque(*original))
+			if (alpha && alpha->GetAlphaBlending())
+				return LightingMatch::Blend;
+			if (alphaTest && (!alpha || !alpha->GetAlphaTesting()))
+				return LightingMatch::MissingAlphaTest;
+			if (!SameNonBlendedAlpha(*original, *baked))
 				return LightingMatch::Alpha;
 			const auto* a = netimmerse_cast<RE::BSLightingShaderProperty*>(originalData.shaderProperty.get());
 			const auto* b = netimmerse_cast<RE::BSLightingShaderProperty*>(bakedData.shaderProperty.get());
 			using enum RE::BSShaderProperty::EShaderPropertyFlag;
 			if (!a || !b || a == b)
 				return LightingMatch::Property;
-			if (a->effectData || b->effectData || a->fadeNode || b->fadeNode)
+			if (a->effectData || b->effectData)
 				return LightingMatch::Effects;
-			if (a->flags.any(kMultiIndexSnow, kProjectedUV, kTreeAnim, kEffectLighting, kRefraction, kTempRefraction,
+			if (a->fadeNode != b->fadeNode)
+				return LightingMatch::FadeNode;
+			if (a->flags.any(kMultiIndexSnow))
+				return LightingMatch::Snow;
+			if (a->flags.any(kProjectedUV, kTreeAnim, kEffectLighting, kRefraction, kTempRefraction,
 					kDecal, kDynamicDecal, kScreendoorAlphaFade) ||
 				!std::isfinite(a->alpha) || a->alpha != 1.0f)
 				return LightingMatch::Shader;
