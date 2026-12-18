@@ -365,6 +365,12 @@ namespace DrawSurvey
 					case Trial::Indirect:
 						if (LabIndirect::TryDraw(ctx, n, first, base))
 							return;
+						if (auto* query = LabIndirect::closingQuery) {
+							LabIndirect::closingQuery = nullptr;
+							func(ctx, n, first, base);
+							ctx->End(query);
+							return;
+						}
 						break;
 					case Trial::Instances:
 						LabInstances::ObserveIndexed(ctx, n, first, base);

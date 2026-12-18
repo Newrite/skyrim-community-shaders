@@ -1,6 +1,8 @@
 #include "LabIndirect.h"
 #include "LabPreSubmit.h"
 #include "LabResident.h"
+#include "LodSegments.h"
+#include <RE/B/BSSubIndexTriShape.h>
 #include "Globals.h"
 #include "State.h"
 
@@ -81,6 +83,8 @@ namespace LabIndirect
 			EarlyMismatch,
 			EarlySkipped,
 			EarlyTriangles,
+			EarlyLevel4,
+			EarlyLevel4Triangles,
 			Size
 		};
 
@@ -90,7 +94,8 @@ namespace LabIndirect
 			"drawRangeRejected", "drawBindingRejected", "drawTargetRejected", "drawStale", "eligible",
 			"indirect", "triangles", "argumentUpdates", "deviceFailures", "lightingVisits", "namedWrongShader",
 			"earlyVisited", "earlyMatched", "earlyAvailable", "earlyHidden", "earlyLevel", "earlyTechnique", "earlyState", "earlyTarget",
-			"earlyRejected", "earlyEligible", "earlyWitnessed", "earlyMismatch", "earlySkipped", "earlyTriangles"
+			"earlyRejected", "earlyEligible", "earlyWitnessed", "earlyMismatch", "earlySkipped", "earlyTriangles",
+			"earlyLevel4", "earlyLevel4Triangles"
 		};
 		static_assert(names.size() == static_cast<size_t>(Count::Size));
 
@@ -122,7 +127,103 @@ namespace LabIndirect
 			uint64_t id = 0;
 			const char* status = "disabled";
 			bool collectPackets = false;
+			bool samples = false;
 		};
+
+		// Diagnostic only. Verify never omits a draw. Count samples passing
+		// depth/stencil on the native draw, including known visible controls.
+		// Only the render thread manages query lifetimes. Results from older
+		// trials are discarded, and the final twelve frames only drain the ring.
+		struct RasterAudit
+		{
+			struct Item
+			{
+				ComPtr<ID3D11Query> query;
+				uint64_t trialId{};
+				uint32_t slot{};
+				bool proposed{};
+			};
+			std::array<Item, 2048> ring;
+			uint32_t head{}, size{}, controls{}, rejected{}, hits{}, controlHits{}, errors{}, dropped{}, pending{};
+			uint32_t firstSlot{ ~0u };
+			uint64_t firstSamples{}, samples{}, controlSamples{};
+
+			void Reset() noexcept
+			{
+				controls = rejected = hits = controlHits = errors = dropped = pending = 0;
+				firstSlot = ~0u;
+				firstSamples = samples = controlSamples = 0;
+			}
+
+			void Drain(ID3D11DeviceContext* context, uint64_t id) noexcept
+			{
+				while (size) {
+					auto& item = ring[head];
+					UINT64 count = 0;
+					const auto hr = context->GetData(item.query.Get(), &count, sizeof(count), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+					if (hr == S_FALSE)
+						return;
+					if (item.trialId == id) {
+						--pending;
+						if (hr != S_OK) {
+							++errors;
+						} else if (item.proposed) {
+							++rejected;
+							samples += count;
+							if (count) {
+								if (!hits) {
+									firstSamples = count;
+									firstSlot = item.slot;
+								}
+								++hits;
+							}
+						} else {
+							++controls;
+							controlSamples += count;
+							controlHits += count != 0;
+						}
+					}
+					--size;
+					head = (head + 1) % static_cast<uint32_t>(ring.size());
+				}
+			}
+
+			void Issue(ID3D11DeviceContext* context, uint64_t id, uint32_t slot, bool proposed) noexcept
+			{
+				if (errors || !context || closingQuery)
+					return;
+				if (size == ring.size()) {
+					++dropped;
+					return;
+				}
+				auto& item = ring[(head + size) % ring.size()];
+				if (!item.query) {
+					ComPtr<ID3D11Device> device;
+					context->GetDevice(&device);
+					constexpr D3D11_QUERY_DESC desc{ D3D11_QUERY_OCCLUSION, 0 };
+					if (FAILED(device->CreateQuery(&desc, &item.query))) {
+						++errors;
+						return;
+					}
+				}
+				++size;
+				++pending;
+				item.proposed = proposed;
+				item.slot = slot;
+				item.trialId = id;
+				closingQuery = item.query.Get();
+				context->Begin(closingQuery);
+			}
+
+			nlohmann::json Report() const
+			{
+				return { { "pending", pending }, { "errors", errors }, { "dropped", dropped },
+					{ "proposed", rejected }, { "samples", samples }, { "nonzero", hits },
+					{ "firstSlot", firstSlot }, { "firstSamples", firstSamples },
+					{ "controls", controls }, { "controlHits", controlHits }, { "controlSamples", controlSamples } };
+			}
+		};
+		RasterAudit raster;
 
 		struct ArgumentBuffer
 		{
@@ -400,6 +501,8 @@ namespace LabIndirect
 				return;
 			nativeScope = resident.Bindings();
 			scopeTrial = trial.id;
+			if (trial.samples)
+				raster.Drain(context, scopeTrial);
 		}
 		localMetrics.fill(0);
 		opaqueContext = context;
@@ -460,6 +563,32 @@ namespace LabIndirect
 		}
 	}
 
+	// Level four may contain up to sixteen independently toggled sections.
+	// An unbroken source stream and one full output range are both required.
+	static bool OneFullDraw(RE::BSGeometry& geometry, uint32_t indices) noexcept
+	{
+		const auto* shape = geometry.AsSubIndexTriShape();
+		if (!shape || !indices || indices % 3)
+			return false;
+		const auto& data = shape->GetSubIndexedTrishapeRuntimeData();
+		const auto* segments = data.segmentData;
+		const auto count = data.numSegments;
+		const auto single = data.nonSegmented;
+		if (!segments || !count || count > LodSegments::maxSegments || data.unk170)
+			return false;
+		LodSegments::Layout layout;
+		layout.count = count;
+		layout.triangles = indices / 3;
+		std::array<LodSegments::Record, LodSegments::maxSegments> records;
+		for (uint32_t i = 0; i < count; ++i) {
+			const auto& seg = segments[i];
+			layout.ranges[i] = { seg.index, seg.unkTriCount };
+			records[i] = { seg.index, seg.unkTriCount, seg.numTris, seg.unkFlags, seg.flags };
+		}
+		return data.segmentData == segments && data.numSegments == count && data.nonSegmented == single &&
+		       LodSegments::Read(layout, { records.data(), count }, data.unk170, single).result == LodSegments::Result::Full;
+	}
+
 	bool BeforeSetup(RE::BSRenderPass* pass, uint32_t technique) noexcept
 	{
 		// LLF N=2 only, after the particle light decision. Verify observes the
@@ -494,12 +623,12 @@ namespace LabIndirect
 		const auto& data = geometry->GetGeometryRuntimeData();
 		const auto* prop = data.shaderProperty.get();
 		const auto desc = std::bit_cast<uint64_t>(data.vertexDesc);
-		// Only validated non-segmented distance levels of native object LOD.
-		if (geometry->world.scale != 8.f && geometry->world.scale != 16.f) {
+		const bool level4 = geometry->world.scale == 4.f;
+		if (level4 ? !OneFullDraw(*geometry, count) : geometry->world.scale != 8.f && geometry->world.scale != 16.f) {
 			Inc(Count::EarlyLevel);
 			return false;
 		}
-		if (pass->passEnum != technique || (technique != 0x5510002D && technique != 0x5510002E && technique != 0x5510802E)) {
+		if (pass->passEnum != technique || !IsObjectTechnique(technique)) {
 			Inc(Count::EarlyTechnique);
 			return false;
 		}
@@ -523,18 +652,28 @@ namespace LabIndirect
 		opaqueContext->RSGetViewports(&num, &viewport);
 		ComPtr<ID3D11DepthStencilView> depth;
 		opaqueContext->OMGetRenderTargets(0, nullptr, &depth);
-		ComPtr<ID3D11Resource> target;
-		if (depth)
-			depth->GetResource(&target);
-		if (num != 1 || std::memcmp(&viewport, &early.viewport, sizeof(viewport)) || target.Get() != opaqueDepth) {
+		if (!depth || num != 1 || std::memcmp(&viewport, &early.viewport, sizeof(viewport))) {
 			Inc(Count::EarlyTarget);
 			return false;
+		}
+		if (depth.Get() != checkedDepth.Get()) {
+			ComPtr<ID3D11Resource> target;
+			depth->GetResource(&target);
+			if (target.Get() != opaqueDepth) {
+				Inc(Count::EarlyTarget);
+				return false;
+			}
+			checkedDepth = std::move(depth);
 		}
 		std::scoped_lock lock(mutex);
 		if (opaqueEpoch != CurrentEpoch() || nativeScope != resident.Bindings())
 			return false;
 		Inc(Count::EarlyEligible);
 		Inc(Count::EarlyTriangles, count / 3);
+		if (level4) {
+			Inc(Count::EarlyLevel4);
+			Inc(Count::EarlyLevel4Triangles, count / 3);
+		}
 		if (activeMode.load() == Mode::Early) {
 			Inc(Count::EarlySkipped);
 			--early.depth;
@@ -674,8 +813,12 @@ namespace LabIndirect
 		}
 		Inc(Count::Eligible);
 		if (operation == Mode::Verify) {
-			if (early.testing && early.depth == 1 && early.slot == expected.slot)
+			const bool proposed = early.testing && early.depth == 1 && early.slot == expected.slot;
+			if (proposed)
 				++early.witnesses;
+			if (trial.samples && trial.remaining >= 12 && early.available && early.depth == 1 &&
+			    (proposed || !early.hidden[expected.slot]))
+				raster.Issue(context, trial.id, expected.slot, proposed);
 			return false;
 		}
 		if (operation == Mode::Span || operation == Mode::Compact) {
@@ -731,6 +874,9 @@ namespace LabIndirect
 			if (frames == 0 || frames > 2400)
 				return { { "error", "frames must be in [1, 2400]" } };
 			const bool preSubmit = action == "verify" || action == "early";
+			const bool samples = args.value("raster", false);
+			if (samples && (action != "verify" || frames < 32))
+				return { { "error", "Raster checks require verify with at least 32 frames" } };
 			if (preSubmit && (!resident.Native() || args.value("sample", false)))
 				return { { "error", "Pre-submit requires native BTO metadata and no separate argument capture" } };
 			for (auto& metric : metrics)
@@ -739,7 +885,8 @@ namespace LabIndirect
 			                  action == "span" ? Mode::Span : action == "compact" ? Mode::Compact :
 			                  action == "on" ? Mode::On : Mode::Audit;
 			resident.Start(args.value("sample", false), args.value("profile", false), preSubmit);
-			trial = { next, frames, frames, trial.id + 1, "queued" };
+			raster.Reset();
+			trial = { next, frames, frames, trial.id + 1, "queued", false, samples };
 			requested.store(true);
 		} else if (action != "status") {
 			return { { "error", "Unknown indirect action" } };
@@ -750,6 +897,7 @@ namespace LabIndirect
 			stats[names[i]] = metrics[i].load(std::memory_order_relaxed);
 		return { { "id", trial.id }, { "status", trial.status }, { "mode", Name(trial.mode) },
 			{ "requestedFrames", trial.requested }, { "remainingFrames", trial.remaining },
+			{ "raster", raster.Report() }, { "rasterRequested", trial.samples },
 			{ "active", activeMode.load() != Mode::Off }, { "metrics", std::move(stats) }, { "visibility", resident.Report() } };
 	}
 }

@@ -49,6 +49,15 @@ namespace LabIndirect
 		}
 
 	public:
+		void DiscardScene() noexcept
+		{
+			// Keep trial totals and any validation failure across tile changes.
+			// Slots, sizes and GPU receipts belong to the previous publication.
+			current = nullptr;
+			epoch = cursor = 0;
+			ring = {};
+		}
+
 		void Issue(ID3D11DeviceContext* context, ID3D11Buffer* args, uint64_t frame, size_t count) noexcept
 		{
 			current = nullptr;

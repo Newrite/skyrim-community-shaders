@@ -307,7 +307,7 @@ namespace LabIndirect
 			members = 0;
 			sample = {};
 			progress = {};
-			readback = {};
+			readback.DiscardScene();
 			failed = false;
 		}
 
