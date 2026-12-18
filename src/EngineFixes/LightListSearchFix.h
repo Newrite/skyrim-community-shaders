@@ -12,4 +12,5 @@ struct LightListSearchFix : EngineFix
 	std::string GetName() override { return "Light List Search Fix"; }
 
 	void Install() override;
+	[[nodiscard]] static bool OwnsEntry(std::uintptr_t address) noexcept;
 };

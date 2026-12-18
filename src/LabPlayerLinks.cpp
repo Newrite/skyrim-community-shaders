@@ -1,4 +1,5 @@
 #include "LabPlayerLinks.h"
+#include "EngineFixes/LightListSearchFix.h"
 #include "Utils/VersionedRelocation.h"
 #include <algorithm>
 #include <bit>
@@ -277,6 +278,8 @@ namespace LabPlayerLinks
 		const auto visit = REL::ID(99717).address() + 0x4B;
 		const auto attach = REL::ID(101296).address();
 		const auto update = REL::ID(100990).address();
+		const bool original = Fingerprint(update, 0x40) == 0xE370B5513A73AA75ull;
+		const bool owned = LightListSearchFix::OwnsEntry(update) && Fingerprint(update + 5, 0x3B) == 0xD413A207F8C10564ull;
 		using Util::VersionedRelocation::IsCallTo;
 		// Check the player call, shape caller, LLF call, list walk, both
 		// refresh targets and insertion site before installing either hook.
@@ -285,12 +288,15 @@ namespace LabPlayerLinks
 			Fingerprint(visit - 0x4B, 0x50) != 0xFD6AB6A0B3D5380Eull ||
 			Fingerprint(attach, 0xB7) != 0xF2F3B216C1196C47ull ||
 			Fingerprint(attach + 0x96, 0x83) != 0x6D20195123C2F708ull ||
-			Fingerprint(update, 0x40) != 0xE370B5513A73AA75ull ||
+			(!original && !owned) ||
 			!IsCallTo(player, REL::ID(99713).address()) || !IsCallTo(visit, attach) ||
 			!IsCallTo(attach + 0xB7, REL::ID(98902).address()) ||
 			!IsCallTo(attach + 0x112, update) || !IsCallTo(attach + 0x12E, update) ||
 			!IsCallTo(attach + 0x13E, REL::ID(101320).address())) {
-			logger::warn("[PlayerLinks] unsupported call sites or trampoline");
+			logger::warn("[PlayerLinks] declined, free={}, original={}, owned={}, player={}, visit={}, validation={}, search={}",
+				SKSE::GetTrampoline().free_size(), original, owned,
+				IsCallTo(player, REL::ID(99713).address()), IsCallTo(visit, attach), IsCallTo(attach + 0xB7, REL::ID(98902).address()),
+				Fingerprint(attach + 0x96, 0x83) == 0x6D20195123C2F708ull);
 			return;
 		}
 		refresh = reinterpret_cast<Refresh>(update);
@@ -300,7 +306,7 @@ namespace LabPlayerLinks
 		autoAllowed = opt == "auto";
 		mode = autoAllowed ? Mode::Auto : Mode::Off;
 		active.store(autoAllowed);
-		logger::info("[PlayerLinks] SE player light walk available, automatic={}", autoAllowed);
+		logger::info("[PlayerLinks] SE player light walk available, automatic={}, refresh={}", autoAllowed, owned ? "LightListSearchFix" : "native");
 	}
 
 	nlohmann::json Control(const nlohmann::json& args)

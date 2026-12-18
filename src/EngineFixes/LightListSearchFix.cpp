@@ -1,6 +1,8 @@
 #include "LightListSearchFix.h"
 
 #include "Utils/PointerSearch.h"
+#include <array>
+#include <cstring>
 
 namespace
 {
@@ -8,6 +10,8 @@ namespace
 	constexpr auto AddLightPrologue = REL::make_pattern<"48 89 54 24 10 41 56 48 83 EC 50 48 C7 44 24 30 FE FF FF FF 48 89 5C 24 60 48 89 74 24 70 48 89 7C 24 78 48 8B FA 48 8B D9 44 8B 51 18">();
 	// Engine sentinel for "not rebuilding": AddLight then only appends lights it does not find.
 	constexpr std::int32_t FenceUnset = -1;
+	std::array<std::uint8_t, 5> installedEntry{};
+	std::uintptr_t ownedAddress{};
 
 	struct AddLight
 	{
@@ -30,4 +34,17 @@ void LightListSearchFix::Install()
 		return;
 	}
 	stl::detour_thunk<AddLight>(addLight);
+	// Publish only the branch just committed by this CS instance after
+	// checking the original prologue. A later replacement is not ours.
+	if (AddLight::func.address() && AddLight::func.address() != addLight.address() &&
+		REL::verify_code(addLight.address(), REL::make_pattern<"E9 ?? ?? ?? ??">())) {
+		std::memcpy(installedEntry.data(), reinterpret_cast<const void*>(addLight.address()), installedEntry.size());
+		ownedAddress = addLight.address();
+	}
+}
+
+bool LightListSearchFix::OwnsEntry(std::uintptr_t address) noexcept
+{
+	return ownedAddress && address == ownedAddress &&
+	       std::memcmp(installedEntry.data(), reinterpret_cast<const void*>(address), installedEntry.size()) == 0;
 }
