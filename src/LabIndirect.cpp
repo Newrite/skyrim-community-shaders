@@ -128,6 +128,7 @@ namespace LabIndirect
 		thread_local ID3D11DeviceContext* opaqueContext = nullptr;
 		thread_local ID3D11Resource* opaqueDepth = nullptr;
 		thread_local uint64_t opaqueEpoch = 0;
+		thread_local bool nativeScope = false;
 		thread_local Tag tag;
 
 		void Inc(Count count, uint64_t value = 1) noexcept
@@ -265,10 +266,10 @@ namespace LabIndirect
 		resident.Clear();
 	}
 
-	void PublishResident(std::vector<ResidentPacket>&& packets)
+	void PublishResident(std::vector<ResidentPacket>&& packets, bool nativeBuffers)
 	{
 		std::scoped_lock lock(mutex);
-		resident.Publish(std::move(packets));
+		resident.Publish(std::move(packets), nativeBuffers);
 	}
 
 	bool WantsPrepass() noexcept
@@ -338,7 +339,8 @@ namespace LabIndirect
 		Inc(Count::Scope);
 		{
 			std::scoped_lock lock(mutex);
-			if (frame != CurrentEpoch() || confirmedEpoch != frame) {
+			nativeScope = resident.Native();
+			if (frame != CurrentEpoch() || (!nativeScope && confirmedEpoch != frame)) {
 				Inc(Count::ScopeBeforeConfirmation);
 				return;
 			}
@@ -405,7 +407,7 @@ namespace LabIndirect
 		Inc(Count::LightingVisits);
 		auto* geometry = pass->geometry;
 		const auto* name = geometry->name.c_str();
-		if (!name || !std::string_view(name).starts_with("cslod_"))
+		if (!name || (nativeScope ? !std::string_view(name).starts_with("obj") : !std::string_view(name).starts_with("cslod_")))
 			return;
 		if (pass->shader->shaderType.get() != RE::BSShader::Type::Lighting) {
 			Inc(Count::NamedWrongShader);
@@ -414,7 +416,17 @@ namespace LabIndirect
 		Inc(Count::TagSeen);
 
 		Packet candidate;
-		{
+		if (nativeScope) {
+			std::scoped_lock lock(mutex);
+			if (opaqueEpoch != CurrentEpoch() || !resident.LookupNative(geometry, candidate.slot, candidate.indexCount)) {
+				Inc(Count::TagUnconfirmed);
+				return;
+			}
+			candidate.epoch = opaqueEpoch;
+			candidate.geometry = geometry;
+			bySlot[candidate.slot] = candidate;
+			Inc(Count::Confirmed);
+		} else {
 			std::scoped_lock lock(mutex);
 			const auto* entry = Find(geometry, opaqueEpoch, false);
 			if (opaqueEpoch != CurrentEpoch() || !entry || entry->ambiguous || bySlot[entry->slot].ambiguous) {

@@ -48,6 +48,7 @@ namespace LodBatches
 		struct Group
 		{
 			std::vector<Member> members;
+			std::vector<LabIndirect::ResidentMember> ranges;
 			std::string name;
 			uint32_t vertices{}, triangles{};
 			bool wide{}, liveMask{}, alphaTest{};
@@ -78,6 +79,7 @@ namespace LodBatches
 			std::map<Key, std::vector<Member*>> lookup;
 			std::vector<Page> pages;
 			bool paged{};
+			bool native{};
 			RE::NiPointer<Node> bundle;
 			std::vector<uint16_t> activeGroups;
 			std::vector<RE::NiPointer<Node>> roots;
@@ -112,8 +114,67 @@ namespace LodBatches
 			Require(f.eof() && hash == spec.at("fnv").get<uint64_t>());
 		}
 
+		void ReadNative(Manager& m, const Json& doc)
+		{
+			Require(doc.at("world") == "Tamriel" && doc.at("visibility") == "native-index-ranges");
+			const auto& groups = doc.at("groups");
+			Require(groups.is_array() && !groups.empty() && groups.size() < 65535);
+			m.native = true;
+			m.groups.reserve(groups.size());
+			std::set<std::string> files;
+			std::set<std::pair<std::string, uint32_t>> owners;
+			for (const auto& row : groups) {
+				const auto [lod, x, y] = row.at("chunk").get<std::array<int, 3>>();
+				Require((lod == 4 || lod == 8 || lod == 16) && x >= -512 && x <= 512 && y >= -512 && y <= 512);
+				const auto path = std::format("Tamriel.{}.{}.{}.bto", lod, x, y);
+				if (files.insert(path).second)
+					Verify("Data\\meshes\\terrain\\tamriel\\objects\\" + path, doc.at("sources").at(path));
+				auto& g = m.groups.emplace_back();
+				g.vertices = row.at("vertices").get<uint32_t>();
+				g.triangles = row.at("triangles").get<uint32_t>();
+				Require(g.vertices > 0 && g.vertices <= 65535 && g.triangles > 1 && g.triangles <= 65535);
+				auto& s = g.members.emplace_back();
+				s.name = row.at("shape").get<std::string>();
+				Require(s.name == "obj" || s.name == "objSnow" || s.name == "objSnowHD");
+				s.parentIndex = row.at("index").get<uint32_t>();
+				Require(owners.emplace(path, s.parentIndex).second);
+				s.desc = row.at("desc").get<uint64_t>();
+				s.key = { lod, x, y, int(g.vertices), int(g.triangles) };
+				auto c = row.at("center").get<std::array<float, 3>>();
+				s.center = { c[0], c[1], c[2] };
+				s.radius = row.at("radius").get<float>();
+				auto box = row.at("box").get<std::array<float, 6>>();
+				s.boxCenter = { box[0], box[1], box[2] };
+				s.extent = { box[3], box[4], box[5] };
+				s.bounded = true;
+				Require(std::isfinite(s.center.Length()) && s.radius > 0 && s.radius < 500000 &&
+				        std::isfinite(s.boxCenter.Length()) && std::isfinite(s.extent.Length()));
+				const auto& ranges = row.at("ranges");
+				Require(ranges.is_array() && ranges.size() >= 2 && ranges.size() <= 63);
+				uint32_t cursor = 0;
+				for (const auto& item : ranges) {
+					const auto a = item.get<std::array<int, 7>>();
+					Require(a[0] > 0 && a[0] % 3 == 0 && uint32_t(a[0]) <= 3 * g.triangles - cursor);
+					auto& part = g.ranges.emplace_back();
+					part.first = cursor;
+					part.count = static_cast<uint32_t>(a[0]);
+					cursor += part.count;
+					for (int k = 0; k < 3; ++k) {
+						part.low[k] = static_cast<float>(a[1+k]);
+						part.high[k] = static_cast<float>(a[4+k]);
+						Require(part.low[k] <= part.high[k] && part.low[k] >= c[k] - s.radius - 2.f &&
+						        part.high[k] <= c[k] + s.radius + 2.f);
+					}
+				}
+				Require(cursor == 3 * g.triangles);
+				m.lookup[s.key].push_back(&s);
+			}
+		}
+
 		void Read(Manager& m, const Json& doc)
 		{
+			if (doc.at("version") == 4)
+				return ReadNative(m, doc);
 			m.paged = doc.at("version") == 3;
 			m.fullRange = doc.at("version") == 2 || m.paged;
 			Require((doc.at("version") == 1 || m.fullRange) && doc.at("world") == "Tamriel");
@@ -929,6 +990,52 @@ namespace LodBatches
 			return true;
 		}
 
+		void PublishNative(Manager& m, const std::unordered_set<const Member*>& duplicates,
+			const std::map<Shape*, unsigned>& reuse)
+		{
+			std::vector<LabIndirect::ResidentPacket> scene;
+			auto& stat = m.stats;
+			for (auto& g : m.groups) {
+				auto& s = g.members.front();
+				auto* shape = s.original.get();
+				if (!shape)
+					continue;
+				if (duplicates.contains(&s) || reuse.at(shape) != 1) {
+					++stat.ambiguous;
+					continue;
+				}
+				const auto& data = shape->GetGeometryRuntimeData();
+				const auto* render = data.rendererData;
+				const auto* property = data.shaderProperty.get();
+				auto* chunk = shape->parent ? shape->parent->parent : nullptr;
+				const RE::NiMatrix3 identity{};
+				if (!render || !render->vertexBuffer || !render->indexBuffer || data.alphaProperty ||
+				    data.skinInstance || !property || !property->material ||
+				    property->material->GetType() != RE::BSShaderMaterial::Type::kLighting ||
+				    !chunk || s.parentIndex >= chunk->GetChildren().size() ||
+				    chunk->GetChildren()[static_cast<uint16_t>(s.parentIndex)].get() != shape->parent ||
+				    !(shape->world.rotate == identity)) {
+					++stat.rejected;
+					continue;
+				}
+				if (scene.size() >= 4096) {
+					++stat.held;
+					continue;
+				}
+				auto& packet = scene.emplace_back();
+				packet.slot = static_cast<uint32_t>(scene.size() - 1);
+				packet.geometry = shape;
+				packet.indices = REX::W32::AsReal(render->indexBuffer);
+				packet.members = g.ranges;
+				++stat.candidates;
+				++stat.active;
+				stat.sources += static_cast<uint32_t>(g.ranges.size());
+				stat.triangles += g.triangles;
+			}
+			if (!scene.empty())
+				LabIndirect::PublishResident(std::move(scene), true);
+		}
+
 		void Rebuild(Manager& m, Node* root, int mode)
 		{
 			auto begin = Clock::now();
@@ -949,6 +1056,14 @@ namespace LodBatches
 				for (auto& s : g.members)
 					if (s.original)
 						++reuse[s.original.get()];
+			if (m.native) {
+				PublishNative(m, duplicates, reuse);
+				m.applied = mode;
+				m.reason = "native";
+				++m.rebuilds;
+				m.rebuildNs += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-begin).count();
+				return;
+			}
 			if (mode > 1) {
 				m.bundle.reset(Node::Create(static_cast<uint16_t>(m.groups.size())));
 				Require(static_cast<bool>(m.bundle));
@@ -1102,6 +1217,12 @@ namespace LodBatches
 			f.seekg(0);
 			auto m = std::make_unique<Manager>();
 			Read(*m, Json::parse(f));
+			if (m->native) {
+				// The engine owns traversal, native object arrays and every segment.
+				logger::info("[LodBatches] verified index ranges for {} native shapes", m->groups.size());
+				manager.store(m.release());
+				return;
+			}
 			stl::write_vfunc<0x34, OnVisible<Node>>(RE::VTABLE_NiNode[0]);
 			stl::write_vfunc<0x34, OnVisible<RE::BSMultiBoundNode>>(RE::VTABLE_BSMultiBoundNode[0]);
 			if (m->fullRange)
@@ -1150,7 +1271,9 @@ namespace LodBatches
 			if (action != "set")
 				return { { "error", "Expected set or status" } };
 			int mode = args.value("mode", -1);
-			if (mode < 0 || mode > 7 || (mode >= 6 && !m->fullRange))
+			if (m->native && mode != 0 && mode != 8)
+				return { { "error", "Expected 0 or 8 for native BTO metadata" } };
+			if (!m->native && (mode < 0 || mode > 7 || (mode >= 6 && !m->fullRange)))
 				return { { "error", m->fullRange ? "Expected 0..7" : "Expected 0..5 for this manifest" } };
 			m->reset.store(false);
 			m->mode.store(mode);
@@ -1174,7 +1297,7 @@ namespace LodBatches
 			}
 		}
 		return {
-			{ "pageCount", m->pages.size() }, { "referencedPages", loadedPages }, { "referencedNifBytes", referencedBytes },
+			{ "native", m->native }, { "pageCount", m->pages.size() }, { "referencedPages", loadedPages }, { "referencedNifBytes", referencedBytes },
 			{ "root", m->parent && m->parent->GetRTTI() ? m->parent->GetRTTI()->GetName() : "" },
 			{ "reflectionViews", v ? v->reflectionViews.load() : 0 }, { "secondarySaved", v ? v->secondarySaved.load() : 0 },
 			{ "listViews", v ? v->listViews.load() : 0 }, { "plainViews", v ? v->plainViews.load() : 0 },

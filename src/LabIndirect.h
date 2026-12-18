@@ -40,7 +40,7 @@ namespace LabIndirect
 
 	// Published as one ordered list. No slot in this table is inferred from
 	// shader names or the order in which the current view visited geometry.
-	void PublishResident(std::vector<ResidentPacket>&& packets);
+	void PublishResident(std::vector<ResidentPacket>&& packets, bool nativeBuffers = false);
 	bool WantsPrepass() noexcept;
 	void PrepareVisibility(ID3D11DeviceContext*, const LabCulling::Frame&, ID3D11ShaderResourceView*, const char* unavailable) noexcept;
 

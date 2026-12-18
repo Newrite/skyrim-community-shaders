@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <nlohmann/json.hpp>
+#include <unordered_map>
 #include <wrl/client.h>
 
 namespace LabIndirect
@@ -33,6 +34,13 @@ namespace LabIndirect
 		Sample sample;
 		std::vector<ResidentPacket> packets;
 		std::vector<Buffer> keepAlive;
+		struct Identity
+		{
+			Buffer vertex;
+			RE::NiTransform transform;
+			uint32_t packet, count;
+		};
+		std::unordered_map<const RE::BSGeometry*, Identity> native;
 		std::array<uint32_t, 4096> bySlot{};
 		std::vector<uint64_t> masks;
 		std::vector<uint32_t> counts;
@@ -175,6 +183,7 @@ namespace LabIndirect
 		{
 			ready = {};
 			packets.clear();
+			native.clear();
 			keepAlive.clear();
 			indices.reset();
 			bySlot.fill(missing);
@@ -183,7 +192,7 @@ namespace LabIndirect
 			failed = false;
 		}
 
-		void Publish(std::vector<ResidentPacket>&& ordered)
+		void Publish(std::vector<ResidentPacket>&& ordered, bool nativeBuffers)
 		{
 			Clear();
 			keepAlive.reserve(ordered.size());
@@ -195,11 +204,43 @@ namespace LabIndirect
 					return;
 				}
 				bySlot[packet.slot] = static_cast<uint32_t>(keepAlive.size());
+				if (nativeBuffers) {
+					const auto* render = packet.geometry->GetGeometryRuntimeData().rendererData;
+					const auto& last = packet.members.back();
+					if (!render || !render->vertexBuffer || !render->indexBuffer || REX::W32::AsReal(render->indexBuffer) != packet.indices ||
+					    !native.emplace(packet.geometry, Identity{ Buffer(REX::W32::AsReal(render->vertexBuffer)),
+					                                       packet.geometry->world, bySlot[packet.slot], last.first + last.count }).second) {
+						Clear();
+						status = "invalid native geometry";
+						return;
+					}
+				}
 				members += static_cast<uint32_t>(packet.members.size());
 				keepAlive.emplace_back(packet.indices);
 			}
 			packets = std::move(ordered);
 			masks.resize(packets.size());
+		}
+
+		bool Native() const noexcept { return !native.empty(); }
+
+		// Native BTOs never enter the replacement list. The immediate draw
+		// must still bind the exact IB, VB, transform and full original range.
+		bool LookupNative(const RE::BSGeometry* geometry, uint32_t& slot, uint32_t& count) const noexcept
+		{
+			auto it = native.find(geometry);
+			if (it == native.end())
+				return false;
+			const auto& id = it->second;
+			const auto& packet = packets[id.packet];
+			const auto* render = geometry->GetGeometryRuntimeData().rendererData;
+			if (!render || !render->vertexBuffer || !render->indexBuffer ||
+				REX::W32::AsReal(render->vertexBuffer) != id.vertex.Get() || REX::W32::AsReal(render->indexBuffer) != packet.indices ||
+				std::memcmp(&geometry->world, &id.transform, sizeof(id.transform)))
+				return false;
+			slot = packet.slot;
+			count = id.count;
+			return true;
 		}
 
 		void Start(bool proof)
@@ -247,9 +288,9 @@ namespace LabIndirect
 				const auto& p = packets[i];
 				const auto& now = confirmed[p.slot];
 				masks[i] = 0;
-				if (now.epoch != epoch || now.ambiguous)
+				if (!Native() && (now.epoch != epoch || now.ambiguous))
 					continue;
-				if (now.geometry != p.geometry || now.indexCount != counts[i]) {
+				if (!Native() && (now.geometry != p.geometry || now.indexCount != counts[i])) {
 					++unpaired;
 					continue;
 				}
@@ -308,7 +349,7 @@ namespace LabIndirect
 		Json Report() const
 		{
 			return {
-				{ "status", status }, { "error", lastError }, { "packets", packets.size() }, { "members", members },
+				{ "status", status }, { "error", lastError }, { "packets", packets.size() }, { "members", members }, { "native", native.size() },
 				{ "attempts", attempts }, { "prepared", prepared }, { "bindings", bindings }, { "noDepth", noDepth },
 				{ "viewportMismatch", mismatchedViewport }, { "builds", builds }, { "unpaired", unpaired }, { "empty", empty },
 				{ "sample", { { "epoch", sample.epoch }, { "complete", sample.complete }, { "invalid", sample.invalid },
