@@ -5,8 +5,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <fstream>
+#include <span>
 #include <nlohmann/json.hpp>
+#include <set>
 #include <unordered_set>
 
 namespace OfflineBatches
@@ -20,7 +23,7 @@ namespace OfflineBatches
 		struct Source
 		{
 			RE::FormID ref, base;
-			std::string path;
+			std::string path, leaf;
 			RE::NiTransform transform;
 			uint32_t vertices, triangles;
 			RE::NiPointer<Shape> hidden;
@@ -33,7 +36,7 @@ namespace OfflineBatches
 			std::vector<Source> members;
 			RE::NiPoint3 origin;
 			RE::NiPointer<RE::NiNode> replacement;
-			uint32_t vertices{}, triangles{};
+			uint32_t vertices{}, triangles{}, retryFrames{};
 			std::string_view status;
 			bool failed{};
 		};
@@ -41,6 +44,8 @@ namespace OfflineBatches
 		struct Manager
 		{
 			std::vector<Batch> batches;
+			std::map<RE::FormID, std::set<std::string, std::less<>>> tracedLeaves;
+			bool namedLeaves{};
 			std::atomic<bool> enabled{}, pending{}, reset{};
 			std::atomic<bool> applied{}, settled{};
 			std::atomic<uint32_t> active{}, sources{}, failures{};
@@ -93,14 +98,16 @@ namespace OfflineBatches
 
 		void Parse(Manager& m, const Json& doc)
 		{
-			Require(doc.at("version") == 1 && doc.at("groups").is_array() && doc.at("groups").size() <= 512);
+			const auto version = doc.at("version").get<uint32_t>();
+			Require((version == 1 || version == 2) && doc.at("groups").is_array() && doc.at("groups").size() <= 512);
 			Require(doc.at("models").is_object() && doc.at("models").size() <= 64);
 			m.trace = doc.value("diagnostics", false);
+			m.namedLeaves = version == 2;
 			m.enabled = doc.at("enabled").get<bool>();
-			std::unordered_set<RE::FormID> owners;
+			std::set<std::pair<RE::FormID, std::string>> owners;
 			std::unordered_set<std::string> meshes;
 			for (const auto& [key, model] : doc.at("models").items()) {
-				Require(key.starts_with("architecture\\whiterun\\wrfarmfence\\wrfencebase"));
+				Require(version == 2 || key.starts_with("architecture\\whiterun\\wrfarmfence\\wrfencebase"));
 				Verify(key, model);
 			}
 			for (const auto& row : doc.at("groups")) {
@@ -115,11 +122,20 @@ namespace OfflineBatches
 					Source s{};
 					s.ref = item.at("ref").get<uint32_t>();
 					s.base = item.at("base").get<uint32_t>();
-					Require(s.ref && s.base && s.ref <= 0xffffff && s.base <= 0xffffff && owners.insert(s.ref).second);
+					Require(s.ref && s.base && s.ref <= 0xffffff && s.base <= 0xffffff);
+					if (version == 2) {
+						s.leaf = item.at("leaf").get<std::string>();
+						Require(!s.leaf.empty() && s.leaf.size() < 120 &&
+							s.leaf.find('\0') == std::string::npos);
+					}
+					Require(owners.emplace(s.ref, s.leaf).second);
+					if (m.trace && m.namedLeaves)
+						m.tracedLeaves[s.ref].insert(s.leaf);
 					s.path = item.at("model").get<std::string>();
 					const auto& model = doc.at("models").at(s.path);
-					s.vertices = model.at("vertices").get<uint32_t>();
-					s.triangles = model.at("triangles").get<uint32_t>();
+					const auto& geometry = version == 2 ? item : model;
+					s.vertices = geometry.at("vertices").get<uint32_t>();
+					s.triangles = geometry.at("triangles").get<uint32_t>();
 					Require(s.vertices && s.triangles && s.vertices <= 65535 && s.triangles <= 65535);
 					b.vertices += s.vertices;
 					b.triangles += s.triangles;
@@ -149,17 +165,47 @@ namespace OfflineBatches
 			return true;
 		}
 
-		Shape* Single(RE::NiNode* node, uint32_t vertices, uint32_t triangles)
+		Shape* FindLeaf(RE::NiNode* node, uint32_t vertices, uint32_t triangles, std::string_view leaf = {})
 		{
-			if (!node || node->GetChildren().size() != 1 || !node->GetChildren()[0])
+			if (!node || (leaf.empty() && node->GetChildren().size() != 1))
 				return nullptr;
-			auto* shape = node->GetChildren()[0]->AsTriShape();
+			Shape* shape = nullptr;
+			for (auto& child : node->GetChildren()) {
+				if (!child || (!leaf.empty() && std::string_view(child->name) != leaf))
+					continue;
+				if (shape || !child->AsTriShape())
+					return nullptr;
+				shape = child->AsTriShape();
+			}
 			if (!shape || shape->collisionObject || shape->GetTrishapeRuntimeData().vertexCount != vertices || shape->GetTrishapeRuntimeData().triangleCount != triangles)
 				return nullptr;
 			auto& g = shape->GetGeometryRuntimeData();
 			if (g.skinInstance || g.alphaProperty || !g.rendererData || !g.shaderProperty || !g.shaderProperty->material)
 				return nullptr;
 			return shape;
+		}
+
+		bool CompatibleLeaf(Shape& source, Shape& output)
+		{
+			auto* a = netimmerse_cast<RE::BSLightingShaderProperty*>(source.GetGeometryRuntimeData().shaderProperty.get());
+			auto* b = netimmerse_cast<RE::BSLightingShaderProperty*>(output.GetGeometryRuntimeData().shaderProperty.get());
+			using enum RE::BSShaderProperty::EShaderPropertyFlag;
+			using NiFlag = RE::NiAVObject::Flag;
+			const auto shadowFlags = static_cast<uint32_t>(NiFlag::kShadowCaster) | static_cast<uint32_t>(NiFlag::kShadowReceiver);
+			if (!a || !b || a->flags.underlying() != b->flags.underlying() ||
+				a->flags.any(kProjectedUV, kDecal, kDynamicDecal, kTreeAnim, kSnow) ||
+				((source.GetFlags().underlying() ^ output.GetFlags().underlying()) & shadowFlags))
+				return false;
+			auto* am = a->material;
+			auto* bm = b->material;
+			if (am->GetType() != RE::BSShaderMaterial::Type::kLighting || am->GetType() != bm->GetType() ||
+				am->GetFeature() != bm->GetFeature() || am->hashKey != bm->hashKey || !am->DoIsCopy(bm))
+				return false;
+			const auto* al = a->lightData;
+			const auto* bl = b->lightData;
+			if (!al || !bl)
+				return !al && !bl;
+			return al->activeLightMask == bl->activeLightMask && std::ranges::equal(al->lights, bl->lights);
 		}
 
 		void Restore(Batch& b)
@@ -208,15 +254,40 @@ namespace OfflineBatches
 					parent = root->parent;
 				if (parent != root->parent)
 					return "different parents";
-				auto* shape = Single(root->AsNode(), s.vertices, s.triangles);
+				if (!s.leaf.empty()) {
+					using enum RE::ExtraDataType;
+					auto& extra = ref->extraList;
+					if (ref->GetFormFlags() != 0 || extra.HasType(kEnableStateParent) ||
+						extra.HasType(kLinkedRef) || extra.HasType(kActivateRef) || extra.HasType(kActivateRefChildren))
+						return "conditional reference";
+					if (auto* fade = root->AsFadeNode(); fade && !(fade->GetRuntimeData().currentFade >= 0.999f))
+						return "fade";
+				}
+				auto* shape = FindLeaf(root->AsNode(), s.vertices, s.triangles, s.leaf);
 				if (!shape || shape->GetAppCulled() != bool(b.replacement) || (s.hidden && s.hidden.get() != shape))
 					return "geometry";
 				if (!Matches(shape->world, s.transform))
 					return "transform";
 				shapes[i++] = shape;
 			}
-			if (b.replacement)
-				return b.replacement->parent == parent ? "active" : "detached";
+			if (b.replacement) {
+				if (b.replacement->parent != parent)
+					return "detached";
+				if (!b.members.front().leaf.empty()) {
+					auto* combined = FindLeaf(b.replacement.get(), b.vertices, b.triangles);
+					if (!combined || !std::ranges::all_of(std::span(shapes).first(i), [combined](Shape* shape) {
+						return CompatibleLeaf(*shape, *combined);
+					})) {
+						b.retryFrames = 120;
+						return "runtime material or lights";
+					}
+				}
+				return "active";
+			}
+			if (b.retryFrames) {
+				--b.retryFrames;
+				return "runtime material or lights";
+			}
 			if (loaded)
 				return "queued";
 			loaded = true;
@@ -231,7 +302,7 @@ namespace OfflineBatches
 			process.scale = { 1, 1, 1 };
 			RE::NiPointer<RE::NiObject> clone(model->CreateClone(process));
 			RE::NiPointer<RE::NiNode> node(clone ? clone->AsNode() : nullptr);
-			auto* combined = Single(node.get(), b.vertices, b.triangles);
+			auto* combined = FindLeaf(node.get(), b.vertices, b.triangles);
 			if (!combined || node == model || node->collisionObject || node->parent || node->GetAppCulled() || combined->GetAppCulled()) {
 				b.failed = true;
 				return "invalid output";
@@ -266,6 +337,15 @@ namespace OfflineBatches
 				parent->UpdateUpwardPass(update);
 				b.failed = true;
 				return "bound";
+			}
+			if (!b.members.front().leaf.empty() &&
+				!std::ranges::all_of(std::span(shapes).first(i), [combined](Shape* shape) {
+					return CompatibleLeaf(*shape, *combined);
+				})) {
+				parent->DetachChild(node.get());
+				parent->UpdateUpwardPass(update);
+				b.retryFrames = 120;
+				return "runtime material or lights";
 			}
 			node->previousWorld = node->world;
 			combined->previousWorld = combined->world;
@@ -316,15 +396,25 @@ namespace OfflineBatches
 		std::ifstream in(manifest, std::ios::binary | std::ios::ate);
 		if (!in)
 			return;
-		if (GetModuleHandleW(L"SkyrimPrecombines.dll")) {
-			logger::warn("[OfflineBatches] Faster Objects present, keeping original scene");
-			return;
-		}
 		try {
 			Require(in.tellg() > 0 && in.tellg() < 16 * 1024 * 1024);
 			in.seekg(0);
 			auto m = std::make_unique<Manager>();
-			Parse(*m, Json::parse(in));
+			const auto doc = Json::parse(in);
+			if (GetModuleHandleW(L"SkyrimPrecombines.dll")) {
+				// This diagnostic lane leaves FO Hi-Z available. FO must not own
+				// precombined leaves while this manager changes app-cull flags.
+				const auto ini = std::filesystem::absolute(L"Data\\SKSE\\Plugins\\SkyrimPrecombines.ini");
+				constexpr auto missing = UINT{ 2 };
+				if (doc.at("version") != 2 || !doc.value("allowFasterObjectsHiZ", false) ||
+					GetPrivateProfileIntW(L"General", L"bEnabled", missing, ini.c_str()) != 0 ||
+					GetPrivateProfileIntW(L"General", L"bRuntimeBake", missing, ini.c_str()) != 0 ||
+					GetPrivateProfileIntW(L"Developer", L"bDeveloperShortcuts", missing, ini.c_str()) != 0) {
+					logger::warn("[OfflineBatches] Faster Objects precombine ownership is unverified");
+					return;
+				}
+			}
+			Parse(*m, doc);
 			if (m->batches.empty())
 				return;
 			diagnostics.store(m->trace);
@@ -360,8 +450,19 @@ namespace OfflineBatches
 			return;
 		const std::string_view name = geometry->name;
 		const bool batch = name.starts_with("csb_");
-		if (!batch && !name.starts_with("WRFenceBase"))
-			return;
+		if (!batch) {
+			auto* m = manager.load();
+			if (m && m->namedLeaves) {
+				const auto* ref = geometry->GetUserData();
+				if (!ref)
+					return;
+				const auto it = m->tracedLeaves.find(ref->GetFormID());
+				if (it == m->tracedLeaves.end() || !it->second.contains(name))
+					return;
+			} else if (!name.starts_with("WRFenceBase")) {
+				return;
+			}
+		}
 		if (auto* shape = geometry->AsTriShape()) {
 			(batch ? batchPasses : originalPasses).fetch_add(1, std::memory_order_relaxed);
 			(batch ? batchTriangles : originalTriangles).fetch_add(shape->GetTrishapeRuntimeData().triangleCount, std::memory_order_relaxed);
