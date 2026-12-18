@@ -10,6 +10,8 @@ The object LOD library is optional and separate from the near geometry library. 
 * `SKSE/Plugins/CommunityShaders/LodBatches.json` identifies the mesh and source BTO files by byte size and FNV-1a. Use only locally built, trusted assets. Regenerate the library when any source changes.
 * `SKSE/Plugins/CommunityShaders/LabCulling.hlsl` is the compute shader in this directory. The GPU survey compiles it on demand.
 
+To compare the adaptive variant, stage `LabCullingRefined.hlsl` under the same runtime filename `LabCulling.hlsl` before launch. The group test stays conservative. For a leaf the coarse level cannot reject, refine only overlapping child tiles. When the 64-sample or 48-tile budget is exhausted the leaf stays visible. Check both false rejections and remaining extra instances relative to the CPU base-depth reference. The standalone indirect geometry test and the live survey have different candidate sets.
+
 The matching local generator is `results/RenderLab/LodBake/Aggressive/aggressive.py` in the SkyLab workspace. Use `--without-lod4 --out results/RenderLab/LodBake/Aggressive/LOD8-16` for the runtime library. Run again with `--verify` to validate it. Its plans depend on local Tamriel BTOs and tagged DrawSurvey captures. Game assets and traces stay outside this repository.
 
 The v2 loader accepts full-range LOD8 and LOD16 groups only. It checks members, shape and parent data, original geometry bounds and segment ranges. LOD4 requires a live per-view segment mask, and the wider offline experiment is deliberately rejected by this loader.
