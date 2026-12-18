@@ -1,0 +1,472 @@
+#include "LabIndirect.h"
+#include "Globals.h"
+
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <mutex>
+#include <string_view>
+#include <utility>
+#include <vector>
+#include <new>
+
+#pragma comment(lib, "d3dcompiler.lib")
+
+namespace Util
+{
+	void SetResourceName(ID3D11DeviceChild*, const char*, ...);
+}
+
+namespace LabIndirect
+{
+	namespace
+	{
+		using Microsoft::WRL::ComPtr;
+
+		constexpr uint32_t MaxSlots = 4096;
+		constexpr uint32_t TableSize = MaxSlots * 2;
+		constexpr uint32_t MaxProbes = 32;
+		constexpr UINT ArgumentBytes = sizeof(D3D11_DRAW_INDEXED_INSTANCED_INDIRECT_ARGS);
+		static_assert(ArgumentBytes == 20 && std::has_single_bit(TableSize));
+
+		enum class Mode : uint8_t { Off, Audit, On };
+
+		enum class Count : uint8_t
+		{
+			Frames,
+			Confirmed,
+			InvalidConfirmation,
+			Ambiguous,
+			Scope,
+			ScopeBeforeConfirmation,
+			ScopeDuplicate,
+			ScopeMissingTarget,
+			LateConfirmation,
+			TagSeen,
+			TagUnconfirmed,
+			TagUnsupported,
+			Tagged,
+			CancelledTag,
+			DrawRangeRejected,
+			DrawBindingRejected,
+			DrawTargetRejected,
+			DrawStale,
+			Eligible,
+			Indirect,
+			Triangles,
+			ArgumentUpdates,
+			DeviceFailures,
+			Size
+		};
+
+		constexpr std::array names{
+			"frames", "confirmed", "invalidConfirmation", "ambiguous", "scope", "scopeBeforeConfirmation", "scopeDuplicate", "scopeMissingTarget", "lateConfirmation",
+			"tagSeen", "tagUnconfirmed", "tagUnsupported", "tagged", "cancelledTag",
+			"drawRangeRejected", "drawBindingRejected", "drawTargetRejected", "drawStale", "eligible",
+			"indirect", "triangles", "argumentUpdates", "deviceFailures"
+		};
+		static_assert(names.size() == static_cast<size_t>(Count::Size));
+
+		struct Packet
+		{
+			uint64_t epoch = 0;
+			const RE::BSGeometry* geometry = nullptr;
+			uint32_t slot = 0;
+			uint32_t indexCount = 0;
+			bool ambiguous = false;
+		};
+
+		struct Tag
+		{
+			uint64_t epoch = 0;
+			ID3D11Buffer* vertex = nullptr;
+			ID3D11Buffer* index = nullptr;
+			uint32_t slot = 0;
+			uint32_t indexCount = 0;
+			uint32_t stride = 0;
+		};
+
+		struct Trial
+		{
+			Mode mode = Mode::Off;
+			uint32_t remaining = 0;
+			uint32_t requested = 0;
+			uint64_t id = 0;
+			const char* status = "disabled";
+		};
+
+		struct ArgumentBuffer
+		{
+			ComPtr<ID3D11Device> device;
+			ComPtr<ID3D11Buffer> buffer;
+			std::array<uint32_t, MaxSlots> counts{};
+		};
+
+		std::mutex mutex;
+		Trial trial;
+		std::atomic<Mode> activeMode{ Mode::Off };
+		std::atomic_bool requested{ false };
+		std::atomic<uint64_t> epoch{ 0 };
+		std::array<std::atomic<uint64_t>, names.size()> metrics{};
+		std::array<Packet, TableSize> confirmedPackets{};
+		std::array<Packet, MaxSlots> bySlot{};
+		uint64_t confirmedEpoch = 0, sealedEpoch = 0;
+		ArgumentBuffer arguments;  // Immediate-context thread only.
+
+		thread_local ID3D11DeviceContext* opaqueContext = nullptr;
+		thread_local ID3D11Resource* opaqueDepth = nullptr;
+		thread_local uint64_t opaqueEpoch = 0;
+		thread_local Tag tag;
+
+		void Inc(Count count, uint64_t value = 1) noexcept
+		{
+			metrics[static_cast<size_t>(count)].fetch_add(value, std::memory_order_relaxed);
+		}
+
+		const char* Name(Mode mode) noexcept
+		{
+			switch (mode) {
+			case Mode::Audit: return "audit";
+			case Mode::On: return "on";
+			default: return "off";
+			}
+		}
+
+		Packet* Find(const RE::BSGeometry* geometry, uint64_t current, bool insert) noexcept
+		{
+			const auto key = reinterpret_cast<uintptr_t>(geometry);
+			const auto hash = ((key >> 4) ^ (key >> 17)) & (TableSize - 1);
+			for (uint32_t probe = 0; probe < MaxProbes; ++probe) {
+				auto& entry = confirmedPackets[(hash + probe) & (TableSize - 1)];
+				if (entry.epoch != current)
+					return insert ? &entry : nullptr;
+				if (entry.geometry == geometry)
+					return &entry;
+			}
+			return nullptr;
+		}
+
+		void Stop(const char* reason) noexcept
+		{
+			trial.mode = Mode::Off;
+			trial.remaining = 0;
+			trial.status = reason;
+			activeMode.store(Mode::Off);
+			requested.store(false);
+			epoch.fetch_add(1);
+		}
+
+		bool ReadyArguments(ID3D11DeviceContext* context) noexcept
+		{
+			ComPtr<ID3D11Device> device;
+			context->GetDevice(&device);
+			if (device.Get() == arguments.device.Get())
+				return static_cast<bool>(arguments.buffer);
+
+			arguments = {};
+			if (!device || device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0)
+				return false;
+
+			const D3D11_BUFFER_DESC desc{ MaxSlots * ArgumentBytes, D3D11_USAGE_DEFAULT, 0, 0,
+				D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, 0 };
+			if (FAILED(device->CreateBuffer(&desc, nullptr, &arguments.buffer)))
+				return false;
+
+			arguments.device = std::move(device);
+			Util::SetResourceName(arguments.buffer.Get(), "LabIndirect::Packet arguments");
+			return true;
+		}
+	}
+
+	void BeginFrame() noexcept
+	{
+		if (!requested.load(std::memory_order_acquire))
+			return;
+
+		std::scoped_lock lock(mutex);
+		if (!requested.load())
+			return;
+		if (trial.remaining == 0) {
+			Stop("complete");
+			return;
+		}
+		epoch.fetch_add(1);
+		activeMode.store(trial.mode);
+		trial.status = "active";
+		--trial.remaining;
+		Inc(Count::Frames);
+	}
+
+	uint64_t CurrentEpoch() noexcept
+	{
+		return activeMode.load(std::memory_order_acquire) == Mode::Off ? 0 : epoch.load(std::memory_order_acquire);
+	}
+
+	void InvalidateScene() noexcept
+	{
+		std::scoped_lock lock(mutex);
+		epoch.fetch_add(1);
+	}
+
+	void ConfirmFullPacket(uint64_t frame, int lodMode, uint32_t slot, const RE::BSGeometry* geometry,
+		uint64_t seenMask, uint64_t fullMask, uint32_t sourceIndexCount) noexcept
+	{
+		if (frame == 0 || !CurrentEpoch())
+			return;
+		std::scoped_lock lock(mutex);
+		if (frame != CurrentEpoch())
+			return;
+		if (lodMode != 4 || !geometry || slot >= MaxSlots || std::popcount(fullMask) < 2 || seenMask != fullMask || (fullMask & (fullMask + 1)) != 0 ||
+			sourceIndexCount == 0 || sourceIndexCount % 3 != 0 || sourceIndexCount > 65535u * 3u) {
+			Inc(Count::InvalidConfirmation);
+			return;
+		}
+
+		auto* entry = Find(geometry, frame, true);
+		auto& slotEntry = bySlot[slot];
+		if (!entry || entry->epoch == frame || slotEntry.epoch == frame) {
+			if (entry && entry->epoch == frame) {
+				entry->ambiguous = true;
+				bySlot[entry->slot].ambiguous = true;
+			}
+			if (slotEntry.epoch == frame) {
+				slotEntry.ambiguous = true;
+				if (auto* previous = Find(slotEntry.geometry, frame, false))
+					previous->ambiguous = true;
+				if (entry && entry->epoch != frame)
+					*entry = { frame, geometry, slot, sourceIndexCount, true };
+			}
+			Inc(Count::Ambiguous);
+			return;
+		}
+		if (sealedEpoch == frame) {
+			Inc(Count::LateConfirmation);
+			return;
+		}
+		*entry = { frame, geometry, slot, sourceIndexCount };
+		slotEntry = *entry;
+		confirmedEpoch = frame;
+		Inc(Count::Confirmed);
+	}
+
+	OpaqueScope::OpaqueScope(ID3D11DeviceContext* context) noexcept
+	{
+		const auto frame = CurrentEpoch();
+		if (!frame || !context || opaqueContext || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+			return;
+
+		Inc(Count::Scope);
+		{
+			std::scoped_lock lock(mutex);
+			if (frame != CurrentEpoch() || confirmedEpoch != frame) {
+				Inc(Count::ScopeBeforeConfirmation);
+				return;
+			}
+			if (sealedEpoch == frame) {
+				Inc(Count::ScopeDuplicate);
+				return;
+			}
+			sealedEpoch = frame;
+		}
+		if (!globals::game::renderer) {
+			Inc(Count::ScopeMissingTarget);
+			return;
+		}
+		const auto& mainDepth = globals::game::renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
+		opaqueDepth = REX::W32::AsReal(mainDepth.texture);
+		if (!opaqueDepth) {
+			Inc(Count::ScopeMissingTarget);
+			return;
+		}
+		opaqueContext = context;
+		opaqueEpoch = frame;
+		tag = {};
+		entered_ = true;
+	}
+
+	OpaqueScope::~OpaqueScope()
+	{
+		if (entered_) {
+			tag = {};
+			opaqueEpoch = 0;
+			opaqueContext = nullptr;
+			opaqueDepth = nullptr;
+		}
+	}
+
+	bool Busy() noexcept
+	{
+		return requested.load(std::memory_order_acquire);
+	}
+
+	bool Active() noexcept
+	{
+		return activeMode.load(std::memory_order_acquire) != Mode::Off;
+	}
+
+	bool MayTag() noexcept
+	{
+		return opaqueContext && opaqueEpoch == CurrentEpoch();
+	}
+
+	void CancelTag() noexcept
+	{
+		if (tag.epoch) {
+			tag = {};
+			Inc(Count::CancelledTag);
+		}
+	}
+
+	void TagLighting(const RE::BSRenderPass* pass) noexcept
+	{
+		tag = {};
+		if (!MayTag() || !pass || !pass->geometry || !pass->shader ||
+			pass->shader->shaderType.get() != RE::BSShader::Type::Lighting)
+			return;
+		auto* geometry = pass->geometry;
+		const auto* name = geometry->name.c_str();
+		if (!name || !std::string_view(name).starts_with("cslod_"))
+			return;
+		Inc(Count::TagSeen);
+
+		Packet candidate;
+		{
+			std::scoped_lock lock(mutex);
+			const auto* entry = Find(geometry, opaqueEpoch, false);
+			if (opaqueEpoch != CurrentEpoch() || !entry || entry->ambiguous || bySlot[entry->slot].ambiguous) {
+				Inc(Count::TagUnconfirmed);
+				return;
+			}
+			candidate = *entry;
+		}
+
+		const auto& data = geometry->GetGeometryRuntimeData();
+		auto* shape = geometry->AsTriShape();
+		const auto* renderer = data.rendererData;
+		const auto* property = data.shaderProperty.get();
+		const auto desc = std::bit_cast<uint64_t>(data.vertexDesc);
+		const auto stride = static_cast<uint32_t>(desc & 15u) * 4;
+		const auto* alpha = data.alphaProperty.get();
+		if (!shape || !renderer || !renderer->vertexBuffer || !renderer->indexBuffer ||
+			(alpha && (alpha->GetAlphaBlending() || alpha->GetAlphaTesting())) ||
+			data.skinInstance || property != pass->shaderProperty || !property || !property->material ||
+			property->material->GetType() != RE::BSShaderMaterial::Type::kLighting ||
+			(desc != 0x3B00007650408ull && desc != 0x1B00000650407ull) ||
+			static_cast<uint32_t>(shape->GetTrishapeRuntimeData().triangleCount) * 3 != candidate.indexCount) {
+			Inc(Count::TagUnsupported);
+			return;
+		}
+
+		tag = { candidate.epoch, REX::W32::AsReal(renderer->vertexBuffer), REX::W32::AsReal(renderer->indexBuffer),
+			candidate.slot, candidate.indexCount, stride };
+		Inc(Count::Tagged);
+	}
+
+	bool TryDraw(ID3D11DeviceContext* context, uint32_t count, uint32_t first, int32_t base) noexcept
+	{
+		if (!tag.epoch)
+			return false;
+		const auto expected = tag;
+		tag = {};
+		if (context != opaqueContext || expected.epoch != CurrentEpoch()) {
+			Inc(Count::DrawStale);
+			return false;
+		}
+		if (count != expected.indexCount || first != 0 || base != 0) {
+			Inc(Count::DrawRangeRejected);
+			return false;
+		}
+
+		ComPtr<ID3D11Buffer> vertex, index;
+		UINT stride = 0, vertexOffset = 0, indexOffset = 0;
+		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+		D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+		ComPtr<ID3D11InputLayout> layout;
+		context->IAGetVertexBuffers(0, 1, &vertex, &stride, &vertexOffset);
+		context->IAGetIndexBuffer(&index, &format, &indexOffset);
+		context->IAGetPrimitiveTopology(&topology);
+		context->IAGetInputLayout(&layout);
+		if (vertex.Get() != expected.vertex || index.Get() != expected.index ||
+			stride != expected.stride || vertexOffset != 0 || indexOffset != 0 ||
+			format != DXGI_FORMAT_R16_UINT || topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST || !layout) {
+			Inc(Count::DrawBindingRejected);
+			return false;
+		}
+
+		ComPtr<ID3D11DepthStencilView> depthView;
+		context->OMGetRenderTargets(0, nullptr, &depthView);
+		ComPtr<ID3D11Resource> depthResource;
+		if (depthView)
+			depthView->GetResource(&depthResource);
+		if (depthResource.Get() != opaqueDepth) {
+			Inc(Count::DrawTargetRejected);
+			return false;
+		}
+
+		// Commit under the same lock as disabling the experiment and scene invalidation.
+		std::scoped_lock lock(mutex);
+		const auto& candidate = bySlot[expected.slot];
+		if (expected.epoch != CurrentEpoch() || expected.epoch != candidate.epoch || candidate.ambiguous) {
+			Inc(Count::DrawStale);
+			return false;
+		}
+		Inc(Count::Eligible);
+		if (activeMode.load() != Mode::On)
+			return false;
+		if (!ReadyArguments(context)) {
+			Inc(Count::DeviceFailures);
+			Stop("indirect argument buffer unavailable");
+			return false;
+		}
+
+		const UINT offset = expected.slot * ArgumentBytes;
+		if (arguments.counts[expected.slot] != count) {
+			const D3D11_DRAW_INDEXED_INSTANCED_INDIRECT_ARGS draw{ count, 1, 0, 0, 0 };
+			const D3D11_BOX range{ offset, 0, 0, offset + ArgumentBytes, 1, 1 };
+			context->UpdateSubresource(arguments.buffer.Get(), 0, &range, &draw, 0, 0);
+			arguments.counts[expected.slot] = count;
+			Inc(Count::ArgumentUpdates);
+		}
+		context->DrawIndexedInstancedIndirect(arguments.buffer.Get(), offset);
+		Inc(Count::Indirect);
+		Inc(Count::Triangles, count / 3);
+		return true;
+	}
+
+	nlohmann::json Control(const nlohmann::json& args)
+	{
+		const auto action = args.value("action", "status");
+		std::scoped_lock lock(mutex);
+
+		if (action == "off") {
+			Stop("disabled");
+		} else if (action == "on" || action == "audit") {
+			if (REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97)
+				return { { "error", "Indirect trial requires Skyrim SE 1.5.97" } };
+			if (requested.load())
+				return { { "error", "An indirect trial is already active" } };
+			const auto frames = args.value("frames", 8u);
+			if (frames == 0 || frames > 120)
+				return { { "error", "frames must be in [1, 120]" } };
+			for (auto& metric : metrics)
+				metric.store(0, std::memory_order_relaxed);
+			trial = { action == "on" ? Mode::On : Mode::Audit, frames, frames, trial.id + 1, "queued" };
+			requested.store(true);
+		} else if (action != "status") {
+			return { { "error", "Unknown indirect action" } };
+		}
+
+		auto stats = nlohmann::json::object();
+		for (size_t i = 0; i < names.size(); ++i)
+			stats[names[i]] = metrics[i].load(std::memory_order_relaxed);
+		return { { "id", trial.id }, { "status", trial.status }, { "mode", Name(trial.mode) },
+			{ "requestedFrames", trial.requested }, { "remainingFrames", trial.remaining },
+			{ "active", activeMode.load() != Mode::Off }, { "metrics", std::move(stats) } };
+	}
+}

@@ -1,6 +1,9 @@
 #include "LodBatches.h"
+#include "LabIndirect.h"
+#include "LodSegments.h"
 #include <RE/B/BSMultiBoundAABB.h>
 #include <RE/B/BSMultiBound.h>
+#include <RE/B/BSSubIndexTriShape.h>
 
 #include <atomic>
 #include <bit>
@@ -8,6 +11,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -35,7 +39,9 @@ namespace LodBatches
 			RE::NiPoint3 boxCenter{}, extent{};
 			uint32_t parentIndex{};
 			bool bounded{};
+			LodSegments::Layout segments{};
 			Piece original{};
+			Node* originalParent{};
 		};
 
 		struct Group
@@ -43,7 +49,7 @@ namespace LodBatches
 			std::vector<Member> members;
 			std::string name;
 			uint32_t vertices{}, triangles{};
-			bool wide{};
+			bool wide{}, liveMask{}, alphaTest{};
 			Piece mesh;
 			bool active{}, suppressed{}, ready{};
 		};
@@ -114,15 +120,21 @@ namespace LodBatches
 				Require(g.name.starts_with("cslod_") && g.name.size() < 64);
 				g.wide = row.value("wide", false);
 				if (m.fullRange) {
-					Require(row.at("segmentPolicy") == "full-range");
-					g.wide = row.at("alphaTest").get<bool>() || row.at("shape") != "obj";
+					const auto& policy = row.at("segmentPolicy");
+					Require(policy == "full-range" || policy == "live-mask");
+					g.liveMask = policy == "live-mask";
+					g.alphaTest = row.at("alphaTest").get<bool>();
+					Require(row.at("category") == "other");
+					g.wide = g.alphaTest || row.at("shape") != "obj";
 				}
 				auto& members = row.at("members");
 				Require(members.is_array() && members.size() >= 2 && members.size() <= 63);
+				bool needsMask = false;
 				for (const auto& member : members) {
 					auto block = member.at("chunk").get<std::array<int, 3>>();
 					const auto [lod, x, y] = block;
-					Require((lod == 8 || lod == 16) && row.at("lod") == lod && x >= -512 && x <= 512 && y >= -512 && y <= 512);
+					Require((lod == 8 || lod == 16 || (m.fullRange && lod == 4)) &&
+					        row.at("lod") == lod && x >= -512 && x <= 512 && y >= -512 && y <= 512);
 					const auto path = std::format("Tamriel.{}.{}.{}.bto", lod, x, y);
 					Require(member.at("file") == path && used.emplace(path, member.at("parentIndex").get<int>()).second);
 					if (files.insert(path).second)
@@ -135,12 +147,22 @@ namespace LodBatches
 					s.name = member.at("shape").get<std::string>();
 					s.layer = member.at("parent").get<std::string>();
 					s.parentIndex = member.at("parentIndex").get<uint32_t>();
-					Require((s.name == "obj" || (m.fullRange && s.name == "objSnow")) && s.layer.empty());
+					Require((s.name == "obj" || (m.fullRange && (s.name == "objSnow" || (lod == 4 && s.name == "objSnowHD")))) && s.layer.empty());
 					if (m.fullRange) {
 						const auto& box = member.at("multibound");
 						const auto& seg = member.at("segments");
-						Require(seg.size() == 1 && seg.at(0).size() == 2 && seg.at(0).at(0) == 0 && seg.at(0).at(1) == nt &&
+						Require(seg.is_array() && !seg.empty() && seg.size() <= LodSegments::maxSegments &&
 						        member.at("desc") == row.at("desc") && row.at("shape").get<std::string>() == s.name && box.at("mode") == 1);
+						s.segments.count = static_cast<uint32_t>(seg.size());
+						s.segments.triangles = static_cast<uint32_t>(nt);
+						for (uint32_t i = 0; i < s.segments.count; ++i) {
+							Require(seg.at(i).is_array() && seg.at(i).size() == 2);
+							const auto [first, count] = seg.at(i).get<std::array<uint32_t, 2>>();
+							Require(first <= 3u * s.segments.triangles);
+							s.segments.ranges[i] = { first, count };
+						}
+						Require(s.segments.Valid());
+						needsMask |= lod == 4 || s.segments.count != 1;
 						const auto c = box.at("center").get<std::array<float, 3>>();
 						const auto e = box.at("extent").get<std::array<float, 3>>();
 						s.boxCenter = { c[0], c[1], c[2] };
@@ -157,7 +179,8 @@ namespace LodBatches
 					s.key = { lod, x, y, nv, nt };
 					g.members.push_back(std::move(s));
 				}
-				Require(g.vertices <= 65535 && g.triangles <= 65535 && row.at("vertices") == g.vertices && row.at("triangles") == g.triangles);
+				Require(g.liveMask == needsMask && g.vertices <= 65535 && g.triangles <= 65535 &&
+				        row.at("vertices") == g.vertices && row.at("triangles") == g.triangles);
 				m.groups.push_back(std::move(g));
 			}
 			RE::BSModelDB::DBTraits::ArgsType args{};
@@ -181,19 +204,84 @@ namespace LodBatches
 		// Modes 1 and 4 observe the engine's actual append stream for this camera.
 		// A detached library never enters vanilla culling. Only complete groups can
 		// replace a sequence of fully visible leaves before pass registration.
+		bool OwnedPath(Shape* shape, Node* root, bool requireVisible = true);
+		enum class LightingMatch : uint8_t
+		{
+			Ready, OutputMissing, Material, Fade, Transform, Alpha, Property, Effects, Shader, Parameters, LightList, AdditionalLights, Count
+		};
+		constexpr std::array lightingKeys{
+			"ready", "outputMissing", "material", "fade", "transform", "alpha", "property", "effectsOrFadeNode",
+			"shaderFlagsOrAlpha", "parameters", "lightList", "additionalLights"
+		};
+		static_assert(lightingKeys.size() == static_cast<size_t>(LightingMatch::Count));
+		LightingMatch CheckLighting(Shape* original, Shape* baked, bool alphaTest);
+
+		bool Opaque(const Shape& shape)
+		{
+			const auto* alpha = shape.GetGeometryRuntimeData().alphaProperty.get();
+			return !alpha || (!alpha->GetAlphaBlending() && !alpha->GetAlphaTesting());
+		}
+
+		LodSegments::Snapshot ReadSegments(RE::BSGeometry& geometry, const LodSegments::Layout& layout)
+		{
+			const auto* shape = geometry.AsSubIndexTriShape();
+			if (!shape)
+				return {};
+			const auto& data = shape->GetSubIndexedTrishapeRuntimeData();
+			const auto* segments = data.segmentData;
+			const auto count = data.numSegments;
+			const auto nonSegmented = data.nonSegmented;
+			const auto dirtyAtStart = data.unk170;
+			if (!segments || count != layout.count || count > LodSegments::maxSegments)
+				return {};
+			std::array<LodSegments::Record, LodSegments::maxSegments> records;
+			for (uint32_t i = 0; i < count; ++i) {
+				const auto& s = segments[i];
+				records[i] = { s.index, s.unkTriCount, s.numTris, s.unkFlags, s.flags };
+			}
+			if (data.segmentData != segments || data.numSegments != count || data.nonSegmented != nonSegmented)
+				return {};
+			return LodSegments::Read(layout, { records.data(), count }, dirtyAtStart || data.unk170, nonSegmented);
+		}
+
 		struct ViewPlan
 		{
-			struct Batch { Piece mesh; uint64_t full; };
-			struct Entry { uint16_t group; uint64_t bit; };
+			struct Batch
+			{
+				Piece mesh;
+				uint64_t full;
+				uint32_t firstInput;
+				uint16_t packetSlot;
+				bool liveMask, alphaTest;
+			};
+			struct Entry { uint16_t group; uint32_t input; uint64_t bit; };
+			struct Input { Piece shape; RE::NiPointer<Node> parent; LodSegments::Layout segments; RE::NiTransform transform; };
 			RE::NiPointer<Node> root, bundle;
-			std::vector<Piece> pinned;
+			std::vector<Input> inputs;
 			std::vector<Batch> batches;
 			std::unordered_map<const RE::BSGeometry*, Entry> byShape;
+			int mode{};
 			bool replace{};
 			bool includeReflections{};
+			std::mutex commitMutex;
+			bool valid{ true };
 			std::atomic<uint64_t> reflectionViews{}, secondarySaved{};
 			std::atomic<uint64_t> visits{}, primary{}, appends{}, complete{}, partial{}, emitted{}, saved{}, overflow{};
 			std::atomic<uint64_t> listViews{}, plainViews{}, collected{}, inScope{}, multiBounds{};
+			std::array<std::atomic<uint64_t>, static_cast<size_t>(LodSegments::Result::Count)> segmentResults{};
+			std::array<std::atomic<uint64_t>, lightingKeys.size()> lighting{};
+			std::atomic<uint64_t> segmentViews{}, segmentGroups{}, segmentIncomplete{}, segmentAlpha{}, segmentOrder{};
+			std::atomic<uint64_t> segmentChanged{}, segmentDetached{}, segmentState{}, segmentUnsupported{}, segmentMask{};
+
+			[[nodiscard]] bool UsesSegments() const noexcept { return mode >= 6; }
+
+			void CountSegment(const Batch& batch, const LodSegments::Snapshot& snapshot)
+			{
+				++segmentResults[static_cast<size_t>(snapshot.result)];
+				segmentMask.store(snapshot.required | (uint64_t(snapshot.requested) << 16) |
+					(uint64_t(snapshot.emitted) << 32) | (uint64_t(batch.packetSlot) << 48) |
+					(uint64_t(snapshot.result) << 60) | (1ull << 63), std::memory_order_relaxed);
+			}
 		};
 		std::atomic<std::shared_ptr<ViewPlan>> visibility{};
 		std::atomic<Node*> trackedRoot{};
@@ -205,11 +293,19 @@ namespace LodBatches
 		};
 		struct View
 		{
-			struct Call { RE::BSGeometry* shape; int32_t alpha; uint16_t group; };
-			struct State { uint64_t seen; int32_t alpha; bool invalid; bool sent; };
+			struct Call
+			{
+				RE::BSGeometry* shape;
+				int32_t alpha;
+				uint16_t group;
+				uint32_t input{}, ordinal{};
+				LodSegments::Snapshot segments{};
+			};
+			struct State { uint64_t seen, listed; int32_t alpha; bool invalid; bool sent; };
 			ViewPlan* plan;
 			RE::NiCullingProcess* process;
 			RE::BSCullingProcess* target;
+			uint64_t epoch;
 			uint32_t n;
 			uint32_t received;
 			uint32_t parents;
@@ -217,6 +313,98 @@ namespace LodBatches
 			bool secondary;
 			State groups[4096];
 			Call calls[4096];
+
+			void FinishSegmentView(RE::BSGeometryListCullingProcess& list, uint32_t begin)
+			{
+				std::scoped_lock lock(plan->commitMutex);
+				if (!plan->valid || passThrough || trackedRoot.load(std::memory_order_relaxed) != plan->root.get())
+					return;
+				auto& array = list.objectArray;
+				const auto end = array.size();
+				if (end < begin || list.isGroupingAlphas) {
+					++plan->segmentUnsupported;
+					return;
+				}
+				for (uint32_t i = 0; i < end; ++i) {
+					if (auto it = plan->byShape.find(array[i].get() ? array[i]->AsGeometry() : nullptr); it != plan->byShape.end()) {
+						const auto& entry = it->second;
+						auto& state = groups[entry.group];
+						if (i < begin || (state.listed & entry.bit)) {
+							state.invalid = true;
+							++plan->segmentOrder;
+						}
+						state.listed |= entry.bit;
+					}
+				}
+				for (uint32_t i = 0; i < n; ++i) {
+					const auto& call = calls[i];
+					auto& state = groups[call.group];
+					const auto& batch = plan->batches[call.group];
+					const auto& input = plan->inputs[call.input];
+					if (state.invalid || state.seen != batch.full)
+						continue;
+					if (state.listed != state.seen || call.ordinal < begin || call.ordinal >= end ||
+						array[call.ordinal].get() != call.shape) {
+						state.invalid = true;
+						++plan->segmentOrder;
+					} else if (input.shape->parent != input.parent.get() || input.shape->GetAppCulled() ||
+						input.shape->world != input.transform ||
+						!OwnedPath(input.shape.get(), plan->root.get())) {
+						state.invalid = true;
+						++plan->segmentDetached;
+					} else if (ReadSegments(*call.shape, input.segments) != call.segments) {
+						state.invalid = true;
+						++plan->segmentChanged;
+					} else {
+						const auto reason = batch.mesh ? CheckLighting(input.shape.get(), batch.mesh.get(), batch.alphaTest) :
+						                                 LightingMatch::OutputMissing;
+						plan->lighting[static_cast<size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
+						if (reason != LightingMatch::Ready) {
+							state.invalid = true;
+							++plan->segmentState;
+						}
+					}
+				}
+
+				for (uint32_t i = 0; i < n; ++i) {
+					auto& state = groups[calls[i].group];
+					if (state.sent)
+						continue;
+					state.sent = true;
+					if (state.seen != plan->batches[calls[i].group].full) {
+						state.invalid = true;
+						++plan->segmentIncomplete;
+					}
+					if (state.invalid)
+						++plan->partial;
+					else
+						++plan->segmentGroups;
+				}
+				plan->appends += n;
+				if (plan->mode != 7)
+					return;
+				uint32_t write = begin;
+				for (uint32_t i = begin; i < end; ++i) {
+					auto it = plan->byShape.find(array[i].get() ? array[i]->AsGeometry() : nullptr);
+					if (it == plan->byShape.end() || groups[it->second.group].invalid ||
+						!groups[it->second.group].seen) {
+						if (write != i)
+							array[write] = std::move(array[i]);
+						++write;
+						continue;
+					}
+					auto& state = groups[it->second.group];
+					const auto& batch = plan->batches[it->second.group];
+					if (state.sent) {
+						state.sent = false;
+						array[write++] = batch.mesh;
+						++plan->emitted;
+					}
+				}
+				while (array.size() > write)
+					array.pop_back();
+				plan->saved += end - write;
+			}
 
 			void Flush(bool fallback)
 			{
@@ -238,9 +426,24 @@ namespace LodBatches
 						continue;
 					if (full && b.mesh) {
 						if (first) {
+							const auto beforeAppend = epoch ? target->objectArray.size() : 0u;
 							target->AppendVirtual(*b.mesh, c.alpha);
 							saved += std::popcount(s.seen) - 1;
 							++sent;
+							if (epoch && !fallback && !secondary && plan->mode == 4 && c.alpha == -1 &&
+								target->objectArray.size() == beforeAppend + 1 && target->objectArray.back().get() == b.mesh.get() &&
+								!b.liveMask && !b.alphaTest && Opaque(*b.mesh)) {
+								const auto count = static_cast<uint32_t>(std::popcount(b.full));
+								bool allSegmentsVisible = true;
+								for (uint32_t j = 0; j < count && allSegmentsVisible; ++j) {
+									const auto& input = plan->inputs[b.firstInput + j];
+									allSegmentsVisible = Opaque(*input.shape) &&
+										ReadSegments(*input.shape, input.segments).result == LodSegments::Result::Full;
+								}
+								if (allSegmentsVisible)
+									LabIndirect::ConfirmFullPacket(epoch, plan->mode, b.packetSlot, b.mesh.get(), s.seen, b.full,
+										3u * b.mesh->GetTrishapeRuntimeData().triangleCount);
+							}
 						}
 					} else {
 						target->AppendVirtual(*c.shape, c.alpha);
@@ -270,20 +473,61 @@ namespace LodBatches
 			if (v->n == std::size(v->calls)) {
 				v->passThrough = true;
 				++v->plan->overflow;
-				v->Flush(true);
+				if (!v->plan->UsesSegments())
+					v->Flush(true);
 				return func(process, geometry, alpha);
 			}
-			const auto [group, bit] = it->second;
+			const auto [group, input, bit] = it->second;
 			auto& s = v->groups[group];
 			if (!s.seen)
 				s.alpha = alpha;
 			s.invalid |= s.alpha != alpha || (s.seen & bit) != 0;
 			s.seen |= bit;
+			if (v->plan->UsesSegments()) {
+				if constexpr (!List) {
+					v->passThrough = true;
+					++v->plan->segmentUnsupported;
+					return func(process, geometry, alpha);
+				}
+				const auto ordinal = process->objectArray.size();
+				const bool direct = alpha == -1 && !process->isGroupingAlphas;
+				func(process, geometry, alpha);
+				const auto snapshot = ReadSegments(geometry, v->plan->inputs[input].segments);
+				if (!direct) {
+					s.invalid = true;
+					++v->plan->segmentAlpha;
+				} else if (process->objectArray.size() != ordinal + 1 || process->objectArray.back().get() != &geometry) {
+					s.invalid = true;
+					++v->plan->segmentOrder;
+				}
+				s.invalid |= snapshot.result != LodSegments::Result::Full;
+				v->calls[v->n++] = { &geometry, alpha, group, input, ordinal, snapshot };
+				return;
+			}
 			v->target = process;
 			v->calls[v->n++] = { &geometry, alpha, group };
 			if (!v->plan->replace)
 				func(process, geometry, alpha);
 		}
+
+		struct OnSegmentVisible
+		{
+			static void thunk(RE::BSSubIndexTriShape* shape, RE::NiCullingProcess* process, int32_t alpha)
+			{
+				// This callback precedes the native no-active-ranges check. It can
+				// observe an empty mask even when the shape is never appended.
+				if (auto* v = currentView; v && v->process == process && v->plan->UsesSegments()) {
+					if (auto it = v->plan->byShape.find(shape); it != v->plan->byShape.end()) {
+						const auto& entry = it->second;
+						v->plan->CountSegment(v->plan->batches[entry.group],
+							ReadSegments(*shape, v->plan->inputs[entry.input].segments));
+					}
+				}
+				func(shape, process, alpha);
+			}
+			inline static REL::Relocation<decltype(thunk)> func;
+		};
+
 		template <class T>
 		struct OnVisible
 		{
@@ -310,6 +554,10 @@ namespace LodBatches
 				const auto vtable = *reinterpret_cast<const uintptr_t*>(process);
 				const bool list = vtable == RE::VTABLE_BSGeometryListCullingProcess[0].address();
 				const bool plain = vtable == RE::VTABLE_BSCullingProcess[0].address();
+				if (plan->UsesSegments() && (!list || !main)) {
+					++plan->segmentUnsupported;
+					return func(node, process, alpha);
+				}
 				if (list)
 					++plan->listViews;
 				else if (plain)
@@ -319,17 +567,25 @@ namespace LodBatches
 				static thread_local View view;
 				view.plan = plan.get();
 				view.process = process;
+				view.epoch = main && plan->mode == 4 ? LabIndirect::CurrentEpoch() : 0;
 				view.n = 0;
 				view.received = 0;
 				view.parents = 0;
 				view.passThrough = false;
 				view.secondary = !main;
 				std::fill_n(view.groups, plan->batches.size(), View::State{});
-				currentView = &view;
-				func(node, process, alpha);
-				currentView = nullptr;
-				if (view.n)
+				{
+					struct Scope { ~Scope() { currentView = nullptr; } } scope;
+					currentView = &view;
+					func(node, process, alpha);
+				}
+				if (plan->UsesSegments()) {
+					++plan->segmentViews;
+					if (view.n)
+						view.FinishSegmentView(*static_cast<RE::BSGeometryListCullingProcess*>(cull), before);
+				} else if (view.n) {
 					view.Flush(false);
+				}
 				plan->inScope += view.received;
 				plan->multiBounds += view.parents;
 				if (cull && cull->objectArray.size() > before)
@@ -343,19 +599,29 @@ namespace LodBatches
 			auto plan = std::make_shared<ViewPlan>();
 			plan->root = m.parent;
 			plan->bundle = m.bundle;
-			plan->replace = mode >= 4;
+			plan->mode = mode;
+			plan->replace = mode == 4 || mode == 5;
 			plan->includeReflections = mode == 5;
-			for (auto& g : m.groups) {
+			for (uint16_t i = 0; i < m.groups.size(); ++i) {
+				auto& g = m.groups[i];
 				if (!g.ready || (plan->replace && !g.active))
 					continue;
 				auto group = static_cast<uint16_t>(plan->batches.size());
+				const auto firstInput = static_cast<uint32_t>(plan->inputs.size());
 				uint64_t bit = 1;
 				for (auto& s : g.members) {
-					plan->pinned.push_back(s.original);
-					Require(plan->byShape.emplace(s.original.get(), ViewPlan::Entry{ group, bit }).second);
+					const auto input = static_cast<uint32_t>(plan->inputs.size());
+					auto segments = s.segments;
+					if (!segments.count) {
+						segments.count = 1;
+						segments.triangles = static_cast<uint32_t>(s.key[4]);
+						segments.ranges[0] = { 0, segments.triangles };
+					}
+					plan->inputs.push_back({ s.original, RE::NiPointer<Node>(s.original->parent), segments, s.original->world });
+					Require(plan->byShape.emplace(s.original.get(), ViewPlan::Entry{ group, input, bit }).second);
 					bit <<= 1;
 				}
-				plan->batches.push_back({ g.mesh, bit - 1 });
+				plan->batches.push_back({ g.active ? g.mesh : Piece{}, bit - 1, firstInput, i, g.liveMask, g.alphaTest });
 			}
 			visibility.store(plan);
 			trackedRoot.store(m.parent.get());
@@ -364,7 +630,11 @@ namespace LodBatches
 		void Clear(Manager& m)
 		{
 			trackedRoot.store(nullptr);
-			visibility.store(nullptr);
+			LabIndirect::InvalidateScene();
+			if (auto previous = visibility.exchange(nullptr); previous && previous->UsesSegments()) {
+				std::scoped_lock lock(previous->commitMutex);
+				previous->valid = false;
+			}
 			if (m.bundle && m.bundle->parent) {
 				auto* p = m.bundle->parent;
 				p->DetachChild(m.bundle.get());
@@ -376,6 +646,7 @@ namespace LodBatches
 					if (g.suppressed && s.original)
 						s.original->SetAppCulled(false);
 					s.original.reset();
+					s.originalParent = nullptr;
 				}
 				g.active = g.suppressed = g.ready = false;
 				g.mesh.reset();
@@ -387,34 +658,35 @@ namespace LodBatches
 			m.applied = 0;
 		}
 
-		bool OwnedPath(Shape* shape, Node* root)
+		bool OwnedPath(Shape* shape, Node* root, bool requireVisible)
 		{
 			auto* p = shape->parent;
 			for (int n = 0; p && n < 6; n++, p = p->parent) {
 				if (p == root)
 					return true;
-				if (p->GetAppCulled())
+				if (requireVisible && p->GetAppCulled())
 					break;
 			}
 			return false;
 		}
 
-		void Visit(Manager& m, Node* n, int depth, std::unordered_set<const Member*>& duplicates)
+		void Visit(Manager& m, Node* n, int depth, bool segmentMode, std::unordered_set<const Member*>& duplicates)
 		{
-			if (depth > 5 || n->GetAppCulled())
+			if (depth > 5 || (!segmentMode && n->GetAppCulled()))
 				return;
 			for (const auto& obj : n->GetChildren()) {
-				if (!obj || obj->GetAppCulled())
+				if (!obj || (!segmentMode && obj->GetAppCulled()))
 					continue;
 				if (auto* sub = obj->AsNode()) {
-					Visit(m, sub, depth + 1, duplicates);
+					Visit(m, sub, depth + 1, segmentMode, duplicates);
 					continue;
 				}
 				auto* sh = obj->AsTriShape();
 				if (!sh)
 					continue;
 				++m.stats.visited;
-				if ((sh->world.scale != 8.f && sh->world.scale != 16.f) || !n->name.empty() || sh->GetUserData())
+				if ((sh->world.scale != 8.f && sh->world.scale != 16.f && !(segmentMode && sh->world.scale == 4.f)) ||
+					!n->name.empty() || sh->GetUserData())
 					continue;
 				const auto& t = sh->GetTrishapeRuntimeData();
 				const auto& pos = sh->world.translate;
@@ -452,6 +724,7 @@ namespace LodBatches
 							++m.stats.moved;
 					}
 					s->original.reset(sh);
+					s->originalParent = n;
 					++m.stats.matches;
 				}
 			}
@@ -475,7 +748,51 @@ namespace LodBatches
 			       (m == n || m->DoIsCopy(n));
 		}
 
-		bool MakeMesh(Manager& m, Group& group, uint16_t index)
+		bool SameLights(const RE::BSShaderPropertyLightData& a, const RE::BSShaderPropertyLightData& b)
+		{
+			return a.activeLightMask == b.activeLightMask && std::ranges::equal(a.lights, b.lights);
+		}
+
+		LightingMatch CheckLighting(Shape* original, Shape* baked, bool alphaTest)
+		{
+			if (!Compatible(original, baked))
+				return LightingMatch::Material;
+			if (original->GetFadeAmount() != 1.0f || baked->GetFadeAmount() != 1.0f)
+				return LightingMatch::Fade;
+			if (original->previousWorld != original->world || baked->previousWorld != baked->world ||
+				original->world.rotate != RE::NiMatrix3{} || baked->world != RE::NiTransform{})
+				return LightingMatch::Transform;
+			const auto& originalData = original->GetGeometryRuntimeData();
+			const auto& bakedData = baked->GetGeometryRuntimeData();
+			const auto* alpha = originalData.alphaProperty.get();
+			if (alphaTest ? (!alpha || alpha->GetAlphaBlending() || !alpha->GetAlphaTesting()) : !Opaque(*original))
+				return LightingMatch::Alpha;
+			const auto* a = netimmerse_cast<RE::BSLightingShaderProperty*>(originalData.shaderProperty.get());
+			const auto* b = netimmerse_cast<RE::BSLightingShaderProperty*>(bakedData.shaderProperty.get());
+			using enum RE::BSShaderProperty::EShaderPropertyFlag;
+			if (!a || !b || a == b)
+				return LightingMatch::Property;
+			if (a->effectData || b->effectData || a->fadeNode || b->fadeNode)
+				return LightingMatch::Effects;
+			if (a->flags.any(kMultiIndexSnow, kProjectedUV, kTreeAnim, kEffectLighting, kRefraction, kTempRefraction,
+					kDecal, kDynamicDecal, kScreendoorAlphaFade) ||
+				!std::isfinite(a->alpha) || a->alpha != 1.0f)
+				return LightingMatch::Shader;
+			const bool parametersEqual = bool(a->emissiveColor) == bool(b->emissiveColor) &&
+				(!a->emissiveColor || *a->emissiveColor == *b->emissiveColor) &&
+				a->emissiveMult == b->emissiveMult && a->forcedDarkness == b->forcedDarkness &&
+				a->specularLODFade == b->specularLODFade && a->envmapLODFade == b->envmapLODFade &&
+				a->projectedUVParams == b->projectedUVParams && a->projectedUVColor == b->projectedUVColor;
+			if (!parametersEqual)
+				return LightingMatch::Parameters;
+			if (!SameLights(a->lightingLightData, b->lightingLightData))
+				return LightingMatch::LightList;
+			if (bool(a->lightData) != bool(b->lightData) || (a->lightData && !SameLights(*a->lightData, *b->lightData)))
+				return LightingMatch::AdditionalLights;
+			return LightingMatch::Ready;
+		}
+
+		bool MakeMesh(Manager& m, Group& group, uint16_t index, bool independentProperty)
 		{
 			auto* source = m.library->GetChildren()[index]->AsTriShape();
 			RE::NiCloningProcess process{};
@@ -490,7 +807,7 @@ namespace LodBatches
 				return false;
 			if (auto* alpha = original.alphaProperty.get())
 				mesh->AttachProperty(alpha);
-			if (!Compatible(group.members[0].original.get(), mesh)) {
+			if (independentProperty || !Compatible(group.members[0].original.get(), mesh)) {
 				// Loading BTOs may adjust shader flags and settings. Clone a live property,
 				// never share a render-pass list between two different geometries.
 				RE::NiCloningProcess shaderProcess{};
@@ -526,7 +843,7 @@ namespace LodBatches
 					continue;
 				m.roots.emplace_back(node);
 				++stat.blocks;
-				Visit(m, node, 0, duplicates);
+				Visit(m, node, 0, mode >= 6, duplicates);
 			}
 			std::map<Shape*, unsigned> reuse;
 			for (auto& g : m.groups)
@@ -541,6 +858,10 @@ namespace LodBatches
 			}
 			for (uint16_t i = 0; i < m.groups.size(); ++i) {
 				auto& g = m.groups[i];
+				if (mode < 6 && g.liveMask) {
+					++stat.held;
+					continue;
+				}
 				if (std::ranges::any_of(g.members, [](const auto& s) { return !s.original; })) {
 					++stat.missing;
 					continue;
@@ -549,7 +870,7 @@ namespace LodBatches
 					++stat.ambiguous;
 					continue;
 				}
-				if (std::ranges::any_of(g.members, [&](const auto& s) { return !OwnedPath(s.original.get(), root); })) {
+				if (std::ranges::any_of(g.members, [&](const auto& s) { return !OwnedPath(s.original.get(), root, mode < 6); })) {
 					++stat.ancestor;
 					continue;
 				}
@@ -563,7 +884,7 @@ namespace LodBatches
 					++stat.held;
 					continue;
 				}
-				if (!MakeMesh(m, g, i))
+				if (!MakeMesh(m, g, i, mode >= 6))
 					++stat.badOutput;
 			}
 			if (m.bundle && m.bundle->GetChildren().size()) {
@@ -630,7 +951,9 @@ namespace LodBatches
 				if (!g.mesh || g.mesh->parent != m.bundle.get() || g.mesh->GetAppCulled())
 					return true;
 				for (auto& s : g.members)
-					if (s.original->GetAppCulled() != g.suppressed || !OwnedPath(s.original.get(),root))
+					if (m.applied >= 6 ?
+							(s.original->parent != s.originalParent || !OwnedPath(s.original.get(), root, false)) :
+							(s.original->GetAppCulled() != g.suppressed || !OwnedPath(s.original.get(), root)))
 						return true;
 			}
 			return false;
@@ -679,6 +1002,8 @@ namespace LodBatches
 			Read(*m, Json::parse(f));
 			stl::write_vfunc<0x34, OnVisible<Node>>(RE::VTABLE_NiNode[0]);
 			stl::write_vfunc<0x34, OnVisible<RE::BSMultiBoundNode>>(RE::VTABLE_BSMultiBoundNode[0]);
+			if (m->fullRange)
+				stl::write_vfunc<0x34, OnSegmentVisible>(RE::VTABLE_BSSubIndexTriShape[0]);
 			stl::write_vfunc<0x18, Append<false>>(RE::VTABLE_BSCullingProcess[0]);
 			stl::write_vfunc<0x18, Append<true>>(RE::VTABLE_BSGeometryListCullingProcess[0]);
 			logger::info("[LodBatches] validated {} groups, waiting for explicit activation", m->groups.size());
@@ -723,14 +1048,21 @@ namespace LodBatches
 			if (action != "set")
 				return { { "error", "Expected set or status" } };
 			int mode = args.value("mode", -1);
-			if (mode < 0 || mode > 5)
-				return { { "error", "Expected 0..5" } };
+			if (mode < 0 || mode > 7 || (mode >= 6 && !m->fullRange))
+				return { { "error", m->fullRange ? "Expected 0..7" : "Expected 0..5 for this manifest" } };
 			m->reset.store(false);
 			m->mode.store(mode);
 			Tick(*m);
 		}
 		const auto& s = m->stats;
 		auto v = visibility.load();
+		const auto segmentMask = v ? v->segmentMask.load(std::memory_order_relaxed) : 0;
+		auto lighting = nlohmann::json::object();
+		for (size_t i = 0; i < lightingKeys.size(); ++i)
+			lighting[lightingKeys[i]] = v ? v->lighting[i].load(std::memory_order_relaxed) : 0;
+		auto segmentCount = [&](LodSegments::Result reason) {
+			return v ? v->segmentResults[static_cast<size_t>(reason)].load(std::memory_order_relaxed) : 0;
+		};
 		return {
 			{ "root", m->parent && m->parent->GetRTTI() ? m->parent->GetRTTI()->GetName() : "" },
 			{ "reflectionViews", v ? v->reflectionViews.load() : 0 }, { "secondarySaved", v ? v->secondarySaved.load() : 0 },
@@ -741,6 +1073,20 @@ namespace LodBatches
 			{ "appends", v ? v->appends.load() : 0 }, { "complete", v ? v->complete.load() : 0 },
 			{ "partial", v ? v->partial.load() : 0 }, { "emitted", v ? v->emitted.load() : 0 },
 			{ "saved", v ? v->saved.load() : 0 }, { "overflow", v ? v->overflow.load() : 0 },
+			{ "segments", {
+				{ "views", v ? v->segmentViews.load() : 0 }, { "eligibleGroups", v ? v->segmentGroups.load() : 0 },
+				{ "lighting", std::move(lighting) },
+				{ "missingMember", v ? v->segmentIncomplete.load() : 0 }, { "deferredAlpha", v ? v->segmentAlpha.load() : 0 },
+				{ "arrayMismatch", v ? v->segmentOrder.load() : 0 }, { "changed", v ? v->segmentChanged.load() : 0 },
+				{ "detachedOrMoved", v ? v->segmentDetached.load() : 0 }, { "materialOrOutput", v ? v->segmentState.load() : 0 },
+				{ "unsupportedView", v ? v->segmentUnsupported.load() : 0 },
+				{ "full", segmentCount(LodSegments::Result::Full) }, { "partialOrEmpty", segmentCount(LodSegments::Result::Partial) },
+				{ "dirty", segmentCount(LodSegments::Result::Dirty) }, { "unavailable", segmentCount(LodSegments::Result::Unavailable) },
+				{ "layoutMismatch", segmentCount(LodSegments::Result::LayoutMismatch) }, { "invalidDraw", segmentCount(LodSegments::Result::InvalidDraw) },
+				{ "last", { { "observed", bool(segmentMask >> 63) }, { "required", segmentMask & 0xFFFF }, { "requested", (segmentMask >> 16) & 0xFFFF },
+					{ "emitted", (segmentMask >> 32) & 0xFFFF }, { "packetSlot", (segmentMask >> 48) & 0xFFF },
+					{ "result", (segmentMask >> 60) & 7 } } },
+			} },
 			{ "available", true }, { "mode", m->applied }, { "requested", m->mode.load() },
 			{ "state", m->reason }, { "groups", m->groups.size() }, { "blocks", s.blocks }, { "visited", s.visited },
 			{ "matches", s.matches }, { "descChanges", s.descChanges }, { "rejected", s.rejected },
