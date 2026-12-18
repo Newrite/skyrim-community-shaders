@@ -58,7 +58,7 @@ namespace
 	{
 		const auto& tracked = globals::game::shadowState->GetRuntimeData().viewPort;
 		const auto& graphics = globals::game::graphicsState->GetRuntimeData();
-		auto viewportKey = std::tuple{ tracked.TopLeftX, tracked.TopLeftY, tracked.Width, tracked.Height,
+		auto viewportKey = std::tuple{ tracked.topLeftX, tracked.topLeftY, tracked.width, tracked.height,
 			graphics.dynamicResolutionWidthRatio, graphics.dynamicResolutionHeightRatio, !!graphics.dynamicResolutionLock };
 		static thread_local std::optional<decltype(viewportKey)> previous;
 		if (previous == viewportKey)
