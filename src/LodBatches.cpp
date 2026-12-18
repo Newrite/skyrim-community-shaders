@@ -50,8 +50,17 @@ namespace LodBatches
 			std::string name;
 			uint32_t vertices{}, triangles{};
 			bool wide{}, liveMask{}, alphaTest{};
+			uint16_t page{};
 			Piece mesh;
 			bool active{}, suppressed{}, ready{};
+		};
+
+		struct Page
+		{
+			std::string path;
+			uint32_t first{}, count{}, bytes{};
+			RE::NiPointer<Node> model;
+			bool used{};
 		};
 
 		struct Metrics
@@ -66,7 +75,10 @@ namespace LodBatches
 			std::vector<Group> groups;
 			bool fullRange{};
 			std::map<Key, std::vector<Member*>> lookup;
-			RE::NiPointer<Node> library, bundle;
+			std::vector<Page> pages;
+			bool paged{};
+			RE::NiPointer<Node> bundle;
+			std::vector<uint16_t> activeGroups;
 			std::vector<RE::NiPointer<Node>> roots;
 			RE::NiPointer<Node> parent;
 			std::atomic<int> mode{ 0 };
@@ -101,15 +113,33 @@ namespace LodBatches
 
 		void Read(Manager& m, const Json& doc)
 		{
-			m.fullRange = doc.at("version") == 2;
+			m.paged = doc.at("version") == 3;
+			m.fullRange = doc.at("version") == 2 || m.paged;
 			Require((doc.at("version") == 1 || m.fullRange) && doc.at("world") == "Tamriel");
 			if (m.fullRange)
 				Require(doc.at("visibility") == "all-members-full-per-pass");
 			auto& groups = doc.at("groups");
 			Require(groups.is_array() && !groups.empty() && groups.size() <= 4096);
-			const auto mesh = doc.at("mesh").get<std::string>();
-			Require(mesh == "meshes\\csbatches\\lodbatches.nif");
-			Verify("Data\\" + mesh, doc);
+			if (m.paged) {
+				const auto& pages = doc.at("pages");
+				Require(pages.is_array() && !pages.empty() && pages.size() <= 32);
+				uint32_t next = 0;
+				for (const auto& page : pages) {
+					const auto path = std::format("meshes\\csbatches\\worldlod{}.nif", m.pages.size());
+					const auto count = page.at("count").get<uint32_t>();
+					Require(page.at("mesh") == path && page.at("first") == next &&
+					        count > 0 && count <= 768 && next + count <= groups.size());
+					Verify("Data\\" + path, page);
+					m.pages.push_back({ path, next, count, page.at("size").get<uint32_t>() });
+					next += count;
+				}
+				Require(next == groups.size());
+			} else {
+				const auto mesh = doc.at("mesh").get<std::string>();
+				Require(mesh == "meshes\\csbatches\\lodbatches.nif");
+				Verify("Data\\" + mesh, doc);
+				m.pages.push_back({ mesh, 0, static_cast<uint32_t>(groups.size()), doc.at("size").get<uint32_t>() });
+			}
 			std::set<std::string> files;
 			std::set<std::pair<std::string, int>> used;
 			m.groups.reserve(groups.size());
@@ -133,7 +163,7 @@ namespace LodBatches
 				for (const auto& member : members) {
 					auto block = member.at("chunk").get<std::array<int, 3>>();
 					const auto [lod, x, y] = block;
-					Require((lod == 8 || lod == 16 || (m.fullRange && lod == 4)) &&
+					Require((lod == 8 || lod == 16 || (m.fullRange && lod == 4) || (m.paged && lod == 32)) &&
 					        row.at("lod") == lod && x >= -512 && x <= 512 && y >= -512 && y <= 512);
 					const auto path = std::format("Tamriel.{}.{}.{}.bto", lod, x, y);
 					Require(member.at("file") == path && used.emplace(path, member.at("parentIndex").get<int>()).second);
@@ -183,22 +213,39 @@ namespace LodBatches
 				        row.at("vertices") == g.vertices && row.at("triangles") == g.triangles);
 				m.groups.push_back(std::move(g));
 			}
+			for (uint16_t i = 0; i < m.pages.size(); ++i) {
+				const auto& page = m.pages[i];
+				for (uint32_t j = page.first; j < page.first + page.count; ++j) {
+					auto& group = m.groups[j];
+					group.page = i;
+					if (m.paged)
+						Require(group.name == std::format("cslod_{}", j));
+					for (auto& s : group.members)
+						m.lookup[s.key].push_back(&s);
+				}
+			}
+		}
+
+		// A page is demanded only when its first full, compatible group is resident.
+		// The catalog alone owns no renderer buffers while the experiment is off.
+		void LoadPage(Manager& m, Page& page)
+		{
 			RE::BSModelDB::DBTraits::ArgsType args{};
 			args.unk8 = false;
 			args.unkA = false;
 			args.postProcess = false;
-			Require(RE::BSModelDB::Demand(mesh.c_str(), m.library, args) == RE::BSResource::ErrorCode::kNone);
-			Require(m.library && m.library->GetChildren().size() == m.groups.size());
-			for (uint16_t i = 0; i < m.groups.size(); ++i) {
-				auto& g = m.groups[i];
-				auto& obj = m.library->GetChildren()[i];
+			RE::NiPointer<Node> model;
+			Require(RE::BSModelDB::Demand(page.path.c_str(), model, args) == RE::BSResource::ErrorCode::kNone);
+			Require(model && model->GetChildren().size() == page.count);
+			for (uint16_t i = 0; i < page.count; ++i) {
+				auto& g = m.groups[page.first + i];
+				auto& obj = model->GetChildren()[i];
 				auto* shape = obj ? obj->AsTriShape() : nullptr;
 				Require(shape && shape->GetTrishapeRuntimeData().vertexCount == g.vertices && shape->GetTrishapeRuntimeData().triangleCount == g.triangles);
 				auto& data = shape->GetGeometryRuntimeData();
 				Require(data.rendererData && !data.skinInstance && data.shaderProperty && data.shaderProperty->material && !shape->collisionObject);
-				for (auto& s : g.members)
-					m.lookup[s.key].push_back(&s);
 			}
+			page.model = std::move(model);
 		}
 
 		// Modes 1 and 4 observe the engine's actual append stream for this camera.
@@ -633,7 +680,7 @@ namespace LodBatches
 			trackedRoot.store(m.parent.get());
 		}
 
-		void Clear(Manager& m)
+		void Clear(Manager& m, bool rebuilding = false)
 		{
 			trackedRoot.store(nullptr);
 			LabIndirect::InvalidateScene();
@@ -658,6 +705,12 @@ namespace LodBatches
 				g.mesh.reset();
 			}
 			m.bundle.reset();
+			m.activeGroups.clear();
+			for (auto& page : m.pages) {
+				page.used = false;
+				if (!rebuilding)
+					page.model.reset();
+			}
 			m.parent.reset();
 			m.roots.clear();
 			m.stats = {};
@@ -808,7 +861,11 @@ namespace LodBatches
 
 		bool MakeMesh(Manager& m, Group& group, uint16_t index, bool independentProperty)
 		{
-			auto* source = m.library->GetChildren()[index]->AsTriShape();
+			auto& page = m.pages[group.page];
+			if (!page.model)
+				LoadPage(m, page);
+			page.used = true;
+			auto* source = page.model->GetChildren()[static_cast<uint16_t>(index - page.first)]->AsTriShape();
 			RE::NiCloningProcess process{};
 			process.scale = { 1, 1, 1 };
 			RE::NiPointer<RE::NiObject> clone(source->CreateClone(process));
@@ -847,7 +904,7 @@ namespace LodBatches
 		void Rebuild(Manager& m, Node* root, int mode)
 		{
 			auto begin = Clock::now();
-			Clear(m);
+			Clear(m, true);
 			m.parent.reset(root);
 			auto& stat = m.stats;
 			std::unordered_set<const Member*> duplicates;
@@ -928,6 +985,7 @@ namespace LodBatches
 						g.suppressed = true;
 					}
 					g.active = true;
+					m.activeGroups.push_back(static_cast<uint16_t>(&g - m.groups.data()));
 					++stat.active;
 					stat.sources += static_cast<uint32_t>(g.members.size());
 					stat.triangles += g.triangles;
@@ -935,6 +993,9 @@ namespace LodBatches
 				if (mode < 4)
 					root->UpdateUpwardPass(update);
 			}
+			for (auto& page : m.pages)
+				if (!page.used)
+					page.model.reset();
 			if (mode == 1 || mode >= 4)
 				Publish(m, mode);
 			m.applied = mode;
@@ -959,9 +1020,8 @@ namespace LodBatches
 			}
 			if (i != m.roots.size())
 				return true;
-			for (auto& g : m.groups) {
-				if (!g.active)
-					continue;
+			for (const auto slot : m.activeGroups) {
+				const auto& g = m.groups[slot];
 				if (!g.mesh || g.mesh->parent != m.bundle.get() || g.mesh->GetAppCulled())
 					return true;
 				for (auto& s : g.members)
@@ -1077,7 +1137,16 @@ namespace LodBatches
 		auto segmentCount = [&](LodSegments::Result reason) {
 			return v ? v->segmentResults[static_cast<size_t>(reason)].load(std::memory_order_relaxed) : 0;
 		};
+		uint64_t referencedBytes = 0;
+		uint32_t loadedPages = 0;
+		for (const auto& page : m->pages) {
+			if (page.model) {
+				referencedBytes += page.bytes;
+				++loadedPages;
+			}
+		}
 		return {
+			{ "pageCount", m->pages.size() }, { "referencedPages", loadedPages }, { "referencedNifBytes", referencedBytes },
 			{ "root", m->parent && m->parent->GetRTTI() ? m->parent->GetRTTI()->GetName() : "" },
 			{ "reflectionViews", v ? v->reflectionViews.load() : 0 }, { "secondarySaved", v ? v->secondarySaved.load() : 0 },
 			{ "listViews", v ? v->listViews.load() : 0 }, { "plainViews", v ? v->plainViews.load() : 0 },

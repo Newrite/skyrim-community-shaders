@@ -164,8 +164,8 @@ namespace LabGpuReplay
 				throw std::runtime_error("cannot open LodBatches.json");
 			const auto doc = nlohmann::json::parse(stream);
 			const auto version = doc.at("version").get<uint32_t>();
-			if ((version != 1 && version != 2) || doc.at("world") != "Tamriel" ||
-				(version == 2 && doc.at("visibility") != "all-members-full-per-pass"))
+			if (version < 1 || version > 3 || doc.at("world") != "Tamriel" ||
+				(version >= 2 && doc.at("visibility") != "all-members-full-per-pass"))
 				throw std::runtime_error("unsupported LodBatches.json");
 			const auto& packets = doc.at("groups");
 			if (!packets.is_array() || packets.empty() || packets.size() > 20000)
@@ -182,7 +182,7 @@ namespace LabGpuReplay
 				if (!leaves.is_array() || leaves.empty() || capture.instances.size() + leaves.size() > 100000)
 					throw std::runtime_error("invalid manifest member count");
 				const auto group = static_cast<uint32_t>(capture.groups.size());
-				const bool tryBox = capture.request.boxPadding > 0 && version == 2 &&
+				const bool tryBox = capture.request.boxPadding > 0 && version >= 2 &&
 					!packet.value("alphaTest", true) && packet.value("category", "") == "other" &&
 					(packet.value("lod", 0u) == 8 || packet.value("lod", 0u) == 16);
 				Bounds combined{};
