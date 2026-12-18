@@ -55,9 +55,20 @@ namespace LabTriangleOrder
 
 		bool Hash(const void* data, ULONG bytes, Digest& result) noexcept
 		{
-			return BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
-			           const_cast<PUCHAR>(static_cast<const UCHAR*>(data)), bytes,
-			           result.data(), static_cast<ULONG>(result.size())) >= 0;
+			// Use the SDK baseline targeted by this project, including pre-Win10
+			// headers without the pseudo-handles and the one-shot API.
+			BCRYPT_ALG_HANDLE provider{};
+			if (BCryptOpenAlgorithmProvider(&provider, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
+				return false;
+			BCRYPT_HASH_HANDLE hash{};
+			bool ok = false;
+			if (BCryptCreateHash(provider, &hash, nullptr, 0, nullptr, 0, 0) >= 0) {
+				ok = BCryptHashData(hash, const_cast<PUCHAR>(static_cast<const UCHAR*>(data)), bytes, 0) >= 0 &&
+				     BCryptFinishHash(hash, result.data(), static_cast<ULONG>(result.size()), 0) >= 0;
+				BCryptDestroyHash(hash);
+			}
+			BCryptCloseAlgorithmProvider(provider, 0);
+			return ok;
 		}
 
 		struct LoadShape
