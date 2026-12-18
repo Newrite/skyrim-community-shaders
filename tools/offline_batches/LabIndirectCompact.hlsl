@@ -18,6 +18,47 @@ ByteAddressBuffer VisibleArguments : register(t4);
 RWByteAddressBuffer CompactIndices : register(u0);
 RWByteAddressBuffer Arguments : register(u1);
 
+#ifdef LAB_VISIBLE_MEMBERS
+// Cull only a zero instance count with the exact native member range.
+// Malformed records retain that member in either backend.
+bool Hidden(uint id, Range range)
+{
+	const uint address = id * 20;
+	const uint4 record = VisibleArguments.Load4(address);
+	return all(record == uint4(range.indexCount, 0, range.firstIndex, 0)) &&
+		VisibleArguments.Load(address + 16) == 0;
+}
+
+// Native IB mode requires an already authorized *full* packet. Keep the
+// interior holes to avoid copying or changing even one R16 index. All offsets
+// remain relative to the original bound index buffer, including odd starts.
+[numthreads(64, 1, 1)]
+void SpanR16(uint3 id : SV_DispatchThreadID)
+{
+	uint packetCount, stride;
+	Packets.GetDimensions(packetCount, stride);
+	if (id.x >= packetCount)
+		return;
+	const Packet packet = Packets[id.x];
+	uint first = 0;
+	uint end = 0;
+	[loop] for (uint k = 0; k < packet.memberCount; ++k)
+	{
+		const uint i = packet.firstMember + k;
+		const Range range = Members[i];
+		if (!Hidden(i, range))
+		{
+			if (end == 0)
+				first = range.firstIndex;
+			end = range.firstIndex + range.indexCount;
+		}
+	}
+	const uint dst = id.x * 20;
+	Arguments.Store4(dst, uint4(end - first, end != 0 ? 1 : 0, first, 0));
+	Arguments.Store(dst + 16, 0);
+}
+#endif
+
 groupshared uint Sources[64];
 groupshared uint Ends[64];
 groupshared uint Kept;
@@ -51,12 +92,7 @@ void CompactR16(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
 				continue;
 			const Range range = Members[packet.firstMember + member];
 #ifdef LAB_VISIBLE_MEMBERS
-			// A zero instance count is authoritative only for a matching
-			// one-member record. Unexpected arguments leave the member intact.
-			const uint argOffset = (packet.firstMember + member) * 20;
-			const uint4 record = VisibleArguments.Load4(argOffset);
-			if (all(record == uint4(range.indexCount, 0, range.firstIndex, 0)) &&
-				VisibleArguments.Load(argOffset + 16) == 0)
+			if (Hidden(packet.firstMember + member, range))
 				continue;
 #endif
 			Sources[Kept] = range.firstIndex;

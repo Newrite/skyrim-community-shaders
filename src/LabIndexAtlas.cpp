@@ -40,6 +40,7 @@ namespace LabIndirect
 		ComPtr<ID3D11DeviceContext> context;
 		ComPtr<ID3D11ComputeShader> shader, visibleShader;
 		size_t members{};
+		bool spanOnly{};
 		ComPtr<ID3D11Buffer> masks, compacted, drawArgs;
 		std::array<ComPtr<ID3D11ShaderResourceView>, 4> inputs;
 		std::array<ComPtr<ID3D11UnorderedAccessView>, 2> outputs;
@@ -131,7 +132,8 @@ namespace LabIndirect
 	PersistentIndices::PersistentIndices() = default;
 	PersistentIndices::~PersistentIndices() = default;
 
-	bool PersistentIndices::Load(ID3D11DeviceContext* context, std::span<const IndexSource> sources, const wchar_t* shaderPath)
+	bool PersistentIndices::Load(ID3D11DeviceContext* context, std::span<const IndexSource> sources, const wchar_t* shaderPath,
+		IndexMode mode)
 	try {
 		if (data_)
 			data_->view = {};
@@ -139,7 +141,10 @@ namespace LabIndirect
 			sources.empty() || sources.size() > MaxSlots)
 			return false;
 
+		if (mode != IndexMode::NativeSpan && mode != IndexMode::Compact)
+			return false;
 		auto next = std::make_unique<Data>();
+		next->spanOnly = mode == IndexMode::NativeSpan;
 		next->context = context;
 		context->GetDevice(&next->device);
 		if (!next->device || next->device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0)
@@ -171,9 +176,10 @@ namespace LabIndirect
 			}
 			const UINT padded = (indices + 1u) & ~1u;
 			constexpr UINT MaxAtlasIndices = 1u << 25;
-			if (indices * 2 > desc.ByteWidth || padded > MaxAtlasIndices - atlasIndexCount)
+			if (indices * 2 > desc.ByteWidth || (!next->spanOnly && padded > MaxAtlasIndices - atlasIndexCount))
 				return false;
-			atlasIndexCount += padded;
+			if (!next->spanOnly)
+				atlasIndexCount += padded;
 			const uint64_t mask = members == 64 ? ~0ull : (1ull << members) - 1;
 			next->packets.push_back({ ComPtr<ID3D11Buffer>(source.nativeIndexBuffer), indices, mask });
 		}
@@ -183,11 +189,10 @@ namespace LabIndirect
 		const UINT masksBytes = packetCount * 8;
 		constexpr UINT Raw = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
 		auto* device = next->device.Get();
-		ComPtr<ID3D11Buffer> nativeAtlas;
 		next->members = ranges.size();
 		const auto compile = [&](ID3D11ComputeShader** out, const D3D_SHADER_MACRO* macros) {
 			ComPtr<ID3DBlob> code, diagnostics;
-			if (FAILED(D3DCompileFromFile(shaderPath, macros, nullptr, "CompactR16", "cs_5_0",
+			if (FAILED(D3DCompileFromFile(shaderPath, macros, nullptr, next->spanOnly ? "SpanR16" : "CompactR16", "cs_5_0",
 					D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
 					0, &code, &diagnostics))) {
 				if (diagnostics)
@@ -197,33 +202,39 @@ namespace LabIndirect
 			return SUCCEEDED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, out));
 		};
 		constexpr D3D_SHADER_MACRO visible[] = { { "LAB_VISIBLE_MEMBERS", "1" }, { nullptr, nullptr } };
-		if (!compile(next->shader.GetAddressOf(), nullptr) || !compile(next->visibleShader.GetAddressOf(), visible) ||
-			!CreateIndexBuffer(device, "Native index atlas", bytes, D3D11_BIND_SHADER_RESOURCE, Raw, 0, nullptr, &nativeAtlas) ||
-			!CreateIndexBuffer(device, "Compacted index atlas", bytes, D3D11_BIND_INDEX_BUFFER | D3D11_BIND_UNORDERED_ACCESS,
-				Raw, 0, nullptr, &next->compacted) ||
-			!CreateIndexBuffer(device, "Compacted arguments", argsBytes, D3D11_BIND_UNORDERED_ACCESS,
+		if (!compile(next->visibleShader.GetAddressOf(), visible) ||
+			!CreateIndexBuffer(device, "Packet arguments", argsBytes, D3D11_BIND_UNORDERED_ACCESS,
 				Raw | D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, 0, nullptr, &next->drawArgs) ||
-			!CreateIndexBuffer(device, "View masks", masksBytes, D3D11_BIND_SHADER_RESOURCE,
-				D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 8, nullptr, &next->masks) ||
 			!StructuredIndexSRV(device, "Packets", packetCount * sizeof(Data::Packet), sizeof(Data::Packet),
 				packets.data(), &next->inputs[0]) ||
 			!StructuredIndexSRV(device, "Members", static_cast<UINT>(ranges.size() * sizeof(Data::Range)), sizeof(Data::Range),
 				ranges.data(), &next->inputs[1]) ||
-			FAILED(device->CreateShaderResourceView(next->masks.Get(), nullptr, &next->inputs[2])) ||
-			!RawIndexSRV(device, nativeAtlas.Get(), bytes, &next->inputs[3]) ||
-			!RawIndexUAV(device, "Compacted index atlas", next->compacted.Get(), bytes, &next->outputs[0]) ||
-			!RawIndexUAV(device, "Compacted arguments", next->drawArgs.Get(), argsBytes, &next->outputs[1]))
+			!RawIndexUAV(device, "Packet arguments", next->drawArgs.Get(), argsBytes, &next->outputs[1]))
 			return false;
-		Util::SetResourceName(next->shader.Get(), "LabIndirect::CompactR16");
-		Util::SetResourceName(next->visibleShader.Get(), "LabIndirect::CompactVisibleR16");
-		Util::SetResourceName(next->inputs[2].Get(), "LabIndirect::View masks SRV");
-
+		Util::SetResourceName(next->visibleShader.Get(), next->spanOnly ? "LabIndirect::SpanR16" : "LabIndirect::CompactVisibleR16");
 		next->preparedMasks.resize(packetCount);
-		for (size_t i = 0; i < packets.size(); ++i) {
-			const auto& source = next->packets[i];
-			const D3D11_BOX range{ 0, 0, 0, source.count * 2, 1, 1 };
-			context->CopySubresourceRegion(nativeAtlas.Get(), 0, packets[i].sourceIndex * 2, 0, 0,
-				source.buffer.Get(), 0, &range);
+
+		if (!next->spanOnly) {
+			ComPtr<ID3D11Buffer> nativeAtlas;
+			if (!compile(next->shader.GetAddressOf(), nullptr) ||
+				!CreateIndexBuffer(device, "Native index atlas", bytes, D3D11_BIND_SHADER_RESOURCE, Raw, 0, nullptr, &nativeAtlas) ||
+				!CreateIndexBuffer(device, "Compacted index atlas", bytes, D3D11_BIND_INDEX_BUFFER | D3D11_BIND_UNORDERED_ACCESS,
+					Raw, 0, nullptr, &next->compacted) ||
+				!CreateIndexBuffer(device, "View masks", masksBytes, D3D11_BIND_SHADER_RESOURCE,
+					D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 8, nullptr, &next->masks) ||
+				FAILED(device->CreateShaderResourceView(next->masks.Get(), nullptr, &next->inputs[2])) ||
+				!RawIndexSRV(device, nativeAtlas.Get(), bytes, &next->inputs[3]) ||
+				!RawIndexUAV(device, "Compacted index atlas", next->compacted.Get(), bytes, &next->outputs[0]))
+				return false;
+			Util::SetResourceName(next->shader.Get(), "LabIndirect::CompactR16");
+			Util::SetResourceName(next->inputs[2].Get(), "LabIndirect::View masks SRV");
+
+			for (size_t i = 0; i < packets.size(); ++i) {
+				const auto& source = next->packets[i];
+				const D3D11_BOX range{ 0, 0, 0, source.count * 2, 1, 1 };
+				context->CopySubresourceRegion(nativeAtlas.Get(), 0, packets[i].sourceIndex * 2, 0, 0,
+					source.buffer.Get(), 0, &range);
+			}
 		}
 		data_ = std::move(next);
 		return true;
@@ -259,11 +270,16 @@ namespace LabIndirect
 		data.view = {};
 		if (context != data.context.Get() || !view.epoch || !view.pass || masks.size() != data.packets.size())
 			return false;
-		for (size_t i = 0; i < masks.size(); ++i)
-			if ((masks[i] & ~data.packets[i].fullMask) != 0)
+		if (data.spanOnly && !visibility)
+			return false;
+		for (size_t i = 0; i < masks.size(); ++i) {
+			const auto full = data.packets[i].fullMask;
+			if ((masks[i] & ~full) != 0 || (data.spanOnly && masks[i] && masks[i] != full))
 				return false;
+		}
 
-		context->UpdateSubresource(data.masks.Get(), 0, nullptr, masks.data(), 0, 0);
+		if (!data.spanOnly)
+			context->UpdateSubresource(data.masks.Get(), 0, nullptr, masks.data(), 0, 0);
 		const CompactState saved(context);
 		ID3D11ShaderResourceView* inputs[]{ data.inputs[0].Get(), data.inputs[1].Get(),
 			data.inputs[2].Get(), data.inputs[3].Get(), visibility };
@@ -271,7 +287,8 @@ namespace LabIndirect
 		context->CSSetShader(visibility ? data.visibleShader.Get() : data.shader.Get(), nullptr, 0);
 		context->CSSetShaderResources(0, 5, inputs);
 		context->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
-		context->Dispatch(static_cast<UINT>(data.packets.size()), 1, 1);
+		const auto count = static_cast<UINT>(data.packets.size());
+		context->Dispatch(data.spanOnly ? (count + 63) / 64 : count, 1, 1);
 		ID3D11ShaderResourceView* clearInputs[5]{};
 		ID3D11UnorderedAccessView* clearOutputs[2]{};
 		context->CSSetShaderResources(0, 5, clearInputs);
@@ -303,9 +320,11 @@ namespace LabIndirect
 		if (original.Get() != data_->packets[slot].buffer.Get() || format != DXGI_FORMAT_R16_UINT || offset != 0)
 			return false;
 
-		context->IASetIndexBuffer(data_->compacted.Get(), DXGI_FORMAT_R16_UINT, 0);
+		if (!data_->spanOnly)
+			context->IASetIndexBuffer(data_->compacted.Get(), DXGI_FORMAT_R16_UINT, 0);
 		context->DrawIndexedInstancedIndirect(data_->drawArgs.Get(), slot * ArgumentBytes);
-		context->IASetIndexBuffer(original.Get(), format, offset);
+		if (!data_->spanOnly)
+			context->IASetIndexBuffer(original.Get(), format, offset);
 		return true;
 	}
 }

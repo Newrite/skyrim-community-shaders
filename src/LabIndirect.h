@@ -65,6 +65,8 @@ namespace LabIndirect
 		bool operator==(const ViewToken&) const = default;
 	};
 
+	enum class IndexMode { Compact, NativeSpan };
+
 	class PersistentIndices
 	{
 	public:
@@ -73,8 +75,10 @@ namespace LabIndirect
 		PersistentIndices(const PersistentIndices&) = delete;
 		PersistentIndices& operator=(const PersistentIndices&) = delete;
 
-		/// Copy each packet's native R16 index ranges on GPU once, preserving packet-local vertex IDs.
-		bool Load(ID3D11DeviceContext*, std::span<const IndexSource>, const wchar_t* shaderPath);
+		/// Compact stores a persistent copy of native R16 ranges. NativeSpan uses
+		/// the original IB directly and never allocates either index atlas.
+		bool Load(ID3D11DeviceContext*, std::span<const IndexSource>, const wchar_t* shaderPath,
+			IndexMode mode = IndexMode::Compact);
 
 		/// Upload the already authorized mask for this exact view/pass and compact all packets.
 		/// This operation leaves all context bindings unchanged. An incomplete mask is accepted here
@@ -82,6 +86,8 @@ namespace LabIndirect
 		bool Prepare(ID3D11DeviceContext*, ViewToken, std::span<const uint64_t> masks) noexcept;
 		/// Intersect the native authorization with matching per-member GPU results.
 		/// The caller owns a single manifest and must supply unique epoch/pass tokens.
+		/// NativeSpan requires a full or zero authorization per packet. Interior
+		/// holes stay visible. A zero mask authorizes no replacement at all.
 		bool PrepareVisible(ID3D11DeviceContext*, ViewToken, std::span<const uint64_t> masks,
 			const LabCulling::Culling&) noexcept;
 		void DiscardView(ViewToken) noexcept;
