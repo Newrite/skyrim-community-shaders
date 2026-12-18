@@ -54,6 +54,9 @@ namespace OfflineBatches
 			std::atomic<bool> enabled{}, pending{}, reset{};
 			std::atomic<bool> applied{}, settled{};
 			std::atomic<uint32_t> active{}, sources{}, failures{};
+			std::atomic<uint32_t> sourceRejects{}, lightRejects{}, coolingDown{}, queuedGroups{};
+			std::atomic<uint64_t> modelAttempts{}, outputRejects{};
+			size_t nextLoad{};
 			bool trace{};
 		};
 
@@ -249,11 +252,16 @@ namespace OfflineBatches
 			b.fade = -1.f;
 			if (b.failed)
 				return "failed";
-			if (!enable)
+			if (!enable) {
+				b.retryFrames = 0;
+				b.detail = {};
 				return "inactive";
+			}
 			auto* cell = RE::TESForm::LookupByID<RE::TESObjectCELL>(b.cell);
-			if (!cell || !cell->IsAttached())
+			if (!cell || !cell->IsAttached()) {
+				b.retryFrames = 0;
 				return "cell";
+			}
 			RE::NiNode* parent = nullptr;
 			std::array<Shape*, 32> shapes{};
 			size_t i = 0;
@@ -322,11 +330,20 @@ namespace OfflineBatches
 			}
 			if (b.retryFrames) {
 				--b.retryFrames;
-				return "runtime material or lights";
+				return "output cooldown";
+			}
+			// Compare live sources before spending the single model request
+			// for this update. A transient mismatch never blocks another group.
+			if (!b.members.front().leaf.empty()) {
+				for (size_t j = 0; j < i; ++j) {
+					if (!CompatibleLeaf(*shapes[j], *shapes[0], b))
+						return "source incompatibility";
+				}
 			}
 			if (loaded)
 				return "queued";
 			loaded = true;
+			b.detail = {};
 			RE::NiPointer<RE::NiNode> model;
 			auto args = RE::BSModelDB::DBTraits::ArgsType{};
 			auto path = "meshes\\" + b.mesh;
@@ -348,14 +365,7 @@ namespace OfflineBatches
 			node->name = name.c_str();
 			combined->name = name.c_str();
 			if (!b.members.front().leaf.empty()) {
-				// Compare every source to the same live leaf first. The loaded
-				// replacement may still have the raw NIF shader configuration.
-				for (size_t j = 0; j < i; ++j) {
-					if (!CompatibleLeaf(*shapes[j], *shapes[0], b)) {
-						b.retryFrames = 120;
-						return "source incompatibility";
-					}
-				}
+				// Loading may have adjusted the original's shader configuration.
 				if (!CompatibleLeaf(*shapes[0], *combined, b)) {
 					// A clone owns its own render pass list. Do not copy raw light
 					// pointers or reuse the original geometry's property instance.
@@ -363,11 +373,15 @@ namespace OfflineBatches
 					RE::NiCloningProcess shaderProcess{};
 					shaderProcess.scale = { 1, 1, 1 };
 					RE::NiPointer<RE::NiObject> property(original->CreateClone(shaderProcess));
-					if (!property || property.get() == original.get() || property->GetRTTI() != original->GetRTTI())
+					if (!property || property.get() == original.get() || property->GetRTTI() != original->GetRTTI()) {
+						b.retryFrames = 120;
 						return "no independent shader";
+					}
 					combined->GetGeometryRuntimeData().shaderProperty.reset(static_cast<RE::BSShaderProperty*>(property.get()));
-					if (!combined->GetGeometryRuntimeData().shaderProperty->material)
+					if (!combined->GetGeometryRuntimeData().shaderProperty->material) {
+						b.retryFrames = 120;
 						return "missing cloned material";
+					}
 				}
 			}
 			auto* material = combined->GetGeometryRuntimeData().shaderProperty->material;
@@ -422,8 +436,25 @@ namespace OfflineBatches
 			bool loaded = false;
 			uint32_t groups = 0, sources = 0, failures = 0;
 			bool changed = false;
-			for (auto& b : m.batches) {
+			uint32_t sourceRejects = 0, lightRejects = 0, cooling = 0, queued = 0;
+			const size_t start = m.nextLoad;
+			for (size_t offset = 0; offset < m.batches.size(); ++offset) {
+				const auto index = (start + offset) % m.batches.size();
+				auto& b = m.batches[index];
+				const bool hadLoad = loaded;
 				auto state = Check(b, enabled, loaded);
+				if (loaded && !hadLoad) {
+					m.nextLoad = (index + 1) % m.batches.size();
+					++m.modelAttempts;
+					if (state != "active")
+						++m.outputRejects;
+				}
+				if (state == "source incompatibility") {
+					++sourceRejects;
+					lightRejects += b.detail == "light list" || b.detail == "light mask" || b.detail == "missing light list";
+				}
+				cooling += state == "output cooldown";
+				queued += state == "queued";
 				if (state != "active")
 					Restore(b);
 				else {
@@ -435,13 +466,20 @@ namespace OfflineBatches
 					changed = true;
 					if (m.trace && state != "queued")
 						logger::info("[OfflineBatches] cell={:08X} {} -> {} ref={:08X} flags={:08X} fade={:.4f} {}",
-							b.cell, b.mesh, state, b.inspected, b.runtimeFlags, b.fade, b.retryFrames ? b.detail : std::string_view{});
+							b.cell, b.mesh, state, b.inspected, b.runtimeFlags, b.fade,
+							b.retryFrames || state == "source incompatibility" ? b.detail : std::string_view{});
 					b.status = state;
 				}
 			}
 			m.active = groups;
 			m.sources = sources;
 			m.failures = failures;
+			m.sourceRejects = sourceRejects;
+			m.lightRejects = lightRejects;
+			m.coolingDown = cooling;
+			m.queuedGroups = queued;
+			if (!enabled)
+				m.nextLoad = 0;
 			m.applied = enabled;
 			const bool wasSettled = m.settled.exchange(!loaded);
 			if (loaded ? m.trace : changed || !wasSettled)
@@ -546,6 +584,9 @@ namespace OfflineBatches
 			{ "groups", m->batches.size() }, { "active", m->active.load() }, { "sources", m->sources.load() },
 			{ "failures", m->failures.load() }, { "diagnostics", m->trace }, { "frames", frames.load() },
 			{ "updateNs", updateNs.load() },
+			{ "sourceRejects", m->sourceRejects.load() }, { "lightRejects", m->lightRejects.load() },
+			{ "outputCooldown", m->coolingDown.load() }, { "queuedGroups", m->queuedGroups.load() },
+			{ "modelAttempts", m->modelAttempts.load() }, { "outputRejects", m->outputRejects.load() },
 			{ "originalPasses", originalPasses.load() }, { "batchPasses", batchPasses.load() },
 			{ "originalTriangles", originalTriangles.load() }, { "batchTriangles", batchTriangles.load() }
 		};
