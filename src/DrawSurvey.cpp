@@ -1,5 +1,8 @@
 #include "DrawSurvey.h"
+#include "LabDepth.h"
+#include "LabShadow.h"
 
+#include "EngineFixes/WaterReflectionCubemapFix.h"
 #include "Globals.h"
 #include "State.h"
 
@@ -8,6 +11,7 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <unordered_map>
+#include <vector>
 
 namespace DrawSurvey
 {
@@ -30,6 +34,7 @@ namespace DrawSurvey
 
 		struct TagInfo
 		{
+			const void* geometry{};
 			const void* vb{};
 			const void* ib{};
 			uint32_t owner{}, base{}, type{}, vertices{}, triangles{}, pass{}, lights{};
@@ -40,6 +45,13 @@ namespace DrawSurvey
 			float scale{};
 			RE::NiPoint3 position{};
 			float radius{};
+		};
+
+		struct UtilityTag
+		{
+			const RE::BSRenderPass* pass;
+			uint32_t cascade;
+			TagInfo tag;
 		};
 
 		struct GrassRun
@@ -82,8 +94,11 @@ namespace DrawSurvey
 		std::mutex requests;
 		std::atomic<Phase> phase{ Phase::Off };
 		Context* immediate{};
+		const void* indexedVtable{};
 		Capture cap;
 		uint32_t sequence{};
+		thread_local bool utilityCapture{};
+		thread_local std::vector<UtilityTag> utilityTags;
 
 		void Detail(Context* ctx, uint32_t kind, uint32_t n, uint32_t instances, uint32_t start, int base)
 		{
@@ -136,19 +151,48 @@ namespace DrawSurvey
 				{ "format", static_cast<uint32_t>(format) }, { "topology", static_cast<uint32_t>(topology) },
 				{ "layout", cap.Id(layout.get()) }, { "vs", cap.Id(vs.get()) }, { "ps", cap.Id(ps.get()) },
 				{ "rt", cap.Id(rt.get()) }, { "depth", cap.Id(depth.get()) }, { "ds", cap.Id(ds.get()) },
+				{ "depthTargetSlot", static_cast<uint32_t>(state.depthStencil) },
 				{ "stencil", stencil }, { "raster", cap.Id(raster.get()) }, { "blend", cap.Id(blend.get()) },
 				{ "sampler", cap.Id(sampler.get()) }, { "textures", textures }, { "shader", shaderType },
 				{ "desc", globals::state->currentPixelDescriptor }, { "world", globals::state->inWorld },
 				{ "shadow", state.depthStencil == RE::RENDER_TARGETS_DEPTHSTENCIL::kSHADOWMAPS },
 				{ "main", state.depthStencil == RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN }
 			};
-			const auto& t = cap.tag;
-			if (kind == 0 && t.vb && t.ib && t.vb == vb.get() && t.ib == ib.get()) {
+			const bool reflectionPath = (globals::state->permutationData.ExtraShaderDescriptor &
+				static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)) != 0;
+			if (reflectionPath || state.depthStencil == RE::RENDER_TARGETS_DEPTHSTENCIL::kCUBEMAP_REFLECTIONS) {
+				row["reflectionPath"] = reflectionPath;
+				row["forcedExterior"] = WaterReflectionCubemapFix::IsForcedExteriorPass();
+				if (auto* const renderer = globals::game::renderer; renderer && rt) {
+					const auto& cube = renderer->GetRendererData().cubemapRenderTargets[RE::RENDER_TARGETS_CUBEMAP::kREFLECTIONS];
+					for (uint32_t face = 0; face < std::size(cube.cubeSideRTV); ++face) {
+						if (REX::W32::AsReal(cube.cubeSideRTV[face]) == rt.get()) {
+							row["reflectionFace"] = face;
+							break;
+						}
+					}
+				}
+			}
+			const auto cascade = LabShadow::CurrentCascade();
+			if (cascade)
+				row["sunCascade"] = *cascade;
+			const bool sunUtility = cascade && shaderType == static_cast<uint32_t>(RE::BSShader::Type::Utility);
+			// Utility tags last through RestoreGeometry, unlike the one-draw LOD tag.
+			const TagInfo* tag = &cap.tag;
+			if (sunUtility) {
+				tag = nullptr;
+				if (!utilityTags.empty() && utilityTags.back().cascade == *cascade)
+					tag = &utilityTags.back().tag;
+			}
+			if (kind == 0 && tag && tag->vb && tag->ib && tag->vb == vb.get() && tag->ib == ib.get()) {
+				const auto& t = *tag;
 				row["tag"] = { { "name", t.name }, { "model", t.model }, { "ref", t.owner }, { "base", t.base },
 					{ "type", t.type }, { "flags", t.flags }, { "skin", t.skin }, { "alpha", t.alpha },
 					{ "pass", t.pass }, { "lights", t.lights }, { "vertices", t.vertices }, { "triangles", t.triangles },
 					{ "layer", t.layer }, { "scale", t.scale }, { "origin", { t.origin.x, t.origin.y, t.origin.z } },
 					{ "pos", { t.position.x, t.position.y, t.position.z } }, { "radius", t.radius } };
+				if (sunUtility)
+					row["tag"]["geometryId"] = cap.Id(t.geometry);
 			}
 			cap.tag.vb = nullptr;
 			if (kind == 4 && cap.grassDraw && !cap.grass.empty()) {
@@ -210,6 +254,11 @@ namespace DrawSurvey
 				if (phase.load(std::memory_order_relaxed) == Phase::Drawing && ctx == immediate &&
 					cap.probe && ProbeBlock(ctx, n, first, base))
 					return;
+				if (LabDepth::InOcclusionDepth()) {
+					const auto measure = LabDepth::OcclusionDraw(ctx, n);
+					func(ctx, n, first, base);
+					return;
+				}
 				func(ctx, n, first, base);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
@@ -318,13 +367,36 @@ namespace DrawSurvey
 		}
 	}
 
+	bool InstallIndexed(Context* ctx)
+	{
+		if (!ctx || REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97)
+			return false;
+		const auto* vtable = *reinterpret_cast<void* const*>(ctx);
+		if (indexedVtable)
+			return indexedVtable == vtable;
+		stl::detour_vfunc<12, Indexed>(ctx);
+		indexedVtable = vtable;
+		return true;
+	}
+
+	bool Busy() noexcept
+	{
+		const auto state = phase.load();
+		return state == Phase::Queued || state == Phase::Drawing || state == Phase::Waiting;
+	}
+
+	bool EnabledAtStartup()
+	{
+		static const bool enabled = REL::Module::get().version() == SKSE::RUNTIME_SSE_1_5_97 &&
+			bool(std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\DrawSurvey.enable)"));
+		return enabled;
+	}
+
 	void Install(Context* ctx)
 	{
-		if (!ctx || phase.load() != Phase::Off || REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97 ||
-			!std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\DrawSurvey.enable)"))
+		if (!ctx || phase.load() != Phase::Off || !EnabledAtStartup() || !InstallIndexed(ctx))
 			return;
 		immediate = ctx;
-		stl::detour_vfunc<12, Indexed>(ctx);
 		stl::detour_vfunc<13, Draw>(ctx);
 		stl::detour_vfunc<20, IndexedInstances>(ctx);
 		stl::detour_vfunc<21, Instances>(ctx);
@@ -337,25 +409,25 @@ namespace DrawSurvey
 		logger::info("[DrawSurvey] immediate context capture enabled");
 	}
 
-	void Tag(RE::BSRenderPass* pass)
+	static TagInfo MakeTag(const RE::BSRenderPass* pass, bool probe, bool utility)
 	{
-		cap.tag.vb = nullptr;
 		if (!pass || !pass->geometry)
-			return;
+			return {};
 		auto* geom = pass->geometry;
 		const std::string_view name = geom->name.c_str();
 		const bool block = name == "obj" || name == "objSnow" || name == "objSnowHD";
-		if (cap.probe && !block)
-			return;
+		if (probe && !block)
+			return {};
 		auto& g = geom->GetGeometryRuntimeData();
 		auto* data = g.rendererData;
 		if (!data || !data->vertexBuffer || !data->indexBuffer)
-			return;
+			return {};
 		TagInfo t;
+		t.geometry = geom;
 		t.vb = data->vertexBuffer;
 		t.ib = data->indexBuffer;
 		t.name = name;
-		if (block) {
+		if (block || utility) {
 			t.scale = geom->world.scale;
 			t.origin = geom->world.translate;
 			if (geom->parent)
@@ -372,10 +444,10 @@ namespace DrawSurvey
 			t.vertices = shape->GetTrishapeRuntimeData().vertexCount;
 			t.triangles = shape->GetTrishapeRuntimeData().triangleCount;
 		}
-		if (cap.probe) {
-			if (!t.skin && !geom->GetUserData())
-				cap.tag = std::move(t);
-			return;
+		if (probe) {
+			if (t.skin || geom->GetUserData())
+				return {};
+			return t;
 		}
 		if (auto* ref = geom->GetUserData()) {
 			t.owner = ref->GetFormID();
@@ -388,7 +460,30 @@ namespace DrawSurvey
 				}
 			}
 		}
-		cap.tag = std::move(t);
+		return t;
+	}
+
+	void Tag(RE::BSRenderPass* pass)
+	{
+		cap.tag = MakeTag(pass, cap.probe != 0, false);
+	}
+
+	void BeginUtilityTag(const RE::BSRenderPass* pass)
+	{
+		if (!utilityCapture)
+			return;
+		if (const auto cascade = LabShadow::CurrentCascade())
+			utilityTags.push_back({ pass, *cascade, MakeTag(pass, false, true) });
+	}
+
+	void EndUtilityTag(const RE::BSRenderPass* pass)
+	{
+		if (!utilityCapture || utilityTags.empty() || !LabShadow::CurrentCascade())
+			return;
+		if (utilityTags.back().pass == pass)
+			utilityTags.pop_back();
+		else
+			utilityTags.clear();
 	}
 
 	void Grass(ID3D11Buffer* args, uint32_t offset, uint32_t tier, const char* texture)
@@ -426,6 +521,10 @@ namespace DrawSurvey
 
 	void EndFrame()
 	{
+		if (utilityCapture) {
+			utilityTags.clear();
+			utilityCapture = false;
+		}
 		const auto p = phase.load();
 		if (p == Phase::Drawing) {
 			cap.tag.vb = nullptr;
@@ -472,6 +571,7 @@ namespace DrawSurvey
 		}
 		immediate->Begin(cap.pipeline.get());
 		cap.start = std::chrono::steady_clock::now();
+		utilityCapture = cap.details;
 		detailed.store(cap.details || cap.probe != 0);
 		phase.store(Phase::Drawing);
 	}

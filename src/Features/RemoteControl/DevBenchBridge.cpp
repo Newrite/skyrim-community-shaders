@@ -23,6 +23,12 @@
 #	include "Features/Upscaling.h"
 #	include "Globals.h"
 #	include "OfflineBatches.h"
+#	include "LodBatches.h"
+#	include "EngineFixes/WaterReflectionCubemapFix.h"
+#	include "LabShadow.h"
+#	include "LabDepth.h"
+#	include "LabGpuReplay.h"
+#	include "LightAttachSurvey.h"
 #	include "DrawSurvey.h"
 #	include "WaterTiles.h"
 #	include "Profiler.h"
@@ -826,9 +832,163 @@ namespace
 		RunHandler("communityshaders.batches", &OfflineBatches::Control, a_argsJson, a_sink, a_write);
 	}
 
+	void LodToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.lodbatches", [](const json& args) -> json {
+			return RunOnMainThread([args] { return LodBatches::Control(args); });
+		}, a_argsJson, a_sink, a_write);
+	}
+
+	void GpuReplayToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.gpureplay", [](const json& args) -> json {
+			if (args.value("action", "status") == "capture") {
+				if (REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97)
+					return { { "available", false } };
+				constexpr auto manifest = R"(Data\SKSE\Plugins\CommunityShaders\LodBatches.json)";
+				constexpr auto shader = R"(Data\SKSE\Plugins\CommunityShaders\LabCulling.hlsl)";
+				const bool saveDepth = args.value("saveDepth", false);
+				return { { "queued", LabGpuReplay::Arm(manifest, shader, args.value("frames", saveDepth ? 1u : 4u),
+					args.value("minimumPixels", 0.f), saveDepth) } };
+			}
+			if (LabGpuReplay::Busy())
+				return { { "busy", true } };
+			auto report = LabGpuReplay::Read();
+			if (!report)
+				return { { "busy", false }, { "ready", false } };
+			auto rows = json::array();
+			for (auto& f : report->samples)
+				rows.push_back({ { "frame", f.frame }, { "cpuVisible", f.cpuVisible }, { "gpuVisible", f.gpuVisible },
+					{ "invalidOutput", f.invalidOutput }, { "usedDepth", f.usedDepth }, { "depthStatus", f.depthStatus }, { "falseRejects", f.falseRejects } });
+			return { { "busy", false }, { "ready", true }, { "requested", report->framesRequested }, { "error", report->error },
+				{ "groups", report->groups }, { "instances", report->instances }, { "missed", report->missedSamples },
+				{ "depthFile", report->depthFile }, { "frames", std::move(rows) } };
+		}, a_argsJson, a_sink, a_write);
+	}
+
+	void ReflectionsToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.reflectiontrial", &WaterReflectionCubemapFix::LabControl, a_argsJson, a_sink, a_write);
+	}
+
+	void LightsToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.lightattach", &LightAttachSurvey::Control, a_argsJson, a_sink, a_write);
+	}
+
+	void DepthToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.depthsurvey", [](const json& args) -> json {
+			const auto action = args.value("action", "status");
+			if (action == "occlusion-capture") {
+				if (REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97)
+					return { { "error", "Depth occlusion is supported on SE 1.5.97" } };
+				if (DrawSurvey::Busy())
+					return { { "error", "Wait for the active D3D11 draw survey" } };
+				const auto frames = args.value("frames", 180);
+				const auto stride = args.value("stride", 512);
+				const auto budget = args.value("budget", 16);
+				if (frames < 1 || frames > 360 || stride < 1 || stride > 32768 || budget < 1 || budget > 16)
+					return { { "error", "Expected frames 1..360, stride 1..32768, budget 1..16" } };
+				return { { "queued", LabDepth::ArmOcclusion(frames, stride, budget) } };
+			}
+			if (action == "occlusion-status") {
+				if (LabDepth::OcclusionBusy())
+					return { { "busy", true } };
+				const auto result = LabDepth::ReadOcclusion();
+				if (!result)
+					return { { "busy", false }, { "ready", false } };
+				const auto id = args.value("id", result->captureId);
+				if (id != result->captureId)
+					return { { "error", "Capture id is no longer available" }, { "id", result->captureId } };
+				const auto& report = result->report;
+				const auto offset = args.value("offset", 0);
+				const auto limit = args.value("limit", 128);
+				if (offset < 0 || static_cast<size_t>(offset) > report.samples.size() || limit < 1 || limit > 512)
+					return { { "error", "Expected a valid offset and a limit in 1..512" } };
+				const auto end = std::min(report.samples.size(), static_cast<size_t>(offset + limit));
+				auto samples = json::array();
+				for (size_t i = offset; i < end; ++i) {
+					const auto& sample = report.samples[i];
+					samples.push_back({
+						{ "frame", sample.frame }, { "ordinal", sample.ordinal }, { "material", static_cast<int>(sample.material) },
+						{ "indexCount", sample.indexCount }, { "depthFunc", static_cast<int>(sample.depthFunc) },
+						{ "status", static_cast<int>(sample.status) }, { "survivingSamples", sample.survivingSamples }
+					});
+				}
+				return {
+					{ "busy", false }, { "ready", true }, { "id", result->captureId }, { "measuredFrames", result->measuredFrames },
+					{ "frames", report.frames }, { "stride", report.stride }, { "budget", report.budget },
+					{ "queryFailure", report.queryFailure }, { "budgetDropped", report.budgetDropped }, { "calls", report.calls },
+					{ "totalSamples", report.samples.size() }, { "offset", offset },
+					{ "nextOffset", end < report.samples.size() ? json(end) : json(nullptr) }, { "samples", std::move(samples) }
+				};
+			}
+			if (action == "capture") {
+				int mode = args.value("mode", 0);
+				if (mode < 0 || mode > 2)
+					return { { "error", "Expected mode 0..2" } };
+				return { { "queued", LabDepth::Arm(args.value("frames", 90u), static_cast<LabDepth::Mode>(mode)) } };
+			}
+			if (action != "status")
+				return { { "error", "Unknown depth survey action" } };
+			auto report = LabDepth::Read();
+			if (!report)
+				return { { "busy", true } };
+			auto frames = json::array();
+			for (auto& f : report->frames) {
+				auto s = json::array();
+				for (uint32_t i=0; i<f.sampleCount; ++i) {
+					const auto& p = f.samples[i];
+					json row = { { "stage", static_cast<int>(p.stage) }, { "cpuMs", p.cpuMs } };
+					if (p.gpuMs)
+						row["gpuMs"] = *p.gpuMs;
+					s.push_back(std::move(row));
+				}
+				frames.push_back({ { "frame", f.number }, { "skipped", f.omittedScopes }, { "status", static_cast<int>(f.gpuStatus) }, { "calls", f.depthCalls }, { "passes", f.passes }, { "terrainExtra", f.terrainExtraCalls }, { "scopes", std::move(s) } });
+			}
+			return { { "busy", false }, { "mode", static_cast<int>(report->mode) }, { "id", report->captureId }, { "failed", report->queryFailure }, { "frames", std::move(frames) } };
+		}, a_argsJson, a_sink, a_write);
+	}
+
+	void CascadesToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.cascades", [](const json& args) -> json {
+			if (args.value("action", "status") == "capture")
+				return { { "queued", LabShadow::Arm(args.value("frames", 90u)) } };
+			if (LabShadow::Busy())
+				return { { "busy", true } };
+			auto report = LabShadow::Read();
+			if (!report)
+				return { { "busy", false }, { "ready", false } };
+			auto frames = json::array();
+			for (auto& f : report->frames) {
+				auto s = json::array();
+				for (auto& p : f.scopes) {
+					json row = { { "cascade", p.cascade }, { "cpuMs", p.cpuMs } };
+					if (p.gpuMs)
+						row["gpuMs"] = *p.gpuMs;
+					if (p.map) {
+						row["matrix"] = p.map->lightTransform;
+						row["viewport"] = p.map->viewport;
+						row["texel"] = p.map->unitsPerTexel;
+						row["clear"] = p.map->clear;
+					}
+					s.push_back(std::move(row));
+				}
+				frames.push_back({ { "frame", f.number }, { "skipped", f.omittedScopes }, { "unavailable", f.noQuerySlot || f.invalidGpu }, { "scopes", std::move(s) } });
+			}
+			return { { "busy", false }, { "ready", true }, { "id", report->captureId }, { "failed", report->queryFailure }, { "frames", std::move(frames) } };
+		}, a_argsJson, a_sink, a_write);
+	}
+
 	void SurveyToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
 	{
-		RunHandler("communityshaders.survey", &DrawSurvey::Control, a_argsJson, a_sink, a_write);
+		RunHandler("communityshaders.survey", [](const json& args) -> json {
+			if (args.value("action", "status") == "capture" && LabDepth::OcclusionBusy())
+				return { { "error", "Wait for the active depth occlusion survey" } };
+			return DrawSurvey::Control(args);
+		}, a_argsJson, a_sink, a_write);
 	}
 
 	void WaterTilesToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
@@ -1031,6 +1191,24 @@ namespace DevBenchBridge
 		static constexpr const char* surveyDesc =
 			R"({"description":"Opt-in D3D11 frame survey. Capture 1 to 600 frames, or a single detail frame. Poll status until busy is false. Export a completed detail id into the SKSE log directory. Optional lodProbe for up to 240 non-detail frames. 1 counts BTO draws. 2-5 visibly omit far BTO grass, unnamed-parent BTO, all matched BTO or all BTO grass respectively.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status","export"]},"frames":{"type":"integer"},"detail":{"type":"boolean"},"id":{"type":"integer"},"lodProbe":{"type":"integer","minimum":0,"maximum":5}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.survey", surveyDesc, &SurveyToolHandler, nullptr);
+		static constexpr const char* lodDesc =
+			R"({"description":"Temporary LOD groups. 0 restore, 1 measure, 2 conservative early, 3 all early, 4 complete visible groups, 5 include reflection views. Restore before changing worlds.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","set"]},"mode":{"type":"integer","minimum":0,"maximum":5}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.lodbatches", lodDesc, &LodToolHandler, nullptr);
+		static constexpr const char* cascadesDesc =
+			R"({"description":"Measure per-cascade update cadence and CPU/GPU intervals over a finite sequence of Presents.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status"]},"frames":{"type":"integer","minimum":1,"maximum":600}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.cascades", cascadesDesc, &CascadesToolHandler, nullptr);
+		static constexpr const char* depthDesc =
+			R"({"description":"Measure depth prepass. Timing modes 0 all stages, 1 full only, 2 census. The passive occlusion capture samples indexed draws without omitting them on SE 1.5.97. Retrieve rows with occlusion-status and nextOffset.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status","occlusion-capture","occlusion-status"]},"frames":{"type":"integer","minimum":1,"maximum":600},"mode":{"type":"integer","minimum":0,"maximum":2},"stride":{"type":"integer","minimum":1,"maximum":32768},"budget":{"type":"integer","minimum":1,"maximum":16},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":512},"id":{"type":"integer","minimum":1}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.depthsurvey", depthDesc, &DepthToolHandler, nullptr);
+		static constexpr const char* lightsDesc =
+			R"({"description":"Finite light attach A/B. Observe keeps original calls. Gate skips redundant walks with periodic audits.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status"]},"mode":{"type":"string","enum":["observe","gate"]},"milliseconds":{"type":"integer","minimum":50,"maximum":5000}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.lightattach", lightsDesc, &LightsToolHandler, nullptr);
+		static constexpr const char* reflectionDesc =
+			R"({"description":"Bounded reflection test. 0 observe, 1 allow deferral under four frames, 2 under six. Always refresh the first face.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status"]},"mode":{"type":"integer","minimum":0,"maximum":2},"milliseconds":{"type":"integer","minimum":100,"maximum":15000}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.reflectiontrial", reflectionDesc, &ReflectionsToolHandler, nullptr);
+		static constexpr const char* gpuDesc =
+			R"({"description":"Diagnostic GPU visibility replay. Optional single frame exports depth with projection and viewport.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status"]},"frames":{"type":"integer","minimum":1,"maximum":32},"saveDepth":{"type":"boolean"},"minimumPixels":{"type":"number","minimum":0}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.gpureplay", gpuDesc, &GpuReplayToolHandler, nullptr);
 
 		static constexpr const char* waterDesc =
 			R"({"description":"Toggle or inspect the loaded offline Unified Water tile groups. Changes are temporary.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","enable","disable"]}},"required":["action"]}})";

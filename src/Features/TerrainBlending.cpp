@@ -1,4 +1,6 @@
 #include "TerrainBlending.h"
+#include "LabDepth.h"
+#include "DrawSurvey.h"
 
 #include "Deferred.h"
 #include "Globals.h"
@@ -259,12 +261,19 @@ void TerrainBlending::ClearShaderCache()
 void TerrainBlending::Hooks::Main_RenderDepth::thunk(bool a1, bool a2)
 {
 	ZoneScopedS(8);
+	const LabDepth::Scope measure(LabDepth::Stage::Full);
 
 	auto& singleton = globals::features::terrainBlending;
 	auto shaderCache = globals::shaderCache;
 	auto renderer = globals::game::renderer;
 
 	auto& mainDepth = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
+	if (!singleton.loaded) {
+		const LabDepth::Scope engine(LabDepth::Stage::Engine);
+		const LabDepth::OcclusionDepth occlusion(REX::W32::AsReal(mainDepth.views[0]));
+		func(a1, a2);
+		return;
+	}
 	auto& zPrepassCopy = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY];
 
 	globals::game::graphicsState->SetCameraData(RE::Main::WorldRootCamera(), 1);
@@ -280,6 +289,8 @@ void TerrainBlending::Hooks::Main_RenderDepth::thunk(bool a1, bool a2)
 
 		{
 			ZoneScopedN("Terrain Depth - Game Render");
+			const LabDepth::Scope engine(LabDepth::Stage::Engine);
+			const LabDepth::OcclusionDepth occlusion(REX::W32::AsReal(mainDepth.views[0]));
 			func(a1, a2);
 		}
 
@@ -290,13 +301,18 @@ void TerrainBlending::Hooks::Main_RenderDepth::thunk(bool a1, bool a2)
 			singleton.ResetTerrainDepth();
 		}
 
-		singleton.BlendPrepassDepths();
+		{
+			const LabDepth::Scope blend(LabDepth::Stage::TerrainBlend);
+			singleton.BlendPrepassDepths();
+		}
 	} else {
 		mainDepth.depthSRV = REX::W32::AsW32(singleton.depthSRVBackup);
 		zPrepassCopy.depthSRV = REX::W32::AsW32(singleton.prepassSRVBackup);
 
 		{
 			ZoneScopedN("Terrain Depth - Game Render");
+			const LabDepth::Scope engine(LabDepth::Stage::Engine);
+			const LabDepth::OcclusionDepth occlusion(REX::W32::AsReal(mainDepth.views[0]));
 			func(a1, a2);
 		}
 	}
@@ -304,7 +320,50 @@ void TerrainBlending::Hooks::Main_RenderDepth::thunk(bool a1, bool a2)
 
 void TerrainBlending::Hooks::BSBatchRenderer__RenderPassImmediately::thunk(RE::BSRenderPass* a_pass, uint32_t a_technique, bool a_alphaTest, uint32_t a_renderFlags)
 {
+	// A transition may leave an empty pass in the diagnostic renderer. Report
+	// it before calling the downstream pass hooks, which require a shader.
+	if ((!a_pass || !a_pass->shader) && DrawSurvey::EnabledAtStartup()) {
+		static std::atomic<uint64_t> invalid{};
+		const auto n = ++invalid;
+		if (n < 10 || (n & (n - 1)) == 0)
+			logger::error("[RenderLab] empty pass #{} frame={} technique={:x} flags={:x} alpha={} loading={} hasPass={}",
+				n, globals::state->frameCount, a_technique, a_renderFlags, a_alphaTest, globals::state->isLoadingMenuOpen, a_pass != nullptr);
+		return;
+	}
+	LabDepth::OcclusionMaterial material;
+	if (LabDepth::InOcclusionDepth()) {
+		using M = DepthOcclusion::Material;
+		auto kind = M::Other;
+		if (a_pass->shaderProperty && a_pass->shaderProperty->flags.all(RE::BSShaderProperty::EShaderPropertyFlag::kMultiTextureLandscape)) {
+			kind = M::Landscape;
+		} else if (a_pass->geometry && a_pass->shader && a_pass->shader->shaderType.get() == RE::BSShader::Type::Utility) {
+			const auto* geometry = a_pass->geometry;
+			const std::string_view name = geometry->name.c_str();
+			if (geometry->GetGeometryRuntimeData().skinInstance)
+				kind = M::Skinned;
+			else if (name == "obj" || name == "objSnow" || name == "objSnowHD" || name.starts_with("cslod_"))
+				kind = M::ObjectLOD;
+			else if (a_alphaTest)
+				kind = M::Alpha;
+			else
+				kind = M::Static;
+		}
+		material.Set(kind);
+	}
+	if (LabDepth::Counting()) {
+		using M = LabDepth::Material;
+		auto kind = M::Other;
+		if (a_pass->shaderProperty && a_pass->shaderProperty->flags.all(RE::BSShaderProperty::EShaderPropertyFlag::kMultiTextureLandscape))
+			kind = M::Landscape;
+		else if (a_pass->shader && a_pass->shader->shaderType.get() == RE::BSShader::Type::Utility)
+			kind = a_pass->geometry && a_pass->geometry->GetGeometryRuntimeData().skinInstance ? M::UtilitySkinned : (a_alphaTest ? M::UtilityAlpha : M::UtilityOpaque);
+		LabDepth::CountPass(kind);
+	}
 	auto& singleton = globals::features::terrainBlending;
+	if (!singleton.loaded) {
+		func(a_pass, a_technique, a_alphaTest, a_renderFlags);
+		return;
+	}
 	auto shaderCache = globals::shaderCache;
 
 	if (shaderCache->IsEnabled() && singleton.settings.Enabled) {
@@ -325,6 +384,7 @@ void TerrainBlending::Hooks::BSBatchRenderer__RenderPassImmediately::thunk(RE::B
 			}
 
 			if (inTerrain) {
+				LabDepth::CountPass(LabDepth::Material::Landscape, true);
 				globals::profiler->BeginPass("TerrainBlending::TerrainDepth");
 				func(a_pass, a_technique, a_alphaTest, a_renderFlags);  // Run terrain twice
 				globals::profiler->EndPass();

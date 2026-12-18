@@ -1,5 +1,6 @@
 #include "FrameAnnotations.h"
 
+#include "DrawSurvey.h"
 #include "State.h"
 #include "Util.h"
 
@@ -29,6 +30,9 @@ namespace FrameAnnotations
 	{
 		static void thunk(RE::BSShader* shader, RE::BSRenderPass* pass, uint32_t renderFlags)
 		{
+			if constexpr (ShaderType == RE::BSShader::Type::Utility)
+				DrawSurvey::BeginUtilityTag(pass);
+
 			if (globals::state->AnnotateDraws()) {
 				uint32_t descriptor = 0;
 				if (globals::game::currentPixelShader && *globals::game::currentPixelShader) {
@@ -53,6 +57,9 @@ namespace FrameAnnotations
 		static void thunk(RE::BSShader* shader, RE::BSRenderPass* pass, uint32_t renderFlags)
 		{
 			func(shader, pass, renderFlags);
+
+			if constexpr (ShaderType == RE::BSShader::Type::Utility)
+				DrawSurvey::EndUtilityTag(pass);
 
 			if (globals::state->AnnotateDraws()) {
 				globals::state->EndPerfEvent();
@@ -336,6 +343,10 @@ namespace FrameAnnotations
 
 	void OnPostPostLoad()
 	{
+		if (globals::state->frameAnnotations || DrawSurvey::EnabledAtStartup()) {
+			stl::write_vfunc<0x6, BSShader_SetupGeometry<RE::BSShader::Type::Utility>>(RE::VTABLE_BSUtilityShader[0]);
+			stl::write_vfunc<0x7, BSShader_RestoreGeometry<RE::BSShader::Type::Utility>>(RE::VTABLE_BSUtilityShader[0]);
+		}
 		if (!globals::state->frameAnnotations)
 			return;
 
@@ -347,8 +358,6 @@ namespace FrameAnnotations
 			RE::VTABLE_BSEffectShader[0]);
 		stl::write_vfunc<0x6, BSShader_SetupGeometry<RE::BSShader::Type::Water>>(
 			RE::VTABLE_BSWaterShader[0]);
-		stl::write_vfunc<0x6, BSShader_SetupGeometry<RE::BSShader::Type::Utility>>(
-			RE::VTABLE_BSUtilityShader[0]);
 		stl::write_vfunc<0x6, BSShader_SetupGeometry<RE::BSShader::Type::Particle>>(
 			RE::VTABLE_BSParticleShader[0]);
 		stl::write_vfunc<0x6, BSShader_SetupGeometry<RE::BSShader::Type::Grass>>(
@@ -366,8 +375,6 @@ namespace FrameAnnotations
 			RE::VTABLE_BSEffectShader[0]);
 		stl::write_vfunc<0x7, BSShader_RestoreGeometry<RE::BSShader::Type::Water>>(
 			RE::VTABLE_BSWaterShader[0]);
-		stl::write_vfunc<0x7, BSShader_RestoreGeometry<RE::BSShader::Type::Utility>>(
-			RE::VTABLE_BSUtilityShader[0]);
 		stl::write_vfunc<0x7, BSShader_RestoreGeometry<RE::BSShader::Type::Particle>>(
 			RE::VTABLE_BSParticleShader[0]);
 		stl::write_vfunc<0x7, BSShader_RestoreGeometry<RE::BSShader::Type::Grass>>(

@@ -123,6 +123,10 @@ public:
 
 		static void Install()
 		{
+			static bool installed{};
+			if (installed)
+				return;
+			installed = true;
 			// To know when we are rendering z-prepass depth vs shadows depth
 			stl::write_thunk_call<Main_RenderDepth>(REL::RelocationID(35560, 36559).address() + Util::VersionedRelocation::Select(0x395, 0x395, 0x3B3));
 

@@ -1,6 +1,10 @@
 #include "Hooks.h"
 #include "OfflineBatches.h"
 #include "DrawSurvey.h"
+#include "LabShadow.h"
+#include "LabDepth.h"
+#include "Features/TerrainBlending.h"
+#include "LodBatches.h"
 
 #include "ShaderTools/BSShaderHooks.h"
 #include "ShaderTools/LegacyGraphicsCompatibility.h"
@@ -511,6 +515,8 @@ struct IDXGISwapChain_Present
 		// Nsight Perf passes span one frame's rendering: ended before the overlay and Present, begun after.
 		NvPerf::OnPresentBegin();
 		DrawSurvey::EndFrame();
+		LabShadow::EndFrame();
+		LabDepth::EndFrame();
 
 		HRESULT retval = globals::features::hdrDisplay.HandleSwapChainPresent(
 			This,
@@ -524,9 +530,15 @@ struct IDXGISwapChain_Present
 
 		FrameRecorder::OnPresentEnd();
 		OfflineBatches::QueueUpdate();
+		LodBatches::QueueUpdate();
 
 		NvPerf::OnPresentEnd();
 		DrawSurvey::BeginFrame();
+		LabShadow::BeginFrame(globals::d3d::context);
+		LabDepth::BeginFrame(globals::d3d::context);
+		if (LabDepth::OcclusionBusy())
+			LabDepth::BeginOcclusionFrame(globals::d3d::context,
+				!DrawSurvey::Busy() && DrawSurvey::InstallIndexed(globals::d3d::context));
 
 		TracyD3D11Collect(globals::state->tracyCtx);
 
@@ -1181,6 +1193,10 @@ namespace Hooks
 	 */
 	void Install()
 	{
+		// The feature installs both sites itself when present, even with its setting off.
+		if (REL::Module::get().version() == SKSE::RUNTIME_SSE_1_5_97 && !globals::features::terrainBlending.loaded)
+			TerrainBlending::Hooks::Install();
+
 		logger::info("Hooking BSImageSpace::Init::IBLF");
 		stl::detour_thunk<BSImageSpace_Init_IBLF>(REL::RelocationID(100480, 107198));
 
