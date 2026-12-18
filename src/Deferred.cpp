@@ -433,7 +433,10 @@ namespace
 			else if (witness.camera != CameraSnapshot())
 				input.unavailableReason = "prepass world matrix or origin changed";
 		}
-		LabGpuReplay::RunFrame(context, frame, source, input, prepass);
+		if (prepass && LabIndirect::WantsPrepass())
+			LabIndirect::PrepareVisibility(context, frame, source, input.unavailableReason);
+		else
+			LabGpuReplay::RunFrame(context, frame, source, input, prepass);
 	}
 }
 

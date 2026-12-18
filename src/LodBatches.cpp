@@ -40,6 +40,7 @@ namespace LodBatches
 			uint32_t parentIndex{};
 			bool bounded{};
 			LodSegments::Layout segments{};
+			LabIndirect::ResidentMember bounds;
 			Piece original{};
 			Node* originalParent{};
 		};
@@ -206,6 +207,19 @@ namespace LodBatches
 					s.radius = member.at("radius").get<float>();
 					s.desc = member.at("desc").get<uint64_t>();
 					Require(std::isfinite(s.center.Length()) && s.radius > 0 && s.radius < 500000);
+					if (m.paged) {
+						const auto& box = member.at("vertexBox");
+						s.bounds.low = box.at("min").get<std::array<float, 3>>();
+						s.bounds.high = box.at("max").get<std::array<float, 3>>();
+						s.bounds.first = box.at("first").get<uint32_t>();
+						s.bounds.count = box.at("count").get<uint32_t>();
+						Require(s.bounds.count == 3u * nt && s.bounds.first + s.bounds.count == 3u * g.triangles);
+						for (int axis = 0; axis < 3; ++axis) {
+							const auto lo = s.bounds.low[axis], hi = s.bounds.high[axis];
+							Require(std::isfinite(lo) && std::isfinite(hi) && lo <= hi &&
+							        lo >= c[axis] - s.radius - 1.f && hi <= c[axis] + s.radius + 1.f);
+						}
+					}
 					s.key = { lod, x, y, nv, nt };
 					g.members.push_back(std::move(s));
 				}
@@ -483,7 +497,7 @@ namespace LodBatches
 							target->AppendVirtual(*b.mesh, c.alpha);
 							saved += std::popcount(s.seen) - 1;
 							++sent;
-							if (epoch && !fallback && !secondary && plan->mode == 4 && c.alpha == -1 &&
+							if (epoch && !fallback && !secondary && (plan->mode == 4 || plan->mode == 5) && c.alpha == -1 &&
 								target->objectArray.size() == beforeAppend + 1 && target->objectArray.back().get() == b.mesh.get() &&
 								!b.liveMask && !b.alphaTest) {
 								const auto count = static_cast<uint32_t>(std::popcount(b.full));
@@ -620,7 +634,7 @@ namespace LodBatches
 				static thread_local View view;
 				view.plan = plan.get();
 				view.process = process;
-				view.epoch = main && plan->mode == 4 ? LabIndirect::CurrentEpoch() : 0;
+				view.epoch = main && plan->replace ? LabIndirect::CurrentEpoch() : 0;
 				view.n = 0;
 				view.received = 0;
 				view.parents = 0;
@@ -655,6 +669,7 @@ namespace LodBatches
 			plan->mode = mode;
 			plan->replace = mode == 4 || mode == 5;
 			plan->includeReflections = mode == 5;
+			std::vector<LabIndirect::ResidentPacket> resident;
 			for (uint16_t i = 0; i < m.groups.size(); ++i) {
 				auto& g = m.groups[i];
 				if (!g.ready || (plan->replace && !g.active))
@@ -675,7 +690,20 @@ namespace LodBatches
 					bit <<= 1;
 				}
 				plan->batches.push_back({ g.active ? g.mesh : Piece{}, bit - 1, firstInput, i, g.liveMask, g.alphaTest });
+				if (m.paged && plan->replace && g.active && !g.liveMask && !g.alphaTest) {
+					const auto* data = g.mesh->GetGeometryRuntimeData().rendererData;
+					if (data && data->indexBuffer) {
+						auto& packet = resident.emplace_back();
+						packet.slot = i;
+						packet.geometry = g.mesh.get();
+						packet.indices = REX::W32::AsReal(data->indexBuffer);
+						for (const auto& member : g.members)
+							packet.members.push_back(member.bounds);
+					}
+				}
 			}
+			if (!resident.empty())
+				LabIndirect::PublishResident(std::move(resident));
 			visibility.store(plan);
 			trackedRoot.store(m.parent.get());
 		}

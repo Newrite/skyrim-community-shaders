@@ -1,4 +1,5 @@
 #include "LabIndirect.h"
+#include "LabResident.h"
 #include "Globals.h"
 
 #include <d3d11.h>
@@ -35,7 +36,7 @@ namespace LabIndirect
 		constexpr UINT ArgumentBytes = sizeof(D3D11_DRAW_INDEXED_INSTANCED_INDIRECT_ARGS);
 		static_assert(ArgumentBytes == 20 && std::has_single_bit(TableSize));
 
-		enum class Mode : uint8_t { Off, Audit, On };
+		enum class Mode : uint8_t { Off, Audit, On, Span, Compact };
 
 		enum class Count : uint8_t
 		{
@@ -122,6 +123,7 @@ namespace LabIndirect
 		std::array<Packet, MaxSlots> bySlot{};
 		uint64_t confirmedEpoch = 0, sealedEpoch = 0;
 		ArgumentBuffer arguments;  // Immediate-context thread only.
+		ResidentScene resident;
 
 		thread_local ID3D11DeviceContext* opaqueContext = nullptr;
 		thread_local ID3D11Resource* opaqueDepth = nullptr;
@@ -138,6 +140,8 @@ namespace LabIndirect
 			switch (mode) {
 			case Mode::Audit: return "audit";
 			case Mode::On: return "on";
+			case Mode::Span: return "span";
+			case Mode::Compact: return "compact";
 			default: return "off";
 			}
 		}
@@ -258,6 +262,30 @@ namespace LabIndirect
 	{
 		std::scoped_lock lock(mutex);
 		epoch.fetch_add(1);
+		resident.Clear();
+	}
+
+	void PublishResident(std::vector<ResidentPacket>&& packets)
+	{
+		std::scoped_lock lock(mutex);
+		resident.Publish(std::move(packets));
+	}
+
+	bool WantsPrepass() noexcept
+	{
+		const auto mode = activeMode.load(std::memory_order_acquire);
+		return mode == Mode::Span || mode == Mode::Compact;
+	}
+
+	void PrepareVisibility(ID3D11DeviceContext* context, const LabCulling::Frame& frame,
+		ID3D11ShaderResourceView* depth, const char* unavailable) noexcept
+	{
+		std::scoped_lock lock(mutex);
+		const auto token = CurrentEpoch();
+		if (!WantsPrepass() || !token || token == sealedEpoch)
+			return;
+		const auto mode = activeMode.load() == Mode::Span ? IndexMode::NativeSpan : IndexMode::Compact;
+		resident.Prepare(context, frame, depth, unavailable, token, bySlot, mode);
 	}
 
 	void ConfirmFullPacket(uint64_t frame, int lodMode, uint32_t slot, const RE::BSGeometry* geometry,
@@ -268,7 +296,7 @@ namespace LabIndirect
 		std::scoped_lock lock(mutex);
 		if (frame != CurrentEpoch())
 			return;
-		if (lodMode != 4 || !geometry || slot >= MaxSlots || std::popcount(fullMask) < 2 || seenMask != fullMask || (fullMask & (fullMask + 1)) != 0 ||
+		if ((lodMode != 4 && lodMode != 5) || !geometry || slot >= MaxSlots || std::popcount(fullMask) < 2 || seenMask != fullMask || (fullMask & (fullMask + 1)) != 0 ||
 			sourceIndexCount == 0 || sourceIndexCount % 3 != 0 || sourceIndexCount > 65535u * 3u) {
 			Inc(Count::InvalidConfirmation);
 			return;
@@ -469,6 +497,13 @@ namespace LabIndirect
 		Inc(Count::Eligible);
 		if (trial.collectPackets && activeMode.load() == Mode::Audit)
 			++bySlot[expected.slot].eligibleDraws;
+		if (WantsPrepass()) {
+			if (!resident.Draw(context, expected.epoch, expected.slot, count))
+				return false;
+			Inc(Count::Indirect);
+			Inc(Count::Triangles, count / 3);  // Authorized before GPU culling.
+			return true;
+		}
 		if (activeMode.load() != Mode::On)
 			return false;
 		if (!ReadyArguments(context)) {
@@ -498,17 +533,20 @@ namespace LabIndirect
 
 		if (action == "off") {
 			Stop("disabled");
-		} else if (action == "on" || action == "audit") {
+		} else if (action == "on" || action == "audit" || action == "span" || action == "compact") {
 			if (REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97)
 				return { { "error", "Indirect trial requires Skyrim SE 1.5.97" } };
 			if (requested.load())
 				return { { "error", "An indirect trial is already active" } };
 			const auto frames = args.value("frames", 8u);
-			if (frames == 0 || frames > 120)
-				return { { "error", "frames must be in [1, 120]" } };
+			if (frames == 0 || frames > 2400)
+				return { { "error", "frames must be in [1, 2400]" } };
 			for (auto& metric : metrics)
 				metric.store(0, std::memory_order_relaxed);
-			trial = { action == "on" ? Mode::On : Mode::Audit, frames, frames, trial.id + 1, "queued" };
+			const Mode next = action == "span" ? Mode::Span : action == "compact" ? Mode::Compact :
+			                  action == "on" ? Mode::On : Mode::Audit;
+			resident.Start(args.value("sample", false));
+			trial = { next, frames, frames, trial.id + 1, "queued" };
 			requested.store(true);
 		} else if (action != "status") {
 			return { { "error", "Unknown indirect action" } };
@@ -519,6 +557,6 @@ namespace LabIndirect
 			stats[names[i]] = metrics[i].load(std::memory_order_relaxed);
 		return { { "id", trial.id }, { "status", trial.status }, { "mode", Name(trial.mode) },
 			{ "requestedFrames", trial.requested }, { "remainingFrames", trial.remaining },
-			{ "active", activeMode.load() != Mode::Off }, { "metrics", std::move(stats) } };
+			{ "active", activeMode.load() != Mode::Off }, { "metrics", std::move(stats) }, { "visibility", resident.Report() } };
 	}
 }

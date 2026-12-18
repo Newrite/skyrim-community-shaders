@@ -305,6 +305,11 @@ namespace LabIndirect
 			data_->view = {};
 	}
 
+	ID3D11Buffer* PersistentIndices::DrawArguments(ViewToken view) const noexcept
+	{
+		return data_ && view.epoch && view.pass && data_->view == view ? data_->drawArgs.Get() : nullptr;
+	}
+
 	bool PersistentIndices::TryDrawPrepared(ID3D11DeviceContext* context, ViewToken view, uint32_t slot, uint32_t count,
 		uint32_t first, int32_t base) noexcept
 	{

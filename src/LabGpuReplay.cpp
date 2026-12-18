@@ -637,7 +637,11 @@ namespace LabGpuReplay
 
 	bool PrepassRequested() noexcept
 	{
+#ifdef LAB_CULLING_STANDALONE
 		return early.load();
+#else
+		return early.load() || LabIndirect::WantsPrepass();
+#endif
 	}
 
 	bool Busy() noexcept

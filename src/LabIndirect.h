@@ -1,14 +1,16 @@
 #pragma once
 
 #include <cstdint>
+#include <array>
 #include <memory>
 #include <span>
+#include <vector>
 #include <nlohmann/json_fwd.hpp>
 
 struct ID3D11DeviceContext;
 struct ID3D11Buffer;
 struct ID3D11ShaderResourceView;
-namespace LabCulling { class Culling; }
+namespace LabCulling { class Culling; struct Frame; }
 namespace RE
 {
 	class BSGeometry;
@@ -21,6 +23,26 @@ namespace LabIndirect
 	void BeginFrame() noexcept;
 	uint64_t CurrentEpoch() noexcept;
 	void InvalidateScene() noexcept;
+
+	struct ResidentMember
+	{
+		std::array<float, 3> low{}, high{};
+		uint32_t first{}, count{};
+	};
+
+	struct ResidentPacket
+	{
+		uint32_t slot{};
+		const RE::BSGeometry* geometry{};
+		ID3D11Buffer* indices{};
+		std::vector<ResidentMember> members;
+	};
+
+	// Published as one ordered list. No slot in this table is inferred from
+	// shader names or the order in which the current view visited geometry.
+	void PublishResident(std::vector<ResidentPacket>&& packets);
+	bool WantsPrepass() noexcept;
+	void PrepareVisibility(ID3D11DeviceContext*, const LabCulling::Frame&, ID3D11ShaderResourceView*, const char* unavailable) noexcept;
 
 	/// Called by LodBatches only for a successfully emitted, primary-view opaque packet.
 	void ConfirmFullPacket(uint64_t epoch, int lodMode, uint32_t slot, const RE::BSGeometry* geometry,
@@ -98,6 +120,7 @@ namespace LabIndirect
 		bool PrepareVisible(ID3D11DeviceContext*, ViewToken, std::span<const uint64_t> masks,
 			const LabCulling::Culling&) noexcept;
 		void DiscardView(ViewToken) noexcept;
+		ID3D11Buffer* DrawArguments(ViewToken) const noexcept;
 
 		/// With native material/VB/layout still bound, replace only the matched full packet range.
 		/// The original R16 IB is restored after the indirect command. A false return needs native draw.
