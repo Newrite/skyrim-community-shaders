@@ -1,7 +1,10 @@
 #include "Deferred.h"
+#include "LabCulling.h"
+#include "LabGpuReplay.h"
 #include "Features/ViewAtmosphere.h"
 
 #include <DDSTextureLoader.h>
+#include <cmath>
 
 #include "ShaderCache.h"
 #include "State.h"
@@ -341,6 +344,67 @@ void Deferred::DeferredPasses()
 	auto finalDepthCopy = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY];
 	context->CopyResource(REX::W32::AsReal(finalDepthCopy.texture), REX::W32::AsReal(depth.texture));
 	sceneDepthFinal = true;
+	if (LabGpuReplay::Busy()) {
+		LabCulling::Frame frame{};
+		auto& cached = globals::game::frameBufferCached;
+		const auto viewProj = cached.GetCameraViewProj().Transpose();
+		static_assert(sizeof(viewProj) == sizeof(frame.worldToClip));
+		std::memcpy(frame.worldToClip, &viewProj, sizeof(viewProj));
+		const auto& adjust = cached.GetCameraPosAdjust();
+		frame.worldOrigin[0] = adjust.x;
+		frame.worldOrigin[1] = adjust.y;
+		frame.worldOrigin[2] = adjust.z;
+		frame.depthBias = .00002f;
+		D3D11_TEXTURE2D_DESC desc{};
+		REX::W32::AsReal(finalDepthCopy.texture)->GetDesc(&desc);
+		frame.width = desc.Width;
+		frame.height = desc.Height;
+
+		LabGpuReplay::DepthInput input{};
+		input.textureWidth = desc.Width;
+		input.textureHeight = desc.Height;
+		UINT viewportCount = 0;
+		context->RSGetViewports(&viewportCount, nullptr);
+		input.viewportCount = viewportCount;
+
+		D3D11_VIEWPORT viewport{};
+		if (viewportCount == 1) {
+			context->RSGetViewports(&viewportCount, &viewport);
+			input.x = viewport.TopLeftX;
+			input.y = viewport.TopLeftY;
+			input.width = viewport.Width;
+			input.height = viewport.Height;
+		}
+
+		const auto& dynamicResolution = cached.GetDynamicResolutionParams1();
+		input.dynamicScaleX = dynamicResolution.x;
+		input.dynamicScaleY = dynamicResolution.y;
+		const bool dynamicViewport = dynamicResolution.x > 0.f && dynamicResolution.y > 0.f &&
+			(dynamicResolution.x < .9999f || dynamicResolution.y < .9999f);
+
+		const auto projection = cached.GetCameraProj().Transpose();
+		float projectionValues[16];
+		static_assert(sizeof(projection) == sizeof(projectionValues));
+		std::memcpy(projectionValues, &projection, sizeof(projectionValues));
+		const bool depthOrderKnown = globals::game::cameraNear && globals::game::cameraFar &&
+			LabCulling::SetDepthOrder(frame, projectionValues, *globals::game::cameraNear, *globals::game::cameraFar);
+
+		if (REL::Module::IsVR())
+			input.unavailableReason = "stereo depth requires per-eye viewports";
+		else if (viewportCount != 1)
+			input.unavailableReason = "expected one active opaque viewport";
+		else if (!LabCulling::SetViewport(frame, viewport))
+			input.unavailableReason = "invalid opaque viewport or depth range";
+		else if (dynamicViewport &&
+			(viewport.TopLeftX != 0.f || viewport.TopLeftY != 0.f ||
+			 std::abs(viewport.Width - static_cast<float>(desc.Width) * dynamicResolution.x) > 2.f ||
+			 std::abs(viewport.Height - static_cast<float>(desc.Height) * dynamicResolution.y) > 2.f))
+			input.unavailableReason = "opaque viewport differs from dynamic-resolution camera metadata";
+		else if (!depthOrderKnown)
+			input.unavailableReason = "could not validate the camera depth convention";
+
+		LabGpuReplay::RunFrame(context, frame, REX::W32::AsReal(finalDepthCopy.depthSRV), input);
+	}
 	auto reflectance = renderer->GetRuntimeData().renderTargets[REFLECTANCE];
 
 	auto motionVectors = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMOTION_VECTOR];
