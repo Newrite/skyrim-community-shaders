@@ -22,6 +22,7 @@
 #	include "Features/ScreenshotFeature.h"
 #	include "Features/Upscaling.h"
 #	include "Globals.h"
+#	include "OfflineBatches.h"
 #	include "Profiler.h"
 #	include "CSEditor/SceneManager/SceneSettingsManager.h"
 #	include "ShaderCache.h"
@@ -818,6 +819,11 @@ namespace
 		RunHandler("communityshaders.frames", &BuildFramesResult, a_argsJson, a_sink, a_write);
 	}
 
+	void BatchToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.batches", &OfflineBatches::Control, a_argsJson, a_sink, a_write);
+	}
+
 	/**
 	 * @brief Builds a JSON response for global settings operations.
 	 *
@@ -1003,6 +1009,10 @@ namespace DevBenchBridge
 		static constexpr const char* framesDesc =
 			R"({"description":"Per-frame timings for benchmarks: Present-to-Present frame time, CPU time of the Present thread and of the whole process, frame-generation flag. Idle until started. Action-dispatched. start -> {id} or {error} while a recording is pending or running; recording begins at the next Present and ends at stop or after 16384 frames (full). stop -> {id,recording,frames,full}; takes effect at the next Present, so poll status until recording is false. status -> {id,recording,frames,full}. read -> {id,recording,frames,full,tscHz,presentThreadId,columns:{frameMs,presentThreadCpuMs,processCpuMs,frameGeneration}}: equal-length arrays, one entry per frame, ms rounded to 4 decimals.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status","read"]}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.frames", framesDesc, &FramesToolHandler, nullptr);
+
+		static constexpr const char* batchesDesc =
+			R"({"description":"Query offline batches or request a temporary toggle. Poll status until settled. Diagnostic counters are cumulative across Presents and count lighting geometry setups, including unbatched WRFenceBase shapes.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","enable","disable"]}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.batches", batchesDesc, &BatchToolHandler, nullptr);
 
 		static constexpr const char* settingsDesc =
 			R"({"description":"Save, load, or reset the GLOBAL Community Shaders user configuration (Data/SKSE/Plugins/CommunityShaders/*.json). Action-dispatched, all fire-and-forget on the main thread. save: persist current settings (State::Save). load: re-read settings from disk and apply (State::Load). reset: restore every feature to its defaults then persist. Use after communityshaders.feature set/reset to make changes durable, or to roll an A/B session back to the saved baseline.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["save","load","reset"]}},"required":["action"]}})";

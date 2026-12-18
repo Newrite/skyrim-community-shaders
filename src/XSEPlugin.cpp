@@ -3,6 +3,7 @@
 #include "FrameAnnotations.h"
 #include "Globals.h"
 #include "Hooks.h"
+#include "OfflineBatches.h"
 #include "I18n/I18n.h"
 #include "Menu.h"
 #include "Menu/AdvancedSettingsRenderer.h"
@@ -84,6 +85,7 @@ void MessageHandler(SKSE::MessagingInterface::Message* message)
 	case SKSE::MessagingInterface::kPreLoadGame:
 	case SKSE::MessagingInterface::kNewGame:
 		{
+			OfflineBatches::Reset();
 			AdvancedSettingsRenderer::ResetDevelopmentConditionsState();
 			if (errors.empty())
 				Feature::ForEachLoadedFeature("GameReset", [](Feature* feature) { feature->GameReset(); });
@@ -127,6 +129,7 @@ void MessageHandler(SKSE::MessagingInterface::Message* message)
 				globals::OnDataLoaded();
 				EngineFix::InstallOnDataLoadedFixes();
 				FrameAnnotations::OnDataLoaded();
+				OfflineBatches::DataLoaded();
 
 				auto shaderCache = globals::shaderCache;
 				shaderCache->menuLoaded = true;

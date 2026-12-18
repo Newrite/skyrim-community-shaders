@@ -1,4 +1,5 @@
 #include "Hooks.h"
+#include "OfflineBatches.h"
 
 #include "ShaderTools/BSShaderHooks.h"
 #include "ShaderTools/LegacyGraphicsCompatibility.h"
@@ -249,6 +250,8 @@ namespace LightingExtensions
 		static void thunk(RE::BSShader* shader, RE::BSRenderPass* pass, uint32_t renderFlags)
 		{
 			globals::state->UpdateLightingShaderPermutation(pass);
+			if (OfflineBatches::diagnostics.load(std::memory_order_relaxed))
+				OfflineBatches::CountLightingPass(pass->geometry);
 			func(shader, pass, renderFlags);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -512,6 +515,7 @@ struct IDXGISwapChain_Present
 		globals::state->Reset();
 
 		FrameRecorder::OnPresentEnd();
+		OfflineBatches::QueueUpdate();
 
 		NvPerf::OnPresentEnd();
 
