@@ -83,6 +83,14 @@ namespace LabCulling
 		/// Draws reserve disjoint output ranges. Each slot must fit all of its instances.
 		HRESULT Upload(std::span<const Group>, std::span<const Instance>, std::span<const Draw>);
 
+		// Native early omission only. Disjoint ordered runs of leaves, with no
+		// indirect arguments or index sources. A full Upload restores drawing.
+		HRESULT UploadOcclusion(std::span<const Instance>, std::span<const uint32_t> members, const wchar_t* shader);
+		ID3D11Buffer* HiddenCounts(uint64_t epoch, uint64_t pass) const noexcept
+		{
+			return epoch && pass && epoch == epoch_ && pass == pass_ && usedDepth_ ? hidden_.Get() : nullptr;
+		}
+
 		/// Dispatch on the render thread. Depth must be a complete, single-sample depth
 		/// SRV from this exact frame and projection. Unbind writable depth and previous
 		/// VisibleIndices() SRV bindings before calling. Null depth disables occlusion.
@@ -112,6 +120,8 @@ namespace LabCulling
 		Microsoft::WRL::ComPtr<ID3D11Device> device_;
 		Microsoft::WRL::ComPtr<ID3D11ComputeShader> depthCopy_, reduce_, reset_, groups_, instances_;
 		Microsoft::WRL::ComPtr<ID3D11Buffer> frameCB_, reduceCB_, args_;
+		Microsoft::WRL::ComPtr<ID3D11ComputeShader> countHidden_;
+		Microsoft::WRL::ComPtr<ID3D11Buffer> hidden_;
 		Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> memberSRV_;
 		uint64_t epoch_ = 0, pass_ = 0;
 		Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> groupSRV_, instanceSRV_, drawsSRV_, groupResultSRV_, visibleSRV_, pyramidSRV_;

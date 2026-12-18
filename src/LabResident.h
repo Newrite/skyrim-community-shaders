@@ -161,6 +161,7 @@ namespace LabIndirect
 		std::array<uint32_t, 4096> bySlot{};
 		std::vector<uint64_t> masks;
 		std::vector<uint32_t> counts;
+		std::vector<uint32_t> leafCounts;
 		std::vector<uint32_t> compactStarts;
 		std::unique_ptr<PersistentIndices> indices;
 		LabCulling::Culling culling;
@@ -168,7 +169,7 @@ namespace LabIndirect
 		D3D11_VIEWPORT expected{};
 		IndexMode backend{};
 		uint64_t nextPass{};
-		bool initialized{}, failed{}, inspect{}, profile{}, early{};
+		bool initialized{}, failed{}, inspect{}, profile{}, early{}, counting{};
 		const char* status = "idle";
 		uint32_t attempts{}, prepared{}, bindings{}, noDepth{}, mismatchedViewport{}, builds{};
 		uint32_t members{}, unpaired{}, empty{};
@@ -192,6 +193,8 @@ namespace LabIndirect
 			std::vector<LabCulling::Draw> draws;
 			std::vector<IndexSource> sources;
 			counts.clear();
+			leafCounts.clear();
+			const bool onlyCounts = early && Native() && mode == IndexMode::NativeSpan;
 			compactStarts.clear();
 			std::vector<uint32_t> sizes;
 			sizes.reserve(members);
@@ -215,15 +218,33 @@ namespace LabIndirect
 					}
 					uint32_t id = static_cast<uint32_t>(leaves.size());
 					leaves.push_back({ box, static_cast<uint32_t>(groups.size()), id });
-					draws.push_back({ member.count, total, 0, id, 1 });
-					sizes.push_back(member.count);
+					if (!onlyCounts) {
+						draws.push_back({ member.count, total, 0, id, 1 });
+						sizes.push_back(member.count);
+					}
 					total += member.count;
 				}
 				groups.push_back({ combined });
+				if (onlyCounts) {
+					leafCounts.push_back(static_cast<uint32_t>(packet.members.size()));
+					continue;
+				}
 				sources.push_back({ packet.indices, std::span<const uint32_t>(sizes).subspan(first) });
 				counts.push_back(total);
 				compactStarts.push_back(atlas);
 				atlas += (total + 1u) & ~1u;
+			}
+			counting = false;
+			indices.reset();
+			if (onlyCounts) {
+				lastError = culling.UploadOcclusion(leaves, leafCounts, LR"(Data\SKSE\Plugins\CommunityShaders\LabCountHidden.hlsl)");
+				if (lastError != S_OK) {
+					status = "occlusion upload";
+					return false;
+				}
+				counting = true;
+				backend = mode;
+				return true;
 			}
 			auto candidate = std::make_unique<PersistentIndices>();
 			if (!candidate->Load(context, sources, LR"(Data\SKSE\Plugins\CommunityShaders\LabIndirectCompact.hlsl)", mode)) {
@@ -300,6 +321,7 @@ namespace LabIndirect
 		{
 			ready = {};
 			packets.clear();
+			counting = false;
 			native.reset();
 			keepAlive.clear();
 			indices.reset();
@@ -382,7 +404,8 @@ namespace LabIndirect
 				status = "no resident packets";
 				return;
 			}
-			if (!indices || backend != mode) {
+			const bool onlyCounts = early && Native() && mode == IndexMode::NativeSpan;
+			if (onlyCounts != counting || (!onlyCounts && (!indices || backend != mode))) {
 				if (!Build(context, mode)) {
 					failed = true;
 					return;
@@ -391,8 +414,8 @@ namespace LabIndirect
 			PollSample(context);
 			if (failed)
 				return;
-			uint32_t active = 0;
-			for (size_t i = 0; i < packets.size(); ++i) {
+			uint32_t active = onlyCounts ? static_cast<uint32_t>(packets.size()) : 0;
+			for (size_t i = 0; !onlyCounts && i < packets.size(); ++i) {
 				const auto& p = packets[i];
 				const auto& now = confirmed[p.slot];
 				masks[i] = 0;
@@ -422,25 +445,32 @@ namespace LabIndirect
 				status = "depth unavailable at dispatch";
 				return;
 			}
-			if (timing)
-				globals::profiler->BeginPass(mode == IndexMode::NativeSpan ? "LabLOD::Span" : "LabLOD::Compact");
-			const bool accepted = indices->PrepareVisible(context, view, masks, culling);
-			if (timing)
-				globals::profiler->EndPass();
-			if (!accepted) {
-				status = "view authorization failed";
-				return;
+			if (onlyCounts) {
+				auto* countsBuffer = culling.HiddenCounts(epoch, view.pass);
+				if (!countsBuffer) {
+					status = "missing packet counts";
+					return;
+				}
+				readback.Issue(context, countsBuffer, epoch, packets.size());
+			} else {
+				if (timing)
+					globals::profiler->BeginPass(mode == IndexMode::NativeSpan ? "LabLOD::Span" : "LabLOD::Compact");
+				const bool accepted = indices->PrepareVisible(context, view, masks, culling);
+				if (timing)
+					globals::profiler->EndPass();
+				if (!accepted) {
+					status = "view authorization failed";
+					return;
+				}
 			}
 			++prepared;
 			ready = view;
-			if (early && Native() && backend == IndexMode::NativeSpan)
-				readback.Issue(context, indices->DrawArguments(ready), epoch, packets.size());
 			if (inspect)
 				progress.Mark(context);
 			status = "ready";
 			expected = { frame.viewport.x + frame.viewport.subpixelX, frame.viewport.y + frame.viewport.subpixelY,
 				frame.viewport.width, frame.viewport.height, frame.viewport.minDepth, frame.viewport.maxDepth };
-			if (inspect && !sample.epoch)
+			if (inspect && !onlyCounts && !sample.epoch)
 				IssueSample(context);
 		} catch (...) {
 			ready = {};
@@ -450,8 +480,8 @@ namespace LabIndirect
 
 		bool TryReadHidden(ID3D11DeviceContext* context, uint64_t epoch, HiddenMask& hidden, D3D11_VIEWPORT& viewport) noexcept
 		{
-			if (!early || !Native() || !ready.pass || ready.epoch != epoch || backend != IndexMode::NativeSpan ||
-			    !readback.TryRead(context, epoch, packets, counts, hidden))
+			if (!early || !counting || !Native() || !ready.pass || ready.epoch != epoch || backend != IndexMode::NativeSpan ||
+			    !readback.TryRead(context, epoch, packets, leafCounts, hidden))
 				return false;
 			viewport = expected;
 			return true;
@@ -482,6 +512,8 @@ namespace LabIndirect
 		Json Report() const
 		{
 			return {
+				{ "countOnly", counting }, { "countBytes", counting ? leafCounts.size() * sizeof(uint32_t) : 0 },
+				{ "indirectPrepared", !!indices },
 				{ "status", status }, { "error", lastError }, { "packets", packets.size() }, { "members", members }, { "native", Native() ? native->Size() : 0 },
 				{ "attempts", attempts }, { "prepared", prepared }, { "bindings", bindings }, { "noDepth", noDepth },
 				{ "viewportMismatch", mismatchedViewport }, { "builds", builds }, { "unpaired", unpaired }, { "empty", empty },

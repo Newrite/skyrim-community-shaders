@@ -495,6 +495,71 @@ namespace LabCulling
 		args_ = std::move(args);
 		memberSRV_ = std::move(memberSRV);
 		argsUAV_ = std::move(argsUav);
+		hidden_.Reset();
+		return S_OK;
+	}
+
+	HRESULT Culling::UploadOcclusion(std::span<const Instance> instances, std::span<const uint32_t> members, const wchar_t* shader)
+	{
+		epoch_ = pass_ = 0;
+		if (!device_ || layout_ != Layout::Packets || !shader || instances.empty() || instances.size() > MaxRecords ||
+		    members.empty() || members.size() > 4096)
+			return E_INVALIDARG;
+		size_t i = 0;
+		for (size_t g = 0; g < members.size(); ++g) {
+			if (members[g] < 2 || members[g] > 63 || members[g] > instances.size() - i)
+				return E_INVALIDARG;
+			for (size_t j = 0; j < members[g]; ++j, ++i) {
+				const auto& leaf = instances[i];
+				if (leaf.group != g || leaf.draw != i)
+					return E_INVALIDARG;
+				for (int axis = 0; axis < 3; ++axis)
+					if (!std::isfinite(leaf.bounds.min[axis]) || !std::isfinite(leaf.bounds.max[axis]) ||
+					    leaf.bounds.min[axis] > leaf.bounds.max[axis])
+						return E_INVALIDARG;
+			}
+		}
+		if (i != instances.size())
+			return E_INVALIDARG;
+		if (!countHidden_) {
+			ComPtr<ID3DBlob> bytecode, messages;
+			HRESULT hr = D3DCompileFromFile(shader, nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, "CountHidden", "cs_5_0",
+				D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS,
+				0, &bytecode, &messages);
+			if (messages)
+				OutputDebugStringA(static_cast<const char*>(messages->GetBufferPointer()));
+			if (FAILED(hr)) return hr;
+			hr = device_->CreateComputeShader(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), nullptr, &countHidden_);
+			if (FAILED(hr)) return hr;
+			Name(countHidden_.Get(), "CountHidden");
+		}
+		ComPtr<ID3D11ShaderResourceView> leaves, counts;
+		ComPtr<ID3D11UnorderedAccessView> out;
+		const auto ic = static_cast<UINT>(instances.size());
+		const auto gc = static_cast<UINT>(members.size());
+		HRESULT hr = Structured(device_.Get(), "Packet leaves", ic, sizeof(Instance), instances.data(), &leaves);
+		if (FAILED(hr)) return hr;
+		hr = Structured(device_.Get(), "Occluded leaf counts", gc, sizeof(UINT), nullptr, &counts, &out);
+		if (FAILED(hr)) return hr;
+		ComPtr<ID3D11Resource> target;
+		out->GetResource(&target);
+		ComPtr<ID3D11Buffer> buffer;
+		hr = target.As(&buffer);
+		if (FAILED(hr)) return hr;
+		groupCount_ = gc;
+		instanceCount_ = ic;
+		drawCount_ = spatialRecords_ = 0;
+		groupSRV_.Reset();
+		drawsSRV_.Reset();
+		groupResultSRV_.Reset();
+		visibleSRV_.Reset();
+		visibleUAV_.Reset();
+		memberSRV_.Reset();
+		args_.Reset();
+		argsUAV_.Reset();
+		instanceSRV_ = std::move(leaves);
+		groupsUAV_ = std::move(out);
+		hidden_ = std::move(buffer);
 		return S_OK;
 	}
 
@@ -550,7 +615,7 @@ namespace LabCulling
 		uint64_t epoch, uint64_t pass)
 	{
 		epoch_ = pass_ = 0;
-		if (!device_ || !args_)
+		if (!device_ || (!args_ && !hidden_))
 			return E_UNEXPECTED;
 		if (!context || !frame.width || !frame.height ||
 			frame.width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
@@ -637,6 +702,20 @@ namespace LabCulling
 			constants.mipCount ? pyramidSRV_.Get() : nullptr
 		};
 		context->CSSetShaderResources(0, 5, srvs);
+		if (hidden_) {
+			if (!constants.mipCount || !epoch || !pass || !usedDepth_ || frame.minimumPixels != 0.f)
+				return S_FALSE;
+			constexpr UINT reset[4]{};
+			context->ClearUnorderedAccessViewUint(groupsUAV_.Get(), reset);
+			context->CSSetShader(countHidden_.Get(), nullptr, 0);
+			context->CSSetUnorderedAccessViews(1, 1, groupsUAV_.GetAddressOf(), nullptr);
+			context->Dispatch((instanceCount_ + Threads - 1) / Threads, 1, 1);
+			context->CSSetUnorderedAccessViews(1, 1, noUavs, nullptr);
+			context->CSSetShaderResources(0, 5, noSrvs);
+			epoch_ = epoch;
+			pass_ = pass;
+			return S_OK;
+		}
 		context->CSSetShader(reset_.Get(), nullptr, 0);
 		context->CSSetUnorderedAccessViews(0, 1, argsUAV_.GetAddressOf(), nullptr);
 		context->Dispatch((drawCount_ + Threads - 1) / Threads, 1, 1);

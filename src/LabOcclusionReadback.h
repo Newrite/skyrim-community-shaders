@@ -16,7 +16,6 @@ namespace LabIndirect
 	// frame. Even when the GPU falls behind there is no waiting and no prediction.
 	class OcclusionReadback
 	{
-		using Args = D3D11_DRAW_INDEXED_INSTANCED_INDIRECT_ARGS;
 		struct Receipt
 		{
 			Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
@@ -58,15 +57,15 @@ namespace LabIndirect
 			ring = {};
 		}
 
-		void Issue(ID3D11DeviceContext* context, ID3D11Buffer* args, uint64_t frame, size_t count) noexcept
+		void Issue(ID3D11DeviceContext* context, ID3D11Buffer* results, uint64_t frame, size_t count) noexcept
 		{
 			current = nullptr;
 			epoch = 0;
-			if (errors || invalid || !args || !frame || !count || count > 4096)
+			if (errors || invalid || !results || !frame || !count || count > 4096)
 				return;
 			D3D11_BUFFER_DESC desc{};
-			args->GetDesc(&desc);
-			if (desc.ByteWidth != sizeof(Args) * count) {
+			results->GetDesc(&desc);
+			if (desc.ByteWidth != sizeof(uint32_t) * count || desc.StructureByteStride != sizeof(uint32_t)) {
 				++errors;
 				return;
 			}
@@ -80,7 +79,7 @@ namespace LabIndirect
 				return;
 			}
 			// A scene change clears the ring, even if the new list is the same size.
-			context->CopyResource(item.buffer.Get(), args);
+			context->CopyResource(item.buffer.Get(), results);
 			context->End(item.event.Get());
 			item.pending = true;
 			epoch = frame;
@@ -104,19 +103,16 @@ namespace LabIndirect
 					++errors;
 				return false;
 			}
-			const auto* args = static_cast<const Args*>(mapped.pData);
+			const auto* occluded = static_cast<const uint32_t*>(mapped.pData);
 			HiddenMask result;
 			for (size_t i = 0; i < counts.size(); ++i) {
-				const auto& a = args[i];
-				const auto n = a.IndexCountPerInstance;
-				const auto first = a.StartIndexLocation;
-				if (packets[i].slot >= result.size() || a.BaseVertexLocation || a.StartInstanceLocation ||
-				    a.InstanceCount != (n ? 1u : 0u) || first % 3 || n % 3 || first > counts[i] ||
-				    n > counts[i] - first || (!n && first)) {
+				const auto n = occluded[i];
+				if (packets[i].slot >= result.size() || counts[i] < 2 || counts[i] > 63 ||
+				    counts[i] != packets[i].members.size() || n > counts[i]) {
 					++invalid;
 					break;
 				}
-				if (!n)
+				if (n == counts[i])
 					result[packets[i].slot] = true;
 			}
 			context->Unmap(current->buffer.Get(), 0);
