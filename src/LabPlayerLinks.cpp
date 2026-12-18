@@ -31,13 +31,26 @@ namespace LabPlayerLinks
 		{
 			Off,
 			Audit,
-			Apply
+			Apply,
+			Auto
 		};
 		std::mutex guard;
 		Stats totals;
 		Mode mode{};
 		Clock::time_point deadline{};
-		bool installed{}, qualified{}, failed{};
+		bool installed{}, autoAllowed{}, qualified{}, failed{};
+
+		uint64_t Fingerprint(uintptr_t address, size_t count) noexcept
+		{
+			const auto text = REL::Module::get().segment(REL::Segment::textx);
+			if (address < text.address() || count > text.size() || address - text.address() > text.size() - count)
+				return 0;
+			const auto bytes = reinterpret_cast<const uint8_t*>(address);
+			uint64_t hash = 14695981039346656037ull;
+			for (size_t i = 0; i < count; ++i)
+				hash = (hash ^ bytes[i]) * 1099511628211ull;
+			return hash;
+		}
 
 		// A light can be queried once for each shape of the player's model.
 		// Only positive membership in a stable, unfenced list is reusable.
@@ -71,7 +84,7 @@ namespace LabPlayerLinks
 				count = list.size();
 				first = std::addressof(list.front());
 				last = std::addressof(list.back());
-				const auto start = Clock::now();
+				const auto start = mode == Mode::Auto ? Clock::time_point{} : Clock::now();
 				keys.assign(std::bit_ceil(2 * count), nullptr);
 				size_t seen = 0;
 				for (const auto& member : list) {
@@ -80,7 +93,8 @@ namespace LabPlayerLinks
 					if (auto* ptr = member.get())
 						keys[Slot(ptr)] = ptr;
 				}
-				stats.indexedNs += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+				if (mode != Mode::Auto)
+					stats.indexedNs += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
 				stats.indexedNodes += seen;
 				++stats.builds;
 				return seen == count && Same();
@@ -128,7 +142,10 @@ namespace LabPlayerLinks
 				}
 				const bool found = item->keys[item->Slot(shape)] == shape;
 				found ? ++totals.hits : ++totals.misses;
-				if (mode == Mode::Audit) {
+				// With automatic opt-in, check the first positive and sample
+				// the same native search periodically. Negative lookups always
+				// continue through AttachGeometry, including its allocation.
+				if (mode == Mode::Audit || (mode == Mode::Auto && found && (totals.hits % 1024 == 1))) {
 					bool linear = false;
 					uint64_t steps = 0;
 					for (const auto& member : source->geomList) {
@@ -145,10 +162,13 @@ namespace LabPlayerLinks
 					if (found != linear || steps > size || !item->Same()) {
 						++totals.mismatch;
 						invalid = true;
+						return false;
 					}
-					return false;
+					if (mode == Mode::Audit)
+						return false;
+					qualified = true;
 				}
-				return found && item->Same();
+				return found && qualified && item->Same();
 			}
 		};
 
@@ -167,12 +187,12 @@ namespace LabPlayerLinks
 				}
 
 				std::unique_lock lock(guard, std::try_to_lock);
-				if (!lock || mode == Mode::Off || Clock::now() >= deadline) {
+				if (!lock || mode == Mode::Off || (mode != Mode::Auto && Clock::now() >= deadline)) {
 					if (lock)
 						active.store(false);
 					return func(model, scene, test, sort);
 				}
-				const auto start = Clock::now();
+				const auto start = mode == Mode::Auto ? Clock::time_point{} : Clock::now();
 				uint8_t result;
 				{
 					Walk walk;
@@ -187,10 +207,12 @@ namespace LabPlayerLinks
 						active.store(false);
 					}
 				}
-				const uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
 				++totals.walks;
-				totals.elapsedNs += ns;
-				totals.longestNs = std::max(totals.longestNs, ns);
+				if (mode != Mode::Auto) {
+					const uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+					totals.elapsedNs += ns;
+					totals.longestNs = std::max(totals.longestNs, ns);
+				}
 				return result;
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
@@ -248,7 +270,7 @@ namespace LabPlayerLinks
 			return;
 		std::ifstream marker(R"(Data\SKSE\Plugins\CommunityShaders\PlayerLinks.enable)", std::ios::binary);
 		std::string opt;
-		if (!std::getline(marker, opt) || opt != "audit" || !marker.eof())
+		if (!std::getline(marker, opt) || (opt != "audit" && opt != "auto") || !marker.eof())
 			return;
 
 		const auto player = REL::ID(39375).address() + 0xAD6;
@@ -256,7 +278,14 @@ namespace LabPlayerLinks
 		const auto attach = REL::ID(101296).address();
 		const auto update = REL::ID(100990).address();
 		using Util::VersionedRelocation::IsCallTo;
+		// Check the player call, shape caller, LLF call, list walk, both
+		// refresh targets and insertion site before installing either hook.
 		if (SKSE::GetTrampoline().free_size() < 56 ||
+			Fingerprint(player - 0x20, 0x25) != 0xAD3ECA91AD545176ull ||
+			Fingerprint(visit - 0x4B, 0x50) != 0xFD6AB6A0B3D5380Eull ||
+			Fingerprint(attach, 0xB7) != 0xF2F3B216C1196C47ull ||
+			Fingerprint(attach + 0x96, 0x83) != 0x6D20195123C2F708ull ||
+			Fingerprint(update, 0x40) != 0xE370B5513A73AA75ull ||
 			!IsCallTo(player, REL::ID(99713).address()) || !IsCallTo(visit, attach) ||
 			!IsCallTo(attach + 0xB7, REL::ID(98902).address()) ||
 			!IsCallTo(attach + 0x112, update) || !IsCallTo(attach + 0x12E, update) ||
@@ -268,7 +297,10 @@ namespace LabPlayerLinks
 		stl::write_thunk_call<Visit>(visit);
 		stl::write_thunk_call<Player>(player);
 		installed = true;
-		logger::info("[PlayerLinks] SE player light walk available, starts disabled");
+		autoAllowed = opt == "auto";
+		mode = autoAllowed ? Mode::Auto : Mode::Off;
+		active.store(autoAllowed);
+		logger::info("[PlayerLinks] SE player light walk available, automatic={}", autoAllowed);
 	}
 
 	nlohmann::json Control(const nlohmann::json& args)
@@ -285,6 +317,13 @@ namespace LabPlayerLinks
 		if (action == "off") {
 			active.store(false);
 			mode = Mode::Off;
+		} else if (action == "auto") {
+			if (!autoAllowed || failed)
+				return { { "error", "Automatic player links unavailable" } };
+			mode = Mode::Auto;
+			qualified = false;
+			totals = {};
+			active.store(true);
 		} else if (action == "audit" || action == "apply") {
 			if (failed || (action == "apply" && !qualified))
 				return { { "error", "A clean live membership audit is required" } };
@@ -297,10 +336,12 @@ namespace LabPlayerLinks
 		} else if (action != "status") {
 			return { { "error", "Unknown playerLinks mode" } };
 		}
+		const char* name = mode == Mode::Off ? "off" : mode == Mode::Audit ? "audit" :
+		                                           mode == Mode::Auto      ? "auto" :
+		                                                                     "apply";
 		return {
 			{ "available", true }, { "active", active.load() }, { "qualified", qualified && !failed }, { "failed", failed },
-			{ "mode", mode == Mode::Off ? "off" : mode == Mode::Audit ? "audit" :
-																		"apply" },
+			{ "mode", name }, { "automatic", autoAllowed },
 			{ "walks", t.walks }, { "visits", t.visits }, { "accepted", t.accepted }, { "small", t.shortLists },
 			{ "fenced", t.fenced }, { "maxList", t.maxList }, { "builds", t.builds }, { "indexedNodes", t.indexedNodes },
 			{ "hits", t.hits }, { "misses", t.misses }, { "verified", t.verified }, { "mismatch", t.mismatch },
