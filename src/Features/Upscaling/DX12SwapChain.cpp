@@ -9,6 +9,133 @@
 #include "FidelityFX.h"
 #include "Streamline.h"
 
+#ifdef CS_ENABLE_D3D11_PRESENT_BRIDGE
+#	include <atomic>
+#	include <new>
+
+namespace
+{
+	class D3D11PresentBridge
+	{
+	public:
+		void Present(ID3D11Device5& a_device)
+		{
+			if (disabled.load(std::memory_order_relaxed) || inPresent.test_and_set(std::memory_order_acquire))
+				return;
+			const SKSE::stl::scope_exit leave([this]() noexcept { inPresent.clear(std::memory_order_release); });
+			if (disabled.load(std::memory_order_relaxed))
+				return;
+
+			if (REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97) {
+				Disable("Skyrim SE 1.5.97 required", DXGI_ERROR_UNSUPPORTED);
+				return;
+			}
+			if (GetModuleHandleW(L"D3D11PresentBridge.dll")) {
+				Disable("external D3D11PresentBridge.dll loaded", DXGI_ERROR_UNSUPPORTED);
+				return;
+			}
+			const DWORD thread = GetCurrentThreadId();
+			if (ownerThread && ownerThread != thread) {
+				Disable("present thread changed", DXGI_ERROR_UNSUPPORTED);
+				return;
+			}
+			if (chain && device.get() != &a_device) {
+				Disable("rendering device changed", DXGI_ERROR_UNSUPPORTED);
+				return;
+			}
+			if (!chain) {
+				ownerThread = thread;
+				const HRESULT result = CreateSurface(a_device);
+				if (FAILED(result) || !chain) {
+					Disable("could not create the hidden swap chain on the NVIDIA renderer", FAILED(result) ? result : E_POINTER);
+					return;
+				}
+				device.copy_from(&a_device);
+			}
+
+			const HRESULT result = chain->Present(0, 0);
+			if (result == S_OK) {
+				if (++successCount == 1)
+					logger::info("[D3D11 Present Bridge] First auxiliary Present returned S_OK before producer Signal, chain={}", fmt::ptr(chain.get()));
+			} else if (result == DXGI_STATUS_OCCLUDED) {
+				if (++occludedCount == 1)
+					logger::info("[D3D11 Present Bridge] Hidden auxiliary Present returned DXGI_STATUS_OCCLUDED, chain={}", fmt::ptr(chain.get()));
+			} else {
+				Disable("auxiliary Present returned an unexpected status", result);
+				return;
+			}
+			if (successCount + occludedCount == 40000)
+				logger::info("[D3D11 Present Bridge] 40000 auxiliary calls, S_OK={}, occluded={}, chain={}",
+					successCount, occludedCount, fmt::ptr(chain.get()));
+		}
+
+	private:
+		HRESULT CreateSurface(ID3D11Device5& a_device)
+		{
+			winrt::com_ptr<IDXGIDevice> dxgiDevice;
+			HRESULT result = a_device.QueryInterface(IID_PPV_ARGS(dxgiDevice.put()));
+			if (FAILED(result))
+				return result;
+			winrt::com_ptr<IDXGIAdapter> adapter;
+			result = dxgiDevice->GetAdapter(adapter.put());
+			if (FAILED(result))
+				return result;
+			DXGI_ADAPTER_DESC adapterDesc{};
+			result = adapter->GetDesc(&adapterDesc);
+			if (FAILED(result))
+				return result;
+			if (adapterDesc.VendorId != 0x10DE)
+				return DXGI_ERROR_UNSUPPORTED;
+			winrt::com_ptr<IDXGIFactory2> factory;
+			result = adapter->GetParent(IID_PPV_ARGS(factory.put()));
+			if (FAILED(result))
+				return result;
+
+			constexpr UINT size = 128;
+			window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", nullptr, WS_OVERLAPPEDWINDOW,
+				0, 0, size, size, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+			if (!window) {
+				const DWORD error = GetLastError();
+				return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+			}
+			DXGI_SWAP_CHAIN_DESC1 desc{};
+			desc.Width = size;
+			desc.Height = size;
+			desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			desc.SampleDesc.Count = 1;
+			desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+			desc.BufferCount = 2;
+			desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+			return factory->CreateSwapChainForHwnd(&a_device, window, &desc, nullptr, nullptr, chain.put());
+		}
+
+		void Disable(const char* a_reason, HRESULT a_result)
+		{
+			disabled.store(true, std::memory_order_relaxed);
+			if (ownerThread == GetCurrentThreadId()) {
+				chain = nullptr;
+				device = nullptr;
+				if (window) {
+					DestroyWindow(window);
+					window = nullptr;
+				}
+			}
+			logger::info("[D3D11 Present Bridge] Bypassed for this process: {} (0x{:08X})",
+				a_reason, static_cast<uint32_t>(a_result));
+		}
+
+		std::atomic<bool> disabled{ false };
+		std::atomic_flag inPresent{};
+		winrt::com_ptr<IDXGISwapChain1> chain;
+		winrt::com_ptr<ID3D11Device5> device;
+		HWND window = nullptr;
+		DWORD ownerThread = 0;
+		std::uint64_t successCount = 0;
+		std::uint64_t occludedCount = 0;
+	};
+}
+#endif
+
 void DX12SwapChain::CreateD3D12Device(IDXGIAdapter* a_adapter)
 {
 	DX::ThrowIfFailed(D3D12CreateDevice(a_adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&d3d12Device)));
@@ -233,6 +360,17 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 
 	// Wait for D3D11 to finish (includes ApplyHDR scene encoding AND UIBrightnessCS)
 	fenceValue++;
+#ifdef CS_ENABLE_D3D11_PRESENT_BRIDGE
+	if (upscaling.IsFrameGenerationDx12PathActive() && upscaling.settings.frameGenerationMode &&
+		upscaling.ShouldUseFrameGenerationThisFrame() && d3d11Device &&
+		!(Flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_WAIT))) {
+		// SKSE keeps CS loaded until exit. Avoid calling DXGI or destroying a
+		// thread-owned HWND from a static destructor during DLL detach.
+		static auto* bridge = new (std::nothrow) D3D11PresentBridge;
+		if (bridge)
+			bridge->Present(*d3d11Device.get());
+	}
+#endif
 	DX::ThrowIfFailed(d3d11Context->Signal(d3d11Fence.get(), fenceValue));
 	DX::ThrowIfFailed(commandQueue->Wait(d3d12Fence.get(), fenceValue));
 

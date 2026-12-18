@@ -58,6 +58,11 @@ option(
     OFF
 )
 option(
+    CS_ENABLE_D3D11_PRESENT_BRIDGE
+    "Enable the experimental NVIDIA D3D11 Present before the frame generation producer fence on Skyrim SE 1.5.97"
+    OFF
+)
+option(
     NVPERF_SUPPORT
     "Enable the Nsight Perf range profiler in Developer Tools (requires NVPERF_SDK_ROOT)"
     OFF
@@ -77,6 +82,7 @@ message("\tZip to dist: ${ZIP_TO_DIST}")
 message("\tAIO Zip to dist: ${AIO_ZIP_TO_DIST}")
 message("\tTracy profiler: ${TRACY_SUPPORT}")
 message("\tGPU pass diagnostics: ${CS_GPU_PASS_DIAGNOSTICS}")
+message("\tExperimental D3D11 Present bridge: ${CS_ENABLE_D3D11_PRESENT_BRIDGE}")
 message("\tNsight Perf: ${NVPERF_SUPPORT}")
 
 # #######################################################################################################################
@@ -177,6 +183,13 @@ target_compile_definitions(
     PRIVATE "$<$<BOOL:${ENABLE_ENB_EXTENDER}>:ENABLE_ENB_EXTENDER>"
     PRIVATE "$<$<BOOL:${CS_GPU_PASS_DIAGNOSTICS}>:CS_GPU_PASS_DIAGNOSTICS>"
 )
+
+if(CS_ENABLE_D3D11_PRESENT_BRIDGE)
+    set_property(
+        SOURCE src/Features/Upscaling/DX12SwapChain.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS CS_ENABLE_D3D11_PRESENT_BRIDGE
+    )
+endif()
 
 file(
     GLOB FEATURE_SHADER_DIRS
