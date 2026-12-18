@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Buffer.h"
+#include "LabPlayerLinks.h"
 #include "OverlayFeature.h"
 
 struct LightLimitFix : OverlayFeature
@@ -528,7 +529,12 @@ public:
 		{
 			static bool thunk(RE::BSShaderProperty* a_property, RE::BSLight* a_light)
 			{
-				return func(a_property, a_light) && (a_light->portalStrict || !a_light->portalGraph || a_light->IsShadowLight());
+				const bool valid = func(a_property, a_light) && (a_light->portalStrict || !a_light->portalGraph || a_light->IsShadowLight());
+				if constexpr (N == 3) {
+					if (valid && LabPlayerLinks::active.load(std::memory_order_relaxed) && LabPlayerLinks::Handled(a_property, a_light))
+						return false;
+				}
+				return valid;
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};

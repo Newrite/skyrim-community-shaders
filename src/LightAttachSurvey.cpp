@@ -1,4 +1,5 @@
 #include "LightAttachSurvey.h"
+#include "LabPlayerLinks.h"
 
 #include "Features/LightLimitFix/LightAttach.h"
 
@@ -264,6 +265,8 @@ namespace LightAttachSurvey
 
 	nlohmann::json Control(const nlohmann::json& args)
 	{
+		if (args.is_object() && args.contains("playerLinks"))
+			return LabPlayerLinks::Control(args);
 		if (!LightAttach::IsSupported())
 			return { { "available", false } };
 		if (!args.is_object() || (args.contains("action") && !args["action"].is_string()))
