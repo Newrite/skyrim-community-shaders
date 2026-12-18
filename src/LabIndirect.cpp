@@ -128,11 +128,18 @@ namespace LabIndirect
 		thread_local ID3D11DeviceContext* opaqueContext = nullptr;
 		thread_local ID3D11Resource* opaqueDepth = nullptr;
 		thread_local uint64_t opaqueEpoch = 0;
-		thread_local bool nativeScope = false;
+		thread_local std::shared_ptr<const NativeBindings> nativeScope;
+		thread_local ComPtr<ID3D11DepthStencilView> checkedDepth;
+		thread_local std::array<uint64_t, names.size()> localMetrics{};
+		thread_local uint64_t scopeTrial{};
 		thread_local Tag tag;
 
 		void Inc(Count count, uint64_t value = 1) noexcept
 		{
+			if (opaqueContext) {
+				localMetrics[static_cast<size_t>(count)] += value;
+				return;
+			}
 			metrics[static_cast<size_t>(count)].fetch_add(value, std::memory_order_relaxed);
 		}
 
@@ -339,8 +346,7 @@ namespace LabIndirect
 		Inc(Count::Scope);
 		{
 			std::scoped_lock lock(mutex);
-			nativeScope = resident.Native();
-			if (frame != CurrentEpoch() || (!nativeScope && confirmedEpoch != frame)) {
+			if (frame != CurrentEpoch() || (!resident.Native() && confirmedEpoch != frame)) {
 				Inc(Count::ScopeBeforeConfirmation);
 				return;
 			}
@@ -360,6 +366,14 @@ namespace LabIndirect
 			Inc(Count::ScopeMissingTarget);
 			return;
 		}
+		{
+			std::scoped_lock lock(mutex);
+			if (frame != CurrentEpoch() || (!resident.Native() && confirmedEpoch != frame))
+				return;
+			nativeScope = resident.Bindings();
+			scopeTrial = trial.id;
+		}
+		localMetrics.fill(0);
 		opaqueContext = context;
 		opaqueEpoch = frame;
 		tag = {};
@@ -373,6 +387,14 @@ namespace LabIndirect
 			opaqueEpoch = 0;
 			opaqueContext = nullptr;
 			opaqueDepth = nullptr;
+			nativeScope.reset();
+			checkedDepth.Reset();
+			std::scoped_lock lock(mutex);
+			if (trial.id == scopeTrial) {
+				for (size_t i = 0; i < localMetrics.size(); ++i)
+					if (localMetrics[i])
+						metrics[i].fetch_add(localMetrics[i], std::memory_order_relaxed);
+			}
 		}
 	}
 
@@ -401,13 +423,15 @@ namespace LabIndirect
 
 	void TagLighting(const RE::BSRenderPass* pass) noexcept
 	{
+		if (!opaqueContext)
+			return;
 		tag = {};
 		if (!MayTag() || !pass || !pass->geometry || !pass->shader)
 			return;
 		Inc(Count::LightingVisits);
 		auto* geometry = pass->geometry;
 		const auto* name = geometry->name.c_str();
-		if (!name || (nativeScope ? !std::string_view(name).starts_with("obj") : !std::string_view(name).starts_with("cslod_")))
+		if (!name || (nativeScope ? name[0] != 'o' || name[1] != 'b' || name[2] != 'j' : !std::string_view(name).starts_with("cslod_")))
 			return;
 		if (pass->shader->shaderType.get() != RE::BSShader::Type::Lighting) {
 			Inc(Count::NamedWrongShader);
@@ -417,14 +441,12 @@ namespace LabIndirect
 
 		Packet candidate;
 		if (nativeScope) {
-			std::scoped_lock lock(mutex);
-			if (opaqueEpoch != CurrentEpoch() || !resident.LookupNative(geometry, candidate.slot, candidate.indexCount)) {
+			if (!nativeScope->Lookup(geometry, candidate.slot, candidate.indexCount)) {
 				Inc(Count::TagUnconfirmed);
 				return;
 			}
 			candidate.epoch = opaqueEpoch;
 			candidate.geometry = geometry;
-			bySlot[candidate.slot] = candidate;
 			Inc(Count::Confirmed);
 		} else {
 			std::scoped_lock lock(mutex);
@@ -479,42 +501,55 @@ namespace LabIndirect
 		D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
 		ComPtr<ID3D11InputLayout> layout;
 		context->IAGetVertexBuffers(0, 1, &vertex, &stride, &vertexOffset);
-		context->IAGetIndexBuffer(&index, &format, &indexOffset);
+		// Native span and compact check the same published R16 buffer at
+		// TryDrawPrepared, immediately before submitting the indirect command.
+		const bool checkInAtlas = nativeScope && WantsPrepass();
+		if (!checkInAtlas)
+			context->IAGetIndexBuffer(&index, &format, &indexOffset);
 		context->IAGetPrimitiveTopology(&topology);
 		context->IAGetInputLayout(&layout);
-		if (vertex.Get() != expected.vertex || index.Get() != expected.index ||
-			stride != expected.stride || vertexOffset != 0 || indexOffset != 0 ||
-			format != DXGI_FORMAT_R16_UINT || topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST || !layout) {
+		if (vertex.Get() != expected.vertex || stride != expected.stride || vertexOffset != 0 ||
+			(!checkInAtlas && (index.Get() != expected.index || indexOffset != 0 || format != DXGI_FORMAT_R16_UINT)) ||
+			topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST || !layout) {
 			Inc(Count::DrawBindingRejected);
 			return false;
 		}
 
 		ComPtr<ID3D11DepthStencilView> depthView;
 		context->OMGetRenderTargets(0, nullptr, &depthView);
-		ComPtr<ID3D11Resource> depthResource;
-		if (depthView)
-			depthView->GetResource(&depthResource);
-		if (depthResource.Get() != opaqueDepth) {
-			Inc(Count::DrawTargetRejected);
-			return false;
+		if (!depthView || depthView.Get() != checkedDepth.Get()) {
+			ComPtr<ID3D11Resource> depthResource;
+			if (depthView)
+				depthView->GetResource(&depthResource);
+			if (depthResource.Get() != opaqueDepth) {
+				Inc(Count::DrawTargetRejected);
+				return false;
+			}
+			checkedDepth = std::move(depthView);
 		}
 
 		// Commit under the same lock as disabling the experiment and scene invalidation.
 		std::scoped_lock lock(mutex);
-		const auto& candidate = bySlot[expected.slot];
-		if (expected.epoch != CurrentEpoch() || expected.epoch != candidate.epoch || candidate.ambiguous) {
+		auto& candidate = bySlot[expected.slot];
+		if (expected.epoch != CurrentEpoch() || nativeScope != resident.Bindings() ||
+			(!nativeScope && (expected.epoch != candidate.epoch || candidate.ambiguous))) {
 			Inc(Count::DrawStale);
 			return false;
 		}
 		Inc(Count::Eligible);
-		if (trial.collectPackets && activeMode.load() == Mode::Audit)
-			++bySlot[expected.slot].eligibleDraws;
 		if (WantsPrepass()) {
-			if (!resident.Draw(context, expected.epoch, expected.slot, count))
+			if (!resident.Draw(context, expected.epoch, expected.slot, count)) {
+				Inc(Count::DrawBindingRejected);
 				return false;
+			}
 			Inc(Count::Indirect);
 			Inc(Count::Triangles, count / 3);  // Authorized before GPU culling.
 			return true;
+		}
+		if (trial.collectPackets && activeMode.load() == Mode::Audit) {
+			if (nativeScope && candidate.epoch != expected.epoch)
+				candidate = { expected.epoch, nullptr, expected.slot, expected.indexCount };
+			++candidate.eligibleDraws;
 		}
 		if (activeMode.load() != Mode::On)
 			return false;
@@ -557,7 +592,7 @@ namespace LabIndirect
 				metric.store(0, std::memory_order_relaxed);
 			const Mode next = action == "span" ? Mode::Span : action == "compact" ? Mode::Compact :
 			                  action == "on" ? Mode::On : Mode::Audit;
-			resident.Start(args.value("sample", false));
+			resident.Start(args.value("sample", false), args.value("profile", false));
 			trial = { next, frames, frames, trial.id + 1, "queued" };
 			requested.store(true);
 		} else if (action != "status") {

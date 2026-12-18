@@ -192,17 +192,49 @@ namespace DrawSurvey
 			Com<ID3D11SamplerState> sampler;
 			ctx->PSGetSamplers(0, 1, sampler.put());
 
+			auto& state = globals::game::shadowState->GetRuntimeData();
+			const auto* shader = globals::state->currentShader;
+			const uint32_t shaderType = shader ? static_cast<uint32_t>(shader->shaderType.get()) : 0;
+			const bool lodMaterial = kind == 0 && (shaderType == 6 || shaderType == 8) &&
+				state.depthStencil == RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN &&
+				(globals::state->currentPixelDescriptor & (1u << 27));
 			ID3D11ShaderResourceView* srvs[8]{};
 			ctx->PSGetShaderResources(0, 8, srvs);
 			std::array<uint32_t, 8> textures{};
+			Json material;
 			for (size_t i = 0; i < textures.size(); ++i) {
 				Com<ID3D11ShaderResourceView> view;
 				view.attach(srvs[i]);
 				textures[i] = cap.Id(view.get());
+				if (lodMaterial && i < 2 && view) {
+					D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+					view->GetDesc(&desc);
+					if (desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D)
+						continue;
+					Com<ID3D11Resource> resource;
+					view->GetResource(resource.put());
+					auto image = resource.try_as<ID3D11Texture2D>();
+					if (!image)
+						continue;
+					D3D11_TEXTURE2D_DESC t{};
+					image->GetDesc(&t);
+					Com<ID3D11SamplerState> sample;
+					ctx->PSGetSamplers(static_cast<UINT>(i), 1, sample.put());
+					Json info = { { "slot", i }, { "width", t.Width }, { "height", t.Height }, { "levels", t.MipLevels },
+						{ "firstMip", desc.Texture2D.MostDetailedMip }, { "viewLevels", desc.Texture2D.MipLevels },
+						{ "format", static_cast<uint32_t>(desc.Format) }, { "resource", cap.Id(image.get()) } };
+					if (t.MiscFlags & D3D11_RESOURCE_MISC_RESOURCE_CLAMP)
+						info["resourceMin"] = ctx->GetResourceMinLOD(resource.get());
+					if (sample) {
+						D3D11_SAMPLER_DESC s{};
+						sample->GetDesc(&s);
+						info["sampler"] = { { "min", s.MinLOD }, { "max", s.MaxLOD }, { "bias", s.MipLODBias },
+							{ "filter", static_cast<uint32_t>(s.Filter) }, { "aniso", s.MaxAnisotropy },
+							{ "u", static_cast<uint32_t>(s.AddressU) }, { "v", static_cast<uint32_t>(s.AddressV) } };
+					}
+					material.push_back(std::move(info));
+				}
 			}
-			auto& state = globals::game::shadowState->GetRuntimeData();
-			const auto* shader = globals::state->currentShader;
-			const uint32_t shaderType = shader ? static_cast<uint32_t>(shader->shaderType.get()) : 0;
 			Json row = {
 				{ "kind", kind }, { "n", n }, { "instances", instances }, { "first", start }, { "baseVertex", base },
 				{ "vb", cap.Id(vb.get()) }, { "ib", cap.Id(ib.get()) }, { "stride", stride }, { "vo", vo }, { "io", io },
@@ -216,6 +248,11 @@ namespace DrawSurvey
 				{ "shadow", state.depthStencil == RE::RENDER_TARGETS_DEPTHSTENCIL::kSHADOWMAPS },
 				{ "main", state.depthStencil == RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN }
 			};
+			if (lodMaterial) {
+				row["lodMaterial"] = std::move(material);
+				row["alphaTestEnabled"] = static_cast<bool>(state.alphaTestEnabled);
+				row["alphaTestRef"] = state.alphaTestRef;
+			}
 			const bool reflectionPath = (globals::state->permutationData.ExtraShaderDescriptor &
 				static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections)) != 0;
 			if (reflectionPath || state.depthStencil == RE::RENDER_TARGETS_DEPTHSTENCIL::kCUBEMAP_REFLECTIONS) {
@@ -325,7 +362,7 @@ namespace DrawSurvey
 				if (trial != Trial::None && ctx == immediate) {
 					switch (trial) {
 					case Trial::Indirect:
-						if (LabIndirect::MayTag() && LabIndirect::TryDraw(ctx, n, first, base))
+						if (LabIndirect::TryDraw(ctx, n, first, base))
 							return;
 						break;
 					case Trial::Instances:
@@ -572,7 +609,7 @@ namespace DrawSurvey
 
 	void AfterLighting(const RE::BSRenderPass* pass, uint32_t renderFlags) noexcept
 	{
-		if (trial == Trial::Indirect && LabIndirect::MayTag())
+		if (trial == Trial::Indirect)
 			LabIndirect::TagLighting(pass);
 		else if (trial == Trial::Instances)
 			LabInstances::Tag(pass, renderFlags);
