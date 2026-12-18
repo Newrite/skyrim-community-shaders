@@ -63,6 +63,8 @@ namespace ShadowLab
 			std::array<float, 13> objectWorld{};
 			std::array<float, 16> descriptor{};
 			std::array<float, 16> projection{};
+			std::array<float, 16> boundWorld{};
+			bool verifyDefault{};
 		};
 
 		std::atomic<Phase> phase{ Phase::Idle };
@@ -135,10 +137,10 @@ namespace ShadowLab
 			return result;
 		}
 
-		std::vector<uint8_t> ReadReady(const Readback& read)
+		std::vector<uint8_t> ReadReady(const Readback& read, bool wait = false)
 		{
 			D3D11_MAPPED_SUBRESOURCE map{};
-			if (!read.buffer || context->Map(read.buffer.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map) != S_OK)
+			if (!read.buffer || context->Map(read.buffer.Get(), 0, D3D11_MAP_READ, wait ? 0u : static_cast<UINT>(D3D11_MAP_FLAG_DO_NOT_WAIT), &map) != S_OK)
 				return {};
 			const auto* first = static_cast<const uint8_t*>(map.pData) + read.offset;
 			std::vector<uint8_t> value(first, first + read.count);
@@ -346,10 +348,12 @@ namespace ShadowLab
 						const D3D11_SUBRESOURCE_DATA bytes{ rule.replacement.data(), 0, 0 };
 						proof = "candidate index buffer creation failed";
 						if (SUCCEEDED(device->CreateBuffer(&desc, &bytes, candidate.proxy.GetAddressOf()))) {
+							candidate.boundWorld = row["constants"]["b2c1"].get<Matrix>();
 							candidate.id = sequence;
 							approval = std::move(candidate);
 							approvedId.store(sequence);
-							proof = "bound projection and immutable source bytes witnessed";
+							proof = approval.verifyDefault ? "exact DEFAULT bytes witnessed; synchronous recheck required" :
+							                                 "bound projection and immutable source bytes witnessed";
 						}
 					}
 				}
@@ -498,7 +502,6 @@ namespace ShadowLab
 				d.instances == 1 && d.caster && d.caster->ref && d.caster->formType == 34 && !d.caster->alpha &&
 				!d.caster->skinned && !d.caster->model.empty() && !d.caster->leaf.empty() &&
 				s.vb && s.ib && s.vb.Get() == d.caster->vertexBuffer && s.ib.Get() == d.caster->indexBuffer &&
-				s.vbDesc.Usage == D3D11_USAGE_IMMUTABLE && s.ibDesc.Usage == D3D11_USAGE_IMMUTABLE &&
 				s.layout && s.vs && s.raster && s.ds && s.depth && s.slices == 1 && s.targetDesc.SampleDesc.Count == 1 &&
 				!(s.dsvDesc.Flags & D3D11_DSV_READ_ONLY_DEPTH) && s.depthDesc.DepthEnable &&
 				s.depthDesc.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL && !s.depthDesc.StencilEnable &&
@@ -508,7 +511,7 @@ namespace ShadowLab
 				s.topology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 		}
 
-		bool OtherVertexBindings()
+		bool OtherVertexBindings(bool& streamOutput)
 		{
 			constexpr UINT slots = D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - 1;
 			ID3D11Buffer* extra[slots]{};
@@ -525,7 +528,7 @@ namespace ShadowLab
 			context->SOGetTargets(D3D11_SO_BUFFER_SLOT_COUNT, streamOut);
 			for (auto* buffer : streamOut) {
 				if (buffer) {
-					bound = true;
+					streamOutput = true;
 					buffer->Release();
 				}
 			}
@@ -565,10 +568,29 @@ namespace ShadowLab
 		const auto* renderState = globals::state;
 		const auto* customVS = renderState ? renderState->customVertexShader : nullptr;
 		const auto vsDescriptor = renderState ? renderState->modifiedVertexDescriptor : 0u;
-		const bool csUtilityLayout = d.shader == 8 && vsDescriptor == 0x2000 && customVS &&
-			reinterpret_cast<const void*>(customVS->shader) == state.vs.Get();
-		const bool eligible = csUtilityLayout && IsOpaqueCandidate(d, state) && !OtherVertexBindings();
-		if (proxyMatch && eligible && !state.vo && !state.io && state.stride == rule.stride &&
+		const bool boundCustom = customVS && state.vs && reinterpret_cast<const void*>(customVS->shader) == state.vs.Get();
+		// Native pass descriptor and CS Utility VS flags are separate namespaces.
+		const bool csUtilityLayout = d.shader == 8 && d.descriptor == 0x2000 && boundCustom &&
+			(vsDescriptor == 0x2000 || vsDescriptor == 0x4000 || vsDescriptor == 0xc000);
+		const bool opaque = IsOpaqueCandidate(d, state);
+		bool streamOutput = false;
+		const bool extraVB = (proxyMatch || (csUtilityLayout && opaque)) && OtherVertexBindings(streamOutput);
+		const bool eligible = csUtilityLayout && opaque && !streamOutput && !extraVB;
+		const bool immutable = eligible && state.vbDesc.Usage == D3D11_USAGE_IMMUTABLE && state.ibDesc.Usage == D3D11_USAGE_IMMUTABLE;
+		// A DEFAULT resource can change under the same identity. Never forecast
+		// cache hits for it. Restrict this diagnostic to one named NIF and C1.
+		const auto plainDefault = [](const D3D11_BUFFER_DESC& b, UINT bind) {
+			return b.Usage == D3D11_USAGE_DEFAULT && b.BindFlags == bind && !b.CPUAccessFlags && !b.MiscFlags;
+		};
+		// ShaderCache's reflected vertexDesc starts at 0xf and adds three
+		// fields per semantic. Utility 0xc000 uses POSITION0 only. A stale
+		// vertex stream in a higher IA slot cannot supply another VS input.
+		constexpr uint64_t positionMask = 0xffull | (1ull << 44) | (1ull << 54);
+		const bool positionOnly = csUtilityLayout && vsDescriptor == 0xc000 &&
+			customVS->id == vsDescriptor && customVS->vertexDesc == positionMask;
+		const bool verifyDefault = proxyMatch && requireNif && opaque && !streamOutput && positionOnly &&
+			plainDefault(state.vbDesc, D3D11_BIND_VERTEX_BUFFER) && plainDefault(state.ibDesc, D3D11_BIND_INDEX_BUFFER);
+		if (proxyMatch && (immutable || verifyDefault) && !state.vo && !state.io && state.stride == rule.stride &&
 			state.format == DXGI_FORMAT_R16_UINT && state.vbDesc.ByteWidth == rule.vertexBytes.size() &&
 			state.ibDesc.ByteWidth == rule.indexBytes.size()) {
 			const auto mirror = FrameMirror();
@@ -587,6 +609,7 @@ namespace ShadowLab
 				candidate.objectWorld = d.caster->world;
 				candidate.descriptor = currentMatrix;
 				candidate.projection = *mirror;
+				candidate.verifyDefault = verifyDefault;
 				candidateVB = QueueRead(state.vb.Get(), 0, state.vbDesc.ByteWidth);
 				candidateIB = QueueRead(state.ib.Get(), 0, state.ibDesc.ByteWidth);
 			}
@@ -595,7 +618,19 @@ namespace ShadowLab
 				approval.vs.Get() == state.vs.Get() && approval.layout.Get() == state.layout.Get() &&
 				approval.ds.Get() == state.ds.Get() && approval.raster.Get() == state.raster.Get() &&
 				approval.nondescriptor == surface && d.caster->hasWorld && mirror && *mirror == approval.projection &&
-				approval.objectWorld == d.caster->world && approval.descriptor == currentMatrix) {
+				approval.objectWorld == d.caster->world && approval.descriptor == currentMatrix && approval.verifyDefault == verifyDefault) {
+				if (verifyDefault) {
+					if (applied.load() >= 8)
+						return false;
+					const auto vb = QueueRead(state.vb.Get(), 0, state.vbDesc.ByteWidth);
+					const auto ib = QueueRead(state.ib.Get(), 0, state.ibDesc.ByteWidth);
+					const auto frameCB = ReadConstant(12, 8 * 16, sizeof(Matrix));
+					const auto objectCB = ReadConstant(2, 16, sizeof(Matrix));
+					if (!Proxy::MatchesBytes(rule, ReadReady(vb, true), ReadReady(ib, true)) ||
+						DecodeMatrix(ReadReady(frameCB, true), 0) != approval.projection ||
+						DecodeMatrix(ReadReady(objectCB, true), 0) != approval.boundWorld)
+						return false;
+				}
 				context->IASetIndexBuffer(approval.proxy.Get(), DXGI_FORMAT_R16_UINT, 0);
 				indexed(drawContext, static_cast<uint32_t>(rule.replacement.size()), 0, 0);
 				context->IASetIndexBuffer(state.ib.Get(), state.format, state.io);
@@ -609,7 +644,8 @@ namespace ShadowLab
 			{ "scope", currentScope }, { "kind", d.kind }, { "count", d.count }, { "first", d.first },
 			{ "baseVertex", d.baseVertex }, { "instances", d.instances }, { "shader", d.shader },
 			{ "descriptor", d.descriptor }, { "vb", Id(state.vb.Get()) }, { "ib", Id(state.ib.Get()) },
-			{ "vertexDescriptor", vsDescriptor }, { "csUtilityLayout", csUtilityLayout }, { "immutableCandidate", eligible },
+			{ "vertexDescriptor", vsDescriptor }, { "csUtilityLayout", csUtilityLayout }, { "immutableCandidate", immutable },
+			{ "verifiedDefaultRequired", verifyDefault },
 			{ "binding", { { "surface", surface }, { "dsv", Id(state.depth.Get()) },
 				{ "resource", Id(state.target.Get()) }, { "vs", Id(state.vs.Get()) }, { "layout", Id(state.layout.Get()) },
 				{ "ds", Id(state.ds.Get()) }, { "raster", Id(state.raster.Get()) },
@@ -625,6 +661,15 @@ namespace ShadowLab
 		if (d.caster && state.vb && state.ib && state.vb.Get() == d.caster->vertexBuffer && state.ib.Get() == d.caster->indexBuffer)
 			row["caster"] = { { "ref", d.caster->ref }, { "base", d.caster->base }, { "type", d.caster->formType },
 				{ "model", d.caster->model }, { "leaf", d.caster->leaf }, { "skin", d.caster->skinned }, { "alpha", d.caster->alpha } };
+		if (proxyMatch) {
+			float localError{};
+			row["probe"] = { { "boundCustom", boundCustom }, { "opaque", opaque }, { "extraVB", extraVB },
+				{ "positionOnly", positionOnly }, { "streamOutput", streamOutput },
+				{ "customID", customVS ? customVS->id : 0 }, { "attributes", customVS ? customVS->vertexDesc : 0 },
+				{ "mirror", FrameMirror().has_value() }, { "vbBytes", state.vbDesc.ByteWidth }, { "ibBytes", state.ibDesc.ByteWidth },
+				{ "vbBind", state.vbDesc.BindFlags }, { "ibBind", state.ibDesc.BindFlags },
+				{ "nifLevel", requireNif ? WitnessLevel(d.caster->geometry, localError) : 0 } };
+		}
 		if (row.contains("caster") && d.caster->hasWorld)
 			row["caster"]["world"] = d.caster->world;
 		if (d.shader == 8 && d.descriptor == 0x2000 && d.kind == 0 &&

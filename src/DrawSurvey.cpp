@@ -315,7 +315,7 @@ namespace DrawSurvey
 						LabIndirect::CancelTag();
 					return;
 				}
-				if (LabDepth::InOcclusionDepth()) {
+				if (LabDepth::InOcclusionDepth(ctx)) {
 					if (trial == Trial::Indirect)
 						LabIndirect::CancelTag();
 					const auto measure = LabDepth::OcclusionDraw(ctx, n);
