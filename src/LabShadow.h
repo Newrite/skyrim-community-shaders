@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <vector>
+#include "ShadowLab.h"
 
 struct ID3D11DeviceContext;
 
@@ -56,12 +57,13 @@ namespace LabShadow
 	class Scope
 	{
 	public:
-		explicit Scope(uint32_t cascade, const MapState* map = nullptr);
+		explicit Scope(uint32_t cascade, const MapState* map = nullptr, const void* descriptorTransform = nullptr);
 		~Scope();
 		Scope(const Scope&) = delete;
 		Scope& operator=(const Scope&) = delete;
 
 	private:
+		std::optional<ShadowLab::Scope> trace;
 		std::optional<uint32_t> previous;
 		int32_t sampleIndex = -1;
 	};

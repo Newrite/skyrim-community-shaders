@@ -151,6 +151,7 @@ namespace LabShadow
 
 	void BeginFrame(ID3D11DeviceContext* deviceContext)
 	{
+		ShadowLab::BeginFrame(deviceContext);
 		const auto state = phase.load();
 		if (state == Phase::Idle || currentFrame || !deviceContext)
 			return;
@@ -202,16 +203,19 @@ namespace LabShadow
 
 	void EndFrame()
 	{
+		ShadowLab::EndFrame();
 		if (currentSlot)
 			context->End(currentSlot->disjoint.Get());
 		currentSlot = nullptr;
 		currentFrame = nullptr;
 	}
 
-	Scope::Scope(uint32_t cascade, const MapState* map) :
+	Scope::Scope(uint32_t cascade, const MapState* map, const void* descriptorTransform) :
 		previous(currentCascade)
 	{
 		currentCascade = cascade;
+		if (ShadowLab::Active())
+			trace.emplace(cascade, descriptorTransform);
 		if (!currentFrame)
 			return;
 		if (measuring || currentFrame->scopes.size() >= maxScopes) {

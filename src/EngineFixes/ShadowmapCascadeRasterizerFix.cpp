@@ -34,16 +34,16 @@ void ShadowmapRasterizerFix::BSShadowDirectionalLight_RenderShadowmaps_RenderCas
 	globals::game::stateUpdateFlags->set(RE::BSGraphics::DIRTY_RASTER_DEPTH_BIAS);
 
 	{
+		const auto& d = *static_cast<const RE::BSShadowLight::ShadowmapDescriptor*>(a_descriptor);
 		LabShadow::MapState map{};
 		const bool capture = LabShadow::Capturing() && REL::Module::get().version() == SKSE::RUNTIME_SSE_1_5_97;
 		if (capture) {
-			const auto& d = *static_cast<RE::BSShadowLight::ShadowmapDescriptor*>(a_descriptor);
 			std::memcpy(map.lightTransform.data(), &d.lightTransform, sizeof(map.lightTransform));
 			std::memcpy(map.viewport.data(), &d.port, sizeof(map.viewport));
 			map.unitsPerTexel = d.unitsPerTexel;
 			map.clear = d.clearRenderTarget;
 		}
-		const LabShadow::Scope measure(index, capture ? &map : nullptr);
+		const LabShadow::Scope measure(index, capture ? &map : nullptr, &d.lightTransform);
 		func(light, a_descriptor, arg2, flags);
 	}
 
