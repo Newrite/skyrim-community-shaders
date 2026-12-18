@@ -22,7 +22,7 @@ namespace LabPlayerLinks
 
 		struct Stats
 		{
-			uint64_t walks{}, visits{}, accepted{}, small{}, fenced{}, maxList{}, builds{}, indexedNodes{};
+			uint64_t walks{}, visits{}, accepted{}, shortLists{}, fenced{}, maxList{}, builds{}, indexedNodes{};
 			uint64_t hits{}, misses{}, verified{}, mismatch{}, skipped{}, steps{}, maxSteps{}, failures{};
 			uint64_t changed{}, nested{}, untracked{}, elapsedNs{}, longestNs{}, indexedNs{};
 		};
@@ -103,7 +103,7 @@ namespace LabPlayerLinks
 					return false;
 				}
 				if (size < 32) {
-					++totals.small;
+					++totals.shortLists;
 					return false;
 				}
 				if (size > 1024 * 1024) {
@@ -301,7 +301,7 @@ namespace LabPlayerLinks
 			{ "available", true }, { "active", active.load() }, { "qualified", qualified && !failed }, { "failed", failed },
 			{ "mode", mode == Mode::Off ? "off" : mode == Mode::Audit ? "audit" :
 																		"apply" },
-			{ "walks", t.walks }, { "visits", t.visits }, { "accepted", t.accepted }, { "small", t.small },
+			{ "walks", t.walks }, { "visits", t.visits }, { "accepted", t.accepted }, { "small", t.shortLists },
 			{ "fenced", t.fenced }, { "maxList", t.maxList }, { "builds", t.builds }, { "indexedNodes", t.indexedNodes },
 			{ "hits", t.hits }, { "misses", t.misses }, { "verified", t.verified }, { "mismatch", t.mismatch },
 			{ "skipped", t.skipped }, { "steps", t.steps }, { "maxSteps", t.maxSteps }, { "failures", t.failures },
