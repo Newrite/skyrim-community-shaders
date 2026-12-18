@@ -2,9 +2,113 @@
 
 #include "Globals.h"
 #include "State.h"
+#include <nlohmann/json.hpp>
+#include <bit>
+#include <chrono>
+#include <mutex>
 
 namespace
 {
+	// Bounded diagnostics. Preserve native camera calls and scene clean-up.
+	// A zero face mask skips the six raster branches only (SE 1.5.97).
+	using Clock = std::chrono::steady_clock;
+	struct CubemapTrial
+	{
+		Clock::time_point deadline{};
+		int mode{};
+		uint32_t calls{}, forced{}, two{}, kept{}, requested{}, reduced{}, resets{}, lastFrame{};
+		RE::NiAVObject* camera{};
+		RE::TESWorldSpace* world{};
+		RE::NiPoint3 position{};
+		std::array<uint32_t, 6> ageBase{}, updates{}, requests{};
+		std::array<uint32_t, 64> masks{};
+		uint32_t valid{}, maxAge{}, frameMask{}, deferred{}, hold{};
+	};
+	CubemapTrial trial{};
+	std::mutex trialMutex;
+	std::atomic<bool> trialActive{};
+	bool Running()
+	{
+		if (!trialActive.load(std::memory_order_relaxed))
+			return false;
+		if (Clock::now() < trial.deadline)
+			return true;
+		trialActive.store(false, std::memory_order_relaxed);
+		return false;
+	}
+
+	int ChooseFaces(RE::NiAVObject* camera, int faces)
+	{
+		std::lock_guard lock(trialMutex);
+		if (!Running() || !camera || faces < 1 || faces > 63)
+			return faces;
+		auto& t = trial;
+		const auto frame = globals::state->frameCount;
+		const auto mask = static_cast<uint32_t>(faces);
+		const auto position = camera->world.translate;
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		auto* world = player ? player->GetWorldspace() : nullptr;
+		const bool exterior = WaterReflectionCubemapFix::IsForcedExteriorPass();
+		const bool cut = t.camera != camera || !world || world != t.world || frame - t.lastFrame > 2 ||
+		                 (position - t.position).Length() > 32.f || !std::isfinite(position.Length()) ||
+		                 globals::state->IsMainOrLoadingMenuOpen() || globals::state->isMapMenuOpen;
+		if (cut) {
+			++t.resets;
+			t.valid = t.frameMask = t.deferred = 0;
+			t.hold = 6;
+		} else if (frame != t.lastFrame) {
+			t.frameMask = 0;
+			if (t.hold)
+				--t.hold;
+		}
+		uint32_t output = mask;
+		const auto count = std::popcount(mask);
+		++t.calls;
+		t.forced += exterior;
+		t.two += count == 2;
+		t.requested += count;
+		++t.masks[mask];
+		const bool canReuse = t.mode && !cut && !t.hold && (t.valid & mask) == mask && !(t.deferred & mask);
+		const uint32_t maxGap = t.mode == 1 ? 4u : 6u;
+		if (canReuse && count == 1 && t.frameMask && !(t.frameMask & mask)) {
+			// TESWaterReflections normally makes two one-face calls. Leave at
+			// least one face fresh on every frame. Defer a given face only once.
+			if (frame - t.ageBase[std::countr_zero(mask)] < maxGap) {
+				output = 0;
+				++t.reduced;
+			}
+		} else if (canReuse && count == 2 && frame != t.lastFrame) {
+			const auto low = mask & (~mask + 1u);
+			const auto high = mask ^ low;
+			const auto loAge = frame - t.ageBase[std::countr_zero(low)];
+			const auto hiAge = frame - t.ageBase[std::countr_zero(high)];
+			// Keep the older of two requested sides.
+			if ((std::min)(loAge, hiAge) < maxGap) {
+				output = loAge >= hiAge ? low : high;
+				++t.reduced;
+			}
+		}
+		for (uint32_t i = 0; i < 6; ++i) {
+			if (mask & (1u << i))
+				++t.requests[i];
+			if (output & (1u << i)) {
+				if (t.valid & (1u << i))
+					t.maxAge = (std::max)(t.maxAge, frame - t.ageBase[i]);
+				++t.updates[i];
+				t.ageBase[i] = frame;
+			}
+		}
+		t.valid |= output;
+		t.frameMask |= output;
+		t.deferred = (t.deferred | mask) & ~output;
+		t.kept += std::popcount(output);
+		t.camera = camera;
+		t.position = position;
+		t.world = world;
+		t.lastFrame = frame;
+		return static_cast<int>(output);
+	}
+
 	/** @brief Builds a dynamic cubemap reflection the way TESWaterReflections' constructor builds an exterior water's, with no water material. */
 	RE::TESWaterReflections* CreateDynamicReflections()
 	{
@@ -81,6 +185,8 @@ void WaterReflectionCubemapFix::RenderExteriorCubemap()
 
 	// TESWaterSystem::Update holds this lock while it updates the water's own reflections
 	RE::BSSpinLockGuard guard(waterSystem->lock);
+	const bool previousPass = std::exchange(forcedExteriorPass, true);
+	const SKSE::stl::scope_exit restore([previousPass]() noexcept { forcedExteriorPass = previousPass; });
 	exteriorReflections->UpdateActor();
 }
 
@@ -118,5 +224,30 @@ void WaterReflectionCubemapFix::BSWaterShader_SetupGeometry::thunk(RE::BSShader*
 void WaterReflectionCubemapFix::BSCubeMapCamera_RenderCubemap::thunk(RE::NiAVObject* camera, int faces, bool a3, bool a4, bool a5)
 {
 	lastCubemapFrame = globals::state->frameCount;
+	if (trialActive.load(std::memory_order_relaxed))
+		faces = ChooseFaces(camera, faces);
 	func(camera, faces, a3, a4, a5);
+}
+
+nlohmann::json WaterReflectionCubemapFix::LabControl(const nlohmann::json& args)
+{
+	std::lock_guard lock(trialMutex);
+	const auto action = args.value("action", "status");
+	if (action == "start") {
+		const auto mode = args.value("mode", 0), ms = args.value("milliseconds", 8000);
+		if (Running() || mode < 0 || mode > 2 || ms < 100 || ms > 15000 || REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97)
+			return { { "error", "Expected idle SE 1.5.97, mode 0..2, 100..15000 milliseconds" } };
+		trial = {};
+		trial.mode = mode;
+		trial.deadline = Clock::now() + std::chrono::milliseconds(ms);
+		trialActive.store(true, std::memory_order_relaxed);
+	} else if (action == "stop") {
+		trialActive.store(false, std::memory_order_relaxed);
+	} else if (action != "status") {
+		return { { "error", "Expected start, status or stop" } };
+	}
+	const auto& t = trial;
+	return { { "active", Running() }, { "mode", t.mode }, { "calls", t.calls }, { "forced", t.forced },
+		{ "two", t.two }, { "requested", t.requested }, { "kept", t.kept }, { "reduced", t.reduced },
+		{ "resets", t.resets }, { "requests", t.requests }, { "updates", t.updates }, { "masks", t.masks }, { "maxAge", t.maxAge } };
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "EngineFix.h"
+#include <nlohmann/json_fwd.hpp>
 
 struct WaterReflectionCubemapFix : EngineFix
 {
@@ -8,7 +9,12 @@ struct WaterReflectionCubemapFix : EngineFix
 
 	void Install() override;
 
+	/** @brief True while submitting the CS-forced exterior reflections on this thread. */
+	static bool IsForcedExteriorPass() { return forcedExteriorPass; }
+	static nlohmann::json LabControl(const nlohmann::json& args);
+
 private:
+	static inline thread_local bool forcedExteriorPass = false;
 	static void ResetCubemapOnSceneChange();
 	/** @brief Renders the reflection cubemap on sky-lit exterior frames where no water reflection rendered it. */
 	static void RenderExteriorCubemap();
