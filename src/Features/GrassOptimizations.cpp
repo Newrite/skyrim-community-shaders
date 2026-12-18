@@ -1,12 +1,80 @@
 #include "GrassOptimizations.h"
 
 #include "Profiler.h"
+#if defined(CS_GPU_PASS_DIAGNOSTICS)
+#	include "ShaderCache.h"
+#endif
 #include "State.h"
 #include "TruePBR.h"
 #include "TruePBR/BSLightingShaderMaterialPBR.h"
 #include "Utils/VersionedRelocation.h"
 
 #define I18N_KEY_PREFIX "feature.grass_optimizations."
+
+#if defined(CS_GPU_PASS_DIAGNOSTICS)
+namespace
+{
+	constexpr auto kGrassShadowTimer = "GrassOptimizations::IndirectDraw::ShadowMap";
+	constexpr auto kGrassMainDepthTimer = "GrassOptimizations::IndirectDraw::MainDepth";
+	constexpr auto kGrassWorldColorTimer = "GrassOptimizations::IndirectDraw::WorldColor";
+	constexpr auto kGrassOtherDepthTimer = "GrassOptimizations::IndirectDraw::OtherDepth";
+	constexpr auto kGrassOtherTimer = "GrassOptimizations::IndirectDraw::Other";
+
+	bool BeginGrassIndirectDrawTimer()
+	{
+		auto* profiler = globals::profiler;
+		const auto* state = globals::state;
+
+		// Record zero for a known category that did not run in this grass frame.
+		static thread_local uint32_t lastFrame = UINT32_MAX;
+		if (std::exchange(lastFrame, state->frameCount) != state->frameCount) {
+			for (const auto* name : { kGrassShadowTimer, kGrassMainDepthTimer, kGrassWorldColorTimer, kGrassOtherDepthTimer, kGrassOtherTimer })
+				profiler->MarkPassSkipped(name);
+		}
+
+		const auto& targets = globals::game::shadowState->GetRuntimeData();
+		const auto* shader = state->currentShader;
+		const char* name = kGrassOtherTimer;
+		if (targets.depthStencil == RE::RENDER_TARGETS_DEPTHSTENCIL::kSHADOWMAPS) {
+			name = kGrassShadowTimer;
+		} else if (shader && shader->shaderType.get() == RE::BSShader::Type::Grass) {
+			using GrassTechnique = SIE::ShaderCache::GrassShaderTechniques;
+			const auto technique = static_cast<GrassTechnique>(state->currentPixelDescriptor & 0b1111u);
+			const bool depth = technique == GrassTechnique::RenderDepthStencil || technique == GrassTechnique::RenderDepth;
+			if (targets.depthStencil == RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN) {
+				if (depth)
+					name = kGrassMainDepthTimer;
+				else if (state->inWorld)
+					name = kGrassWorldColorTimer;
+			} else if (depth) {
+				name = kGrassOtherDepthTimer;
+			}
+		}
+		profiler->BeginPass(name);
+		return name == kGrassWorldColorTimer;
+	}
+
+	void LogGrassWorldViewport(ID3D11DeviceContext* context)
+	{
+		const auto& tracked = globals::game::shadowState->GetRuntimeData().viewPort;
+		const auto& graphics = globals::game::graphicsState->GetRuntimeData();
+		auto viewportKey = std::tuple{ tracked.TopLeftX, tracked.TopLeftY, tracked.Width, tracked.Height,
+			graphics.dynamicResolutionWidthRatio, graphics.dynamicResolutionHeightRatio, !!graphics.dynamicResolutionLock };
+		static thread_local std::optional<decltype(viewportKey)> previous;
+		if (previous == viewportKey)
+			return;
+
+		// Read bound rasterizer state after SetDirtyStates commits the engine viewport.
+		D3D11_VIEWPORT viewport{};
+		UINT count = 1;
+		context->RSGetViewports(&count, &viewport);
+		if (count == 1) {
+			previous = viewportKey;
+			logger::info("[Grass diagnostics] world viewport={}x{} origin={},{}", viewport.Width, viewport.Height, viewport.TopLeftX, viewport.TopLeftY);
+		}
+	}
+}
+#endif
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	GrassOptimizations::Settings,
@@ -321,9 +389,16 @@ void GrassOptimizations::DrawBucket(GrassBucket& b)
 	if (!meshVB || !indexB || !vertexStride)
 		return;
 
+#if defined(CS_GPU_PASS_DIAGNOSTICS)
+	bool inspectWorldViewport = false;
+#endif
 	// Profile the technique as one pass, closed by RestoreTechnique.
 	if (!drawPassOpen && globals::profiler->IsActive()) {
+#if defined(CS_GPU_PASS_DIAGNOSTICS)
+		inspectWorldViewport = BeginGrassIndirectDrawTimer();
+#else
 		globals::profiler->BeginPass("GrassOptimizations::IndirectDraw");
+#endif
 		drawPassOpen = true;
 	}
 
@@ -361,6 +436,10 @@ void GrassOptimizations::DrawBucket(GrassBucket& b)
 		committedAlphaTestRef = shadowState.alphaTestRef;
 		leanCommitReady = true;
 	}
+#if defined(CS_GPU_PASS_DIAGNOSTICS)
+	if (inspectWorldViewport)
+		LogGrassWorldViewport(ctx);
+#endif
 	if (materialTextures) {
 		const uint32_t firstTexture = std::countr_zero(materialTextures);
 		const uint32_t textureCount = std::bit_width(materialTextures) - firstTexture;

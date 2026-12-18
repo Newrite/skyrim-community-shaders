@@ -53,6 +53,11 @@ option(
 )
 option(TRACY_SUPPORT "Enable support for tracy profiler" OFF)
 option(
+    CS_GPU_PASS_DIAGNOSTICS
+    "Log the active upscale dimensions and label grass draw timers by render pass"
+    OFF
+)
+option(
     NVPERF_SUPPORT
     "Enable the Nsight Perf range profiler in Developer Tools (requires NVPERF_SDK_ROOT)"
     OFF
@@ -71,6 +76,7 @@ message("\tAuto plugin deployment: ${AUTO_PLUGIN_DEPLOYMENT}")
 message("\tZip to dist: ${ZIP_TO_DIST}")
 message("\tAIO Zip to dist: ${AIO_ZIP_TO_DIST}")
 message("\tTracy profiler: ${TRACY_SUPPORT}")
+message("\tGPU pass diagnostics: ${CS_GPU_PASS_DIAGNOSTICS}")
 message("\tNsight Perf: ${NVPERF_SUPPORT}")
 
 # #######################################################################################################################
@@ -169,6 +175,7 @@ target_compile_definitions(
     ${PROJECT_NAME}
     PRIVATE "$<$<BOOL:${TRACY_SUPPORT}>:TRACY_SUPPORT>"
     PRIVATE "$<$<BOOL:${ENABLE_ENB_EXTENDER}>:ENABLE_ENB_EXTENDER>"
+    PRIVATE "$<$<BOOL:${CS_GPU_PASS_DIAGNOSTICS}>:CS_GPU_PASS_DIAGNOSTICS>"
 )
 
 file(

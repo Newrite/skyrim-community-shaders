@@ -1462,9 +1462,23 @@ void Upscaling::Upscale()
 		auto& normals = renderer->GetRuntimeData().renderTargets[globals::deferred->forwardRenderTargets[2]];
 		auto& depth = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
 
-		auto renderSize = Util::ConvertToDynamic(float2{ (float)globals::game::graphicsState->screenWidth, (float)globals::game::graphicsState->screenHeight });
+		const auto* graphics = globals::game::graphicsState;
+		auto renderSize = Util::ConvertToDynamic(float2{ (float)graphics->screenWidth, (float)graphics->screenHeight });
 		uint32_t renderWidth = (uint32_t)renderSize.x;
 		uint32_t renderHeight = (uint32_t)renderSize.y;
+
+#if defined(CS_GPU_PASS_DIAGNOSTICS)
+		const bool d3d12Proxy = IsFrameGenerationDx12PathActive();
+		auto diagnostics = std::tuple{ upscaleMethod, settings.qualityMode, renderWidth, renderHeight,
+			graphics->screenWidth, graphics->screenHeight, d3d12Proxy };
+		static thread_local std::optional<decltype(diagnostics)> previous;
+		if (previous != diagnostics) {
+			logger::info("[Upscaling diagnostics] method={} quality={} encode={}x{} output={}x{} d3d12Proxy={}",
+				magic_enum::enum_name(upscaleMethod), settings.qualityMode, renderWidth, renderHeight,
+				graphics->screenWidth, graphics->screenHeight, d3d12Proxy);
+			previous = diagnostics;
+		}
+#endif
 
 		ID3D11ShaderResourceView* views[4] = { REX::W32::AsReal(temporalAAMask.SRV), REX::W32::AsReal(normals.SRV), REX::W32::AsReal(motionVector.SRV), REX::W32::AsReal(depth.depthSRV) };
 		context->CSSetShaderResources(0, ARRAYSIZE(views), views);
