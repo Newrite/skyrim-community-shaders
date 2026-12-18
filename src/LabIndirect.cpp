@@ -1,6 +1,8 @@
 #include "LabIndirect.h"
+#include "LabPreSubmit.h"
 #include "LabResident.h"
 #include "Globals.h"
+#include "State.h"
 
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -36,7 +38,7 @@ namespace LabIndirect
 		constexpr UINT ArgumentBytes = sizeof(D3D11_DRAW_INDEXED_INSTANCED_INDIRECT_ARGS);
 		static_assert(ArgumentBytes == 20 && std::has_single_bit(TableSize));
 
-		enum class Mode : uint8_t { Off, Audit, On, Span, Compact };
+		enum class Mode : uint8_t { Off, Audit, On, Span, Compact, Verify, Early };
 
 		enum class Count : uint8_t
 		{
@@ -65,6 +67,20 @@ namespace LabIndirect
 			DeviceFailures,
 			LightingVisits,
 			NamedWrongShader,
+			EarlyVisited,
+			EarlyMatched,
+			EarlyAvailable,
+			EarlyHidden,
+			EarlyLevel,
+			EarlyTechnique,
+			EarlyState,
+			EarlyTarget,
+			EarlyRejected,
+			EarlyEligible,
+			EarlyWitnessed,
+			EarlyMismatch,
+			EarlySkipped,
+			EarlyTriangles,
 			Size
 		};
 
@@ -72,7 +88,9 @@ namespace LabIndirect
 			"frames", "confirmed", "invalidConfirmation", "ambiguous", "scope", "scopeBeforeConfirmation", "scopeDuplicate", "scopeMissingTarget", "lateConfirmation",
 			"tagSeen", "tagUnconfirmed", "tagUnsupported", "tagged", "cancelledTag",
 			"drawRangeRejected", "drawBindingRejected", "drawTargetRejected", "drawStale", "eligible",
-			"indirect", "triangles", "argumentUpdates", "deviceFailures", "lightingVisits", "namedWrongShader"
+			"indirect", "triangles", "argumentUpdates", "deviceFailures", "lightingVisits", "namedWrongShader",
+			"earlyVisited", "earlyMatched", "earlyAvailable", "earlyHidden", "earlyLevel", "earlyTechnique", "earlyState", "earlyTarget",
+			"earlyRejected", "earlyEligible", "earlyWitnessed", "earlyMismatch", "earlySkipped", "earlyTriangles"
 		};
 		static_assert(names.size() == static_cast<size_t>(Count::Size));
 
@@ -132,6 +150,14 @@ namespace LabIndirect
 		thread_local ComPtr<ID3D11DepthStencilView> checkedDepth;
 		thread_local std::array<uint64_t, names.size()> localMetrics{};
 		thread_local uint64_t scopeTrial{};
+		struct EarlyView
+		{
+			HiddenMask hidden;
+			D3D11_VIEWPORT viewport{};
+			uint32_t matched{}, depth{}, slot{}, witnesses{};
+			bool available{}, testing{};
+		};
+		thread_local EarlyView early;
 		thread_local Tag tag;
 
 		void Inc(Count count, uint64_t value = 1) noexcept
@@ -150,6 +176,8 @@ namespace LabIndirect
 			case Mode::On: return "on";
 			case Mode::Span: return "span";
 			case Mode::Compact: return "compact";
+			case Mode::Verify: return "verify";
+			case Mode::Early: return "early";
 			default: return "off";
 			}
 		}
@@ -282,7 +310,7 @@ namespace LabIndirect
 	bool WantsPrepass() noexcept
 	{
 		const auto mode = activeMode.load(std::memory_order_acquire);
-		return mode == Mode::Span || mode == Mode::Compact;
+		return mode == Mode::Span || mode == Mode::Compact || mode == Mode::Verify || mode == Mode::Early;
 	}
 
 	void PrepareVisibility(ID3D11DeviceContext* context, const LabCulling::Frame& frame,
@@ -292,7 +320,7 @@ namespace LabIndirect
 		const auto token = CurrentEpoch();
 		if (!WantsPrepass() || !token || token == sealedEpoch)
 			return;
-		const auto mode = activeMode.load() == Mode::Span ? IndexMode::NativeSpan : IndexMode::Compact;
+		const auto mode = activeMode.load() == Mode::Compact ? IndexMode::Compact : IndexMode::NativeSpan;
 		resident.Prepare(context, frame, depth, unavailable, token, bySlot, mode);
 	}
 
@@ -376,6 +404,10 @@ namespace LabIndirect
 		localMetrics.fill(0);
 		opaqueContext = context;
 		opaqueEpoch = frame;
+		const auto mode = activeMode.load();
+		preSubmitActive = nativeScope && (mode == Mode::Verify || mode == Mode::Early);
+		if (preSubmitActive)
+			early = {};
 		tag = {};
 		entered_ = true;
 	}
@@ -383,6 +415,7 @@ namespace LabIndirect
 	OpaqueScope::~OpaqueScope()
 	{
 		if (entered_) {
+			preSubmitActive = false;
 			tag = {};
 			opaqueEpoch = 0;
 			opaqueContext = nullptr;
@@ -408,6 +441,12 @@ namespace LabIndirect
 		return activeMode.load(std::memory_order_acquire) != Mode::Off;
 	}
 
+	bool ObserveDraws() noexcept
+	{
+		const auto mode = activeMode.load(std::memory_order_acquire);
+		return mode != Mode::Off && mode != Mode::Early;
+	}
+
 	bool MayTag() noexcept
 	{
 		return opaqueContext && opaqueEpoch == CurrentEpoch();
@@ -419,6 +458,102 @@ namespace LabIndirect
 			tag = {};
 			Inc(Count::CancelledTag);
 		}
+	}
+
+	bool BeforeSetup(RE::BSRenderPass* pass, uint32_t technique) noexcept
+	{
+		// LLF N=2 only, after the particle light decision. Verify observes the
+		// eventual full indexed draw. Early returns only for a completely
+		// hidden shape from this frame, before shader setup or state changes.
+		if (++early.depth != 1)
+			return false;
+		early.testing = false;
+		if (!pass || !pass->geometry || !pass->shader || !nativeScope || !MayTag())
+			return false;
+		Inc(Count::EarlyVisited);
+		auto* geometry = pass->geometry;
+		const auto* name = geometry->name.c_str();
+		if (!name || name[0] != 'o' || name[1] != 'b' || name[2] != 'j')
+			return false;
+		uint32_t slot = 0, count = 0;
+		if (!nativeScope->Lookup(geometry, slot, count))
+			return false;
+		Inc(Count::EarlyMatched);
+		if (!early.available && !(early.matched++ % 16)) {
+			std::scoped_lock lock(mutex);
+			if (opaqueEpoch == CurrentEpoch() && nativeScope == resident.Bindings())
+				early.available = resident.TryReadHidden(opaqueContext, opaqueEpoch, early.hidden, early.viewport);
+		}
+		if (!early.available)
+			return false;
+		Inc(Count::EarlyAvailable);
+		if (!early.hidden[slot])
+			return false;
+		Inc(Count::EarlyHidden);
+		auto* shape = geometry->AsTriShape();
+		const auto& data = geometry->GetGeometryRuntimeData();
+		const auto* prop = data.shaderProperty.get();
+		const auto desc = std::bit_cast<uint64_t>(data.vertexDesc);
+		// Only validated non-segmented distance levels of native object LOD.
+		if (geometry->world.scale != 8.f && geometry->world.scale != 16.f) {
+			Inc(Count::EarlyLevel);
+			return false;
+		}
+		if (pass->passEnum != technique || (technique != 0x5510002D && technique != 0x5510002E && technique != 0x5510802E)) {
+			Inc(Count::EarlyTechnique);
+			return false;
+		}
+		if (pass->shader->shaderType.get() != RE::BSShader::Type::Lighting ||
+		    !shape || data.skinInstance || (data.alphaProperty && data.alphaProperty->GetAlphaBlending()) ||
+		    !prop || prop != pass->shaderProperty || !prop->material ||
+		    prop->material->GetType() != RE::BSShaderMaterial::Type::kLighting ||
+		    (desc != 0x3B00007650408ull && desc != 0x1B00000650407ull) ||
+		    static_cast<uint32_t>(shape->GetTrishapeRuntimeData().triangleCount) * 3 != count) {
+			Inc(Count::EarlyRejected);
+			return false;
+		}
+		const auto& state = globals::game::shadowState->GetRuntimeData();
+		if (!globals::state->inWorld || state.depthStencil != RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN ||
+		    (globals::state->permutationData.ExtraShaderDescriptor & static_cast<uint32_t>(State::ExtraShaderDescriptors::IsReflections))) {
+			Inc(Count::EarlyState);
+			return false;
+		}
+		D3D11_VIEWPORT viewport{};
+		UINT num = 1;
+		opaqueContext->RSGetViewports(&num, &viewport);
+		ComPtr<ID3D11DepthStencilView> depth;
+		opaqueContext->OMGetRenderTargets(0, nullptr, &depth);
+		ComPtr<ID3D11Resource> target;
+		if (depth)
+			depth->GetResource(&target);
+		if (num != 1 || std::memcmp(&viewport, &early.viewport, sizeof(viewport)) || target.Get() != opaqueDepth) {
+			Inc(Count::EarlyTarget);
+			return false;
+		}
+		std::scoped_lock lock(mutex);
+		if (opaqueEpoch != CurrentEpoch() || nativeScope != resident.Bindings())
+			return false;
+		Inc(Count::EarlyEligible);
+		Inc(Count::EarlyTriangles, count / 3);
+		if (activeMode.load() == Mode::Early) {
+			Inc(Count::EarlySkipped);
+			--early.depth;
+			return true;
+		}
+		early.slot = slot;
+		early.witnesses = 0;
+		early.testing = true;
+		return false;
+	}
+
+	void AfterSetup() noexcept
+	{
+		if (early.depth == 1 && early.testing) {
+			Inc(early.witnesses == 1 ? Count::EarlyWitnessed : Count::EarlyMismatch);
+			early.testing = false;
+		}
+		if (early.depth)
+			--early.depth;
 	}
 
 	void TagLighting(const RE::BSRenderPass* pass) noexcept
@@ -503,7 +638,8 @@ namespace LabIndirect
 		context->IAGetVertexBuffers(0, 1, &vertex, &stride, &vertexOffset);
 		// Native span and compact check the same published R16 buffer at
 		// TryDrawPrepared, immediately before submitting the indirect command.
-		const bool checkInAtlas = nativeScope && WantsPrepass();
+		const auto operation = activeMode.load();
+		const bool checkInAtlas = nativeScope && (operation == Mode::Span || operation == Mode::Compact);
 		if (!checkInAtlas)
 			context->IAGetIndexBuffer(&index, &format, &indexOffset);
 		context->IAGetPrimitiveTopology(&topology);
@@ -537,7 +673,12 @@ namespace LabIndirect
 			return false;
 		}
 		Inc(Count::Eligible);
-		if (WantsPrepass()) {
+		if (operation == Mode::Verify) {
+			if (early.testing && early.depth == 1 && early.slot == expected.slot)
+				++early.witnesses;
+			return false;
+		}
+		if (operation == Mode::Span || operation == Mode::Compact) {
 			if (!resident.Draw(context, expected.epoch, expected.slot, count)) {
 				Inc(Count::DrawBindingRejected);
 				return false;
@@ -580,7 +721,8 @@ namespace LabIndirect
 
 		if (action == "off") {
 			Stop("disabled");
-		} else if (action == "on" || action == "audit" || action == "span" || action == "compact") {
+		} else if (action == "on" || action == "audit" || action == "span" || action == "compact" ||
+		           action == "verify" || action == "early") {
 			if (REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97)
 				return { { "error", "Indirect trial requires Skyrim SE 1.5.97" } };
 			if (requested.load())
@@ -588,11 +730,15 @@ namespace LabIndirect
 			const auto frames = args.value("frames", 8u);
 			if (frames == 0 || frames > 2400)
 				return { { "error", "frames must be in [1, 2400]" } };
+			const bool preSubmit = action == "verify" || action == "early";
+			if (preSubmit && (!resident.Native() || args.value("sample", false)))
+				return { { "error", "Pre-submit requires native BTO metadata and no separate argument capture" } };
 			for (auto& metric : metrics)
 				metric.store(0, std::memory_order_relaxed);
-			const Mode next = action == "span" ? Mode::Span : action == "compact" ? Mode::Compact :
+			const Mode next = action == "verify" ? Mode::Verify : action == "early" ? Mode::Early :
+			                  action == "span" ? Mode::Span : action == "compact" ? Mode::Compact :
 			                  action == "on" ? Mode::On : Mode::Audit;
-			resident.Start(args.value("sample", false), args.value("profile", false));
+			resident.Start(args.value("sample", false), args.value("profile", false), preSubmit);
 			trial = { next, frames, frames, trial.id + 1, "queued" };
 			requested.store(true);
 		} else if (action != "status") {

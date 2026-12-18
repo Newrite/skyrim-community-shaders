@@ -2,6 +2,7 @@
 #include "LabDepth.h"
 #include "LabShadow.h"
 #include "LabIndirect.h"
+#include "LabPreSubmit.h"
 #include "LabInstances.h"
 #include "ShadowLab.h"
 
@@ -714,7 +715,7 @@ namespace DrawSurvey
 			if (ShadowLab::Active()) {
 				trial = Trial::Shadows;
 				utilityCapture = true;
-			} else if (LabIndirect::Active()) {
+			} else if (LabIndirect::ObserveDraws()) {
 				trial = Trial::Indirect;
 			} else if (LabInstances::Busy()) {
 				trial = Trial::Instances;

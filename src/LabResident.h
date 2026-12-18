@@ -2,6 +2,7 @@
 
 #include "LabCulling.h"
 #include "LabIndirect.h"
+#include "LabOcclusionReadback.h"
 #include "Globals.h"
 #include "Profiler.h"
 
@@ -153,6 +154,7 @@ namespace LabIndirect
 			}
 		};
 		Progress progress;
+		OcclusionReadback readback;
 		std::vector<ResidentPacket> packets;
 		std::vector<Buffer> keepAlive;
 		std::shared_ptr<const NativeBindings> native;
@@ -166,7 +168,7 @@ namespace LabIndirect
 		D3D11_VIEWPORT expected{};
 		IndexMode backend{};
 		uint64_t nextPass{};
-		bool initialized{}, failed{}, inspect{}, profile{};
+		bool initialized{}, failed{}, inspect{}, profile{}, early{};
 		const char* status = "idle";
 		uint32_t attempts{}, prepared{}, bindings{}, noDepth{}, mismatchedViewport{}, builds{};
 		uint32_t members{}, unpaired{}, empty{};
@@ -305,6 +307,7 @@ namespace LabIndirect
 			members = 0;
 			sample = {};
 			progress = {};
+			readback = {};
 			failed = false;
 		}
 
@@ -344,7 +347,7 @@ namespace LabIndirect
 		bool Native() const noexcept { return static_cast<bool>(native); }
 		const std::shared_ptr<const NativeBindings>& Bindings() const noexcept { return native; }
 
-		void Start(bool proof, bool measure)
+		void Start(bool proof, bool measure, bool requestEarly)
 		{
 			failed = false;
 			status = "waiting";
@@ -352,6 +355,8 @@ namespace LabIndirect
 			lastError = 0;
 			sample = {};
 			progress = {};
+			readback = {};
+			early = requestEarly;
 			inspect = proof;
 			profile = measure;
 			ready = {};
@@ -428,6 +433,8 @@ namespace LabIndirect
 			}
 			++prepared;
 			ready = view;
+			if (early && Native() && backend == IndexMode::NativeSpan)
+				readback.Issue(context, indices->DrawArguments(ready), epoch, packets.size());
 			if (inspect)
 				progress.Mark(context);
 			status = "ready";
@@ -439,6 +446,15 @@ namespace LabIndirect
 			ready = {};
 			failed = true;
 			status = "allocation or shader failure";
+		}
+
+		bool TryReadHidden(ID3D11DeviceContext* context, uint64_t epoch, HiddenMask& hidden, D3D11_VIEWPORT& viewport) noexcept
+		{
+			if (!early || !Native() || !ready.pass || ready.epoch != epoch || backend != IndexMode::NativeSpan ||
+			    !readback.TryRead(context, epoch, packets, counts, hidden))
+				return false;
+			viewport = expected;
+			return true;
 		}
 
 		bool Draw(ID3D11DeviceContext* context, uint64_t epoch, uint32_t slot, uint32_t count) noexcept
@@ -469,6 +485,7 @@ namespace LabIndirect
 				{ "status", status }, { "error", lastError }, { "packets", packets.size() }, { "members", members }, { "native", Native() ? native->Size() : 0 },
 				{ "attempts", attempts }, { "prepared", prepared }, { "bindings", bindings }, { "noDepth", noDepth },
 				{ "viewportMismatch", mismatchedViewport }, { "builds", builds }, { "unpaired", unpaired }, { "empty", empty },
+				{ "readback", readback.Report() },
 				{ "progress", { { "issued", progress.issued }, { "tested", progress.tested }, { "available", progress.available },
 					{ "readyAtFirst", progress.atFirst }, { "polls", progress.polls }, { "drawsAfterSignal", progress.after },
 					{ "errors", progress.errors } } },
