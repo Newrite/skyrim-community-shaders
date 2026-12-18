@@ -6,12 +6,15 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <immintrin.h>
+#include <memory>
+#include <new>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <string_view>
@@ -28,7 +31,10 @@ namespace LabTransforms
 		using Matrix = std::array<std::byte, 64>;
 		using MatrixFn = std::uintptr_t (*)(const void*, std::uintptr_t, void*);
 		constexpr std::uint32_t kMaxFrames = 300;
-		constexpr std::size_t kSlots = 64;
+		// About 5,000 world transforms per frame in Save167. Allocate only on the
+		// render thread during an explicit trial, and keep the exact input checks.
+		constexpr std::size_t kSlots = 8192;
+		static_assert((kSlots & (kSlots - 1)) == 0);
 		constexpr std::uint32_t kMaxCallsPerFrame = 32768;
 		constexpr auto kDeadline = std::chrono::seconds(10);
 		constexpr std::uint32_t kExceptionMasks = 0x1F80;
@@ -58,6 +64,7 @@ namespace LabTransforms
 			Reused,
 			Audited,
 			Mismatches,
+			PreviousFrameHits,
 			CounterCount
 		};
 		using Counters = std::array<std::uint64_t, CounterCount>;
@@ -66,6 +73,7 @@ namespace LabTransforms
 		struct Entry
 		{
 			const void* source{};
+			std::uint64_t captureId{};
 			std::uint32_t frame{};
 			std::uint32_t mxcsrIn{};
 			std::uint32_t mxcsrOut{};
@@ -85,7 +93,7 @@ namespace LabTransforms
 			Clock::time_point deadline{};
 			Sites sites{};
 			std::array<std::uint32_t, kCallRvas.size()> opportunities{};
-			std::array<Entry, kSlots> cache{};
+			std::unique_ptr<Entry[]> cache;
 		};
 
 		struct Capture
@@ -199,8 +207,9 @@ namespace LabTransforms
 			}
 
 			const auto address = reinterpret_cast<std::uintptr_t>(source);
-			auto& entry = frame.cache[((address >> 4) ^ (address >> 11)) & (kSlots - 1)];
-			if (entry.frame != frame.stamp)
+			const auto hash = ((address >> 2) ^ (address >> 23)) * 0x9E3779B97F4A7C15ull;
+			auto& entry = frame.cache[hash >> (64 - std::countr_zero(kSlots))];
+			if (entry.captureId != id || !entry.frame || (entry.frame != frame.stamp && entry.frame + 1 != frame.stamp))
 				++counts[Cold];
 			else if (entry.source != source)
 				++counts[Collision];
@@ -210,8 +219,12 @@ namespace LabTransforms
 				++counts[TransformChanged];
 			else {
 				++counts[Opportunity];
-				// Audit the first hit at each site and one every 64 opportunities thereafter.
-				const bool audit = (frame.opportunities[Site]++ & 63) == 0;
+				if (entry.frame != frame.stamp)
+					++counts[PreviousFrameHits];
+				entry.frame = frame.stamp;
+				// Observe performs the original operation on every hit. Compare all
+				// such results before running a separate sampled substitution trial.
+				const bool audit = frame.mode == Mode::Observe || (frame.opportunities[Site]++ & 63) == 0;
 				if (frame.mode == Mode::Cache && !audit) {
 					std::memcpy(destination, entry.output.data(), sizeof(Matrix));
 					if (entry.mxcsrOut != mxcsr)
@@ -241,6 +254,7 @@ namespace LabTransforms
 				return result;
 			}
 			entry.frame = frame.stamp;
+			entry.captureId = id;
 			entry.source = source;
 			entry.mxcsrIn = mxcsr;
 			entry.result = result;
@@ -328,8 +342,16 @@ namespace LabTransforms
 			return;
 		}
 		capture.thread = thread;
+		if (!frame.cache) {
+			frame.cache.reset(new (std::nothrow) Entry[kSlots]);
+			if (!frame.cache) {
+				Finish("allocationFailed");
+				return;
+			}
+		}
 		if (++frame.stamp == 0) {
-			frame.cache = {};
+			for (std::size_t slot = 0; slot < kSlots; ++slot)
+				frame.cache[slot].frame = 0;
 			++frame.stamp;
 		}
 		frame.id = capture.id;
@@ -408,7 +430,7 @@ namespace LabTransforms
 		const auto verified = verifiedCallMask.load();
 		constexpr std::array keys{ "calls", "outsideWorld", "stock", "alternateMode", "invalidArguments", "invalidScale",
 			"exceptionsUnmasked", "cold", "collision", "transformChanged", "mxcsrChanged", "unstableStock",
-			"opportunity", "reused", "audited", "mismatches" };
+			"opportunity", "reused", "audited", "mismatches", "previousFrameHits" };
 		static_assert(keys.size() == CounterCount);
 		Json sites = Json::object();
 		for (std::size_t site = 0; site < snapshot.sites.size(); ++site) {
@@ -424,6 +446,6 @@ namespace LabTransforms
 			{ "stopReason", snapshot.reason }, { "requestedFrames", snapshot.requestedFrames },
 			{ "completedFrames", snapshot.completedFrames }, { "excludedFrames", snapshot.excludedFrames }, { "partialFrames", snapshot.partialFrames },
 			{ "frameElapsedNs", std::vector(snapshot.frameNs.begin(), snapshot.frameNs.begin() + snapshot.completedFrames) },
-			{ "sites", std::move(sites) } };
+			{ "slots", kSlots }, { "sites", std::move(sites) } };
 	}
 }
