@@ -1,6 +1,8 @@
 #include "Deferred.h"
 #include "LabCulling.h"
+#include "LabDepthSource.h"
 #include "LabGpuReplay.h"
+#include "LabIndirect.h"
 #include "Features/ViewAtmosphere.h"
 
 #include <DDSTextureLoader.h>
@@ -315,36 +317,45 @@ void Deferred::StartDeferred()
 	OverrideBlendStates();
 }
 
-void Deferred::DeferredPasses()
+namespace
 {
-	ZoneScoped;
-	TracyD3D11Zone(globals::state->tracyCtx, "Deferred");
-
-	auto renderer = globals::game::renderer;
-	auto context = globals::d3d::context;
-
+	struct PrepassWitness
 	{
-		ID3D11Buffer* buffers[1] = { *globals::game::perFrame };
-		context->CSSetConstantBuffers(12, 1, buffers);
+		LabDepth::PrepassSource source;
+		std::array<float, 19> camera{};
+		const char* status = "missing RenderDepth publication";
+		bool published{};
+	};
+
+	PrepassWitness witness;
+
+	LabDepthPolicy::ViewStamp DepthStamp()
+	{
+		auto& targets = globals::game::renderer->GetDepthStencilData().depthStencils;
+		return {
+			static_cast<uint64_t>(globals::state->frameCount) + 1,
+			reinterpret_cast<uintptr_t>(RE::Main::WorldRootCamera()),
+			reinterpret_cast<uintptr_t>(targets[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY].texture)
+		};
 	}
 
-	auto specular = renderer->GetRuntimeData().renderTargets[SPECULAR];
-	auto albedo = renderer->GetRuntimeData().renderTargets[ALBEDO];
-	auto normalRoughness = renderer->GetRuntimeData().renderTargets[NORMALROUGHNESS];
-	auto masks = renderer->GetRuntimeData().renderTargets[MASKS];
-	auto masks2 = renderer->GetRuntimeData().renderTargets[MASKS2];
+	std::array<float, 19> CameraSnapshot()
+	{
+		const auto& cache = globals::game::frameBufferCached;
+		std::array<float, 19> snapshot{};
+		const auto matrix = cache.GetCameraViewProj().Transpose();
+		const auto& origin = cache.GetCameraPosAdjust();
+		std::memcpy(snapshot.data(), &matrix, 16 * sizeof(float));
+		snapshot[16] = origin.x;
+		snapshot[17] = origin.y;
+		snapshot[18] = origin.z;
+		return snapshot;
+	}
 
-	auto main = renderer->GetRuntimeData().renderTargets[forwardRenderTargets[0]];
-	auto normals = renderer->GetRuntimeData().renderTargets[forwardRenderTargets[2]];
-	auto depth = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
-	// Publish the finished opaque depth before any post-geometry pass reads it. The z-prepass
-	// depth omits alpha-tested geometry (rocks, cliffs, road edges), so SSGI, SSS and the
-	// composite would otherwise see the background where those objects stand. Water also
-	// samples this copy for edge fade and refraction.
-	auto finalDepthCopy = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY];
-	context->CopyResource(REX::W32::AsReal(finalDepthCopy.texture), REX::W32::AsReal(depth.texture));
-	sceneDepthFinal = true;
-	if (LabGpuReplay::Busy()) {
+	void RunLabReplay(bool prepass)
+	{
+		auto* context = globals::d3d::context;
+		auto& finalDepthCopy = globals::game::renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY];
 		LabCulling::Frame frame{};
 		auto& cached = globals::game::frameBufferCached;
 		const auto viewProj = cached.GetCameraViewProj().Transpose();
@@ -403,8 +414,81 @@ void Deferred::DeferredPasses()
 		else if (!depthOrderKnown)
 			input.unavailableReason = "could not validate the camera depth convention";
 
-		LabGpuReplay::RunFrame(context, frame, REX::W32::AsReal(finalDepthCopy.depthSRV), input);
+		auto* source = REX::W32::AsReal(finalDepthCopy.depthSRV);
+		if (prepass) {
+			source = witness.source.Acquire(DepthStamp(), true, globals::state->inWorld);
+			if (!source)
+				input.unavailableReason = witness.published ? "prepass stamp changed" : witness.status;
+			else if (witness.camera != CameraSnapshot())
+				input.unavailableReason = "prepass world matrix or origin changed";
+		}
+		LabGpuReplay::RunFrame(context, frame, source, input, prepass);
 	}
+}
+
+void Deferred::DiscardLabPrepass()
+{
+	if (witness.published) {
+		witness.source.Clear();
+		witness.published = false;
+	}
+	witness.status = "missing RenderDepth publication";
+}
+
+void Deferred::PublishLabPrepass()
+{
+	DiscardLabPrepass();
+	auto& targets = globals::game::renderer->GetDepthStencilData().depthStencils;
+	auto& depth = targets[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
+	auto& copy = targets[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY];
+	auto& terrain = globals::features::terrainBlending;
+	auto* source = terrain.loaded && terrain.settings.Enabled ?
+		terrain.prepassSRVBackup : REX::W32::AsReal(copy.depthSRV);
+	witness.status = "prepass SRV is not the engine post-Z copy";
+	if (!source || !copy.texture)
+		return;
+	Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+	source->GetResource(resource.GetAddressOf());
+	if (resource.Get() != REX::W32::AsReal(copy.texture))
+		return;
+
+	witness.status = "prepass resource, sample count or world camera unsupported";
+	witness.camera = CameraSnapshot();
+	witness.published = witness.source.Publish(DepthStamp(), source, REX::W32::AsReal(depth.views[0]),
+		!REL::Module::IsVR() && !globals::state->IsMainOrLoadingMenuOpen());
+}
+
+void Deferred::DeferredPasses()
+{
+	ZoneScoped;
+	TracyD3D11Zone(globals::state->tracyCtx, "Deferred");
+
+	auto renderer = globals::game::renderer;
+	auto context = globals::d3d::context;
+
+	{
+		ID3D11Buffer* buffers[1] = { *globals::game::perFrame };
+		context->CSSetConstantBuffers(12, 1, buffers);
+	}
+
+	auto specular = renderer->GetRuntimeData().renderTargets[SPECULAR];
+	auto albedo = renderer->GetRuntimeData().renderTargets[ALBEDO];
+	auto normalRoughness = renderer->GetRuntimeData().renderTargets[NORMALROUGHNESS];
+	auto masks = renderer->GetRuntimeData().renderTargets[MASKS];
+	auto masks2 = renderer->GetRuntimeData().renderTargets[MASKS2];
+
+	auto main = renderer->GetRuntimeData().renderTargets[forwardRenderTargets[0]];
+	auto normals = renderer->GetRuntimeData().renderTargets[forwardRenderTargets[2]];
+	auto depth = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
+	// Publish the finished opaque depth before any post-geometry pass reads it. The z-prepass
+	// depth omits alpha-tested geometry (rocks, cliffs, road edges), so SSGI, SSS and the
+	// composite would otherwise see the background where those objects stand. Water also
+	// samples this copy for edge fade and refraction.
+	auto finalDepthCopy = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY];
+	context->CopyResource(REX::W32::AsReal(finalDepthCopy.texture), REX::W32::AsReal(depth.texture));
+	sceneDepthFinal = true;
+	if (LabGpuReplay::Busy() && !LabGpuReplay::PrepassRequested())
+		RunLabReplay(false);
 	auto reflectance = renderer->GetRuntimeData().renderTargets[REFLECTANCE];
 
 	auto motionVectors = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMOTION_VECTOR];
@@ -872,6 +956,15 @@ void Deferred::Hooks::Main_RenderWorld_Start::thunk(RE::BSBatchRenderer* This, u
 	if (globals::shaderCache->IsEnabled() && globals::state->inWorld) {
 		// Here is where the first opaque objects start rendering
 		globals::deferred->StartDeferred();
+		if (LabGpuReplay::PrepassRequested()) {
+			RunLabReplay(true);
+			Deferred::DiscardLabPrepass();
+		}
+		if (LabIndirect::Active()) {
+			const LabIndirect::OpaqueScope opaque(globals::d3d::context);
+			func(This, StartRange, EndRanges, RenderFlags, GeometryGroup);
+			return;
+		}
 	}
 
 	func(This, StartRange, EndRanges, RenderFlags, GeometryGroup);  // RenderBatches

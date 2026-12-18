@@ -26,6 +26,11 @@
 #	include "LodBatches.h"
 #	include "EngineFixes/WaterReflectionCubemapFix.h"
 #	include "LabShadow.h"
+#	include "LabIndirect.h"
+#	include "LabInstances.h"
+#	include "ShadowLab.h"
+#	include "LabTransforms.h"
+#	include "Features/GrassOptimizations.h"
 #	include "LabDepth.h"
 #	include "LabGpuReplay.h"
 #	include "LightAttachSurvey.h"
@@ -839,29 +844,60 @@ namespace
 		}, a_argsJson, a_sink, a_write);
 	}
 
+	std::mutex drawArm;
+
+	bool DrawTrialBusy()
+	{
+		return DrawSurvey::Busy() || LabDepth::OcclusionBusy() || LabIndirect::Busy() ||
+		       LabInstances::Busy() || ShadowLab::Busy() || LabGpuReplay::Busy();
+	}
+
 	void GpuReplayToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
 	{
 		RunHandler("communityshaders.gpureplay", [](const json& args) -> json {
-			if (args.value("action", "status") == "capture") {
+			const auto action = args.value("action", "status");
+			if (action == "state")
+				return { { "busy", LabGpuReplay::Busy() } };
+			if (action == "cancel")
+				return { { "stopping", LabGpuReplay::Cancel(args.value("id", 0u)) } };
+			if (action == "capture") {
+				std::scoped_lock lock(drawArm);
+				if (DrawTrialBusy())
+					return { { "queued", false }, { "busy", true } };
 				if (REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97)
 					return { { "available", false } };
 				constexpr auto manifest = R"(Data\SKSE\Plugins\CommunityShaders\LodBatches.json)";
 				constexpr auto shader = R"(Data\SKSE\Plugins\CommunityShaders\LabCulling.hlsl)";
 				const bool saveDepth = args.value("saveDepth", false);
-				return { { "queued", LabGpuReplay::Arm(manifest, shader, args.value("frames", saveDepth ? 1u : 4u),
-					args.value("minimumPixels", 0.f), saveDepth) } };
+				uint32_t id{};
+				const auto queued = LabGpuReplay::Arm(manifest, shader, args.value("frames", saveDepth ? 1u : 4u),
+					args.value("minimumPixels", 0.f), saveDepth, args.value("layout", 0u),
+					args.value("frustumOnly", false), args.value("timing", false), args.value("prepass", false), &id,
+					args.value("boxPadding", -1.f));
+				return { { "queued", queued }, { "id", id } };
 			}
+			if (action != "status")
+				return { { "error", "unknown GPU replay action" } };
 			if (LabGpuReplay::Busy())
 				return { { "busy", true } };
 			auto report = LabGpuReplay::Read();
 			if (!report)
 				return { { "busy", false }, { "ready", false } };
+			if (args.contains("id") && args["id"] != report->id)
+				return { { "error", "GPU replay capture id mismatch" } };
 			auto rows = json::array();
 			for (auto& f : report->samples)
 				rows.push_back({ { "frame", f.frame }, { "cpuVisible", f.cpuVisible }, { "gpuVisible", f.gpuVisible },
+					{ "cpuTriangles", f.cpuTriangles }, { "gpuTriangles", f.gpuTriangles },
+					{ "extraVisible", f.extraVisible }, { "cpuMs", f.cpuMs ? json(*f.cpuMs) : json(nullptr) },
+					{ "gpuMs", f.gpuMs ? json(*f.gpuMs) : json(nullptr) },
 					{ "invalidOutput", f.invalidOutput }, { "usedDepth", f.usedDepth }, { "depthStatus", f.depthStatus }, { "falseRejects", f.falseRejects } });
 			return { { "busy", false }, { "ready", true }, { "requested", report->framesRequested }, { "error", report->error },
+				{ "id", report->id }, { "sceneKey", report->sceneKey },
+				{ "boxPadding", report->boxPadding }, { "boxMembers", report->boxMembers },
 				{ "groups", report->groups }, { "instances", report->instances }, { "missed", report->missedSamples },
+				{ "layout", report->layout }, { "roots", report->roots }, { "spatialRecords", report->spatialRecords },
+				{ "frustumOnly", report->frustumOnly }, { "timing", report->timing }, { "prepass", report->prepass },
 				{ "depthFile", report->depthFile }, { "frames", std::move(rows) } };
 		}, a_argsJson, a_sink, a_write);
 	}
@@ -876,21 +912,77 @@ namespace
 		RunHandler("communityshaders.lightattach", &LightAttachSurvey::Control, a_argsJson, a_sink, a_write);
 	}
 
+	// Serialize only the short arming transitions, never a renderer callback
+	// or queued main-thread task. A single draw can have just one owner.
+	json ArmDrawTrial(const json& args, json (*control)(const json&))
+	{
+		std::scoped_lock lock(drawArm);
+		if (!DrawSurvey::Installed())
+			return { { "error", "SE 1.5.97 with DrawSurvey.enable at startup is required" } };
+		if (DrawTrialBusy())
+			return { { "error", "Wait for the active D3D11 draw trial" } };
+		return control(args);
+	}
+
+	void IndirectToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.indirect", [](const json& args) -> json {
+			const auto action = args.value("action", "status");
+			if (action == "audit" || action == "on")
+				return ArmDrawTrial(args, &LabIndirect::Control);
+			return LabIndirect::Control(args);
+		}, a_argsJson, a_sink, a_write);
+	}
+
+	void InstancesToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.instances", [](const json& args) -> json {
+			const auto action = args.value("action", "status");
+			if (action == "arm")
+				return ArmDrawTrial(args, &LabInstances::Control);
+			return LabInstances::Control(args);
+		}, a_argsJson, a_sink, a_write);
+	}
+
+	void ShadowLabToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.shadowlab", [](const json& args) -> json {
+			const auto action = args.value("action", "status");
+			if (action == "capture" || action == "apply-proxy")
+				return ArmDrawTrial(args, &ShadowLab::Control);
+			return ShadowLab::Control(args);
+		}, a_argsJson, a_sink, a_write);
+	}
+
+	void TransformsToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.transforms", &LabTransforms::Control, a_argsJson, a_sink, a_write);
+	}
+
+	void GrassToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.grass", [](const json& args) -> json {
+			return RunOnMainThread([args] { return globals::features::grassOptimizations.Control(args); });
+		}, a_argsJson, a_sink, a_write);
+	}
+
 	void DepthToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
 	{
 		RunHandler("communityshaders.depthsurvey", [](const json& args) -> json {
 			const auto action = args.value("action", "status");
 			if (action == "occlusion-capture") {
-				if (REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97)
-					return { { "error", "Depth occlusion is supported on SE 1.5.97" } };
-				if (DrawSurvey::Busy())
-					return { { "error", "Wait for the active D3D11 draw survey" } };
+				std::scoped_lock lock(drawArm);
+				if (!DrawSurvey::Installed())
+					return { { "error", "SE 1.5.97 with DrawSurvey.enable at startup is required" } };
+				if (DrawTrialBusy())
+					return { { "error", "Wait for the active D3D11 draw trial" } };
 				const auto frames = args.value("frames", 180);
 				const auto stride = args.value("stride", 512);
 				const auto budget = args.value("budget", 16);
-				if (frames < 1 || frames > 360 || stride < 1 || stride > 32768 || budget < 1 || budget > 16)
-					return { { "error", "Expected frames 1..360, stride 1..32768, budget 1..16" } };
-				return { { "queued", LabDepth::ArmOcclusion(frames, stride, budget) } };
+				const auto probe = args.value("probeMode", 0);
+				if (frames < 1 || frames > 360 || stride < 1 || stride > 32768 || budget < 1 || budget > 16 || probe < 0 || probe > 3)
+					return { { "error", "Expected frames 1..360, stride 1..32768, budget 1..16 and probeMode 0..3" } };
+				return { { "queued", LabDepth::ArmOcclusion(frames, stride, budget, static_cast<DepthOcclusion::Mode>(probe)) } };
 			}
 			if (action == "occlusion-status") {
 				if (LabDepth::OcclusionBusy())
@@ -913,12 +1005,16 @@ namespace
 					samples.push_back({
 						{ "frame", sample.frame }, { "ordinal", sample.ordinal }, { "material", static_cast<int>(sample.material) },
 						{ "indexCount", sample.indexCount }, { "depthFunc", static_cast<int>(sample.depthFunc) },
+						{ "dispatchOrdinal", sample.dispatchOrdinal }, { "technique", sample.technique },
+						{ "cpuMs", sample.cpuMs ? json(*sample.cpuMs) : json(nullptr) },
+						{ "gpuMs", sample.gpuMs ? json(*sample.gpuMs) : json(nullptr) },
 						{ "status", static_cast<int>(sample.status) }, { "survivingSamples", sample.survivingSamples }
 					});
 				}
 				return {
 					{ "busy", false }, { "ready", true }, { "id", result->captureId }, { "measuredFrames", result->measuredFrames },
 					{ "frames", report.frames }, { "stride", report.stride }, { "budget", report.budget },
+					{ "probeMode", static_cast<int>(report.mode) },
 					{ "queryFailure", report.queryFailure }, { "budgetDropped", report.budgetDropped }, { "calls", report.calls },
 					{ "totalSamples", report.samples.size() }, { "offset", offset },
 					{ "nextOffset", end < report.samples.size() ? json(end) : json(nullptr) }, { "samples", std::move(samples) }
@@ -985,8 +1081,8 @@ namespace
 	void SurveyToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
 	{
 		RunHandler("communityshaders.survey", [](const json& args) -> json {
-			if (args.value("action", "status") == "capture" && LabDepth::OcclusionBusy())
-				return { { "error", "Wait for the active depth occlusion survey" } };
+			if (args.value("action", "status") == "capture")
+				return ArmDrawTrial(args, &DrawSurvey::Control);
 			return DrawSurvey::Control(args);
 		}, a_argsJson, a_sink, a_write);
 	}
@@ -1191,23 +1287,38 @@ namespace DevBenchBridge
 		static constexpr const char* surveyDesc =
 			R"({"description":"Opt-in D3D11 frame survey. Capture 1 to 600 frames, or a single detail frame. Poll status until busy is false. Export a completed detail id into the SKSE log directory. Optional lodProbe for up to 240 non-detail frames. 1 counts BTO draws. 2-5 visibly omit far BTO grass, unnamed-parent BTO, all matched BTO or all BTO grass respectively.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status","export"]},"frames":{"type":"integer"},"detail":{"type":"boolean"},"id":{"type":"integer"},"lodProbe":{"type":"integer","minimum":0,"maximum":5}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.survey", surveyDesc, &SurveyToolHandler, nullptr);
+		static constexpr const char* indirectDesc =
+			R"({"description":"Finite full-packet indirect trial in mode 4. Audit validates native bindings. Requires DrawSurvey.enable.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","audit","on","off"]},"frames":{"type":"integer","minimum":1,"maximum":120}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.indirect", indirectDesc, &IndirectToolHandler, nullptr);
+		static constexpr const char* instancesDesc =
+			R"({"description":"Inspect actual opaque instance compatibility. Request at most 8192 draws in total.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["arm","status","cancel","packets"]},"frames":{"type":"integer","minimum":1,"maximum":8},"firstCandidate":{"type":"integer","minimum":0,"maximum":65535},"maxDraws":{"type":"integer","minimum":64,"maximum":2048},"selection":{"type":"string","enum":["pilot","opaque","all"]},"maxInstances":{"type":"integer","minimum":2,"maximum":64},"id":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":16},"instances":{"type":"boolean"}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.instances", instancesDesc, &InstancesToolHandler, nullptr);
+		static constexpr const char* shadowlabDesc =
+			R"({"description":"Capture cascade bindings. Apply an explicit verified shadow index proxy only after projection review.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status","load-proxy","apply-proxy","stop-proxy"]},"frames":{"type":"integer","minimum":1,"maximum":120},"matrixSamples":{"type":"integer","minimum":0,"maximum":8},"cascade":{"type":"integer","minimum":0,"maximum":3},"reference":{"type":"integer","minimum":0,"maximum":4294967295},"id":{"type":"integer","minimum":1},"file":{"type":"string"},"requireNif":{"type":"boolean"},"verifiedProjection":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":128}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.shadowlab", shadowlabDesc, &ShadowLabToolHandler, nullptr);
+		static constexpr const char* transformsDesc =
+			R"({"description":"Finite per-frame transform reuse audit on SE 1.5.97. Requires Transforms.enable.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status"]},"frames":{"type":"integer","minimum":1,"maximum":300},"mode":{"type":"string","enum":["stock","observe","cache"]}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.transforms", transformsDesc, &TransformsToolHandler, nullptr);
+		static constexpr const char* grassDesc =
+			R"({"description":"Temporary screen-space grass LOD trial. Off restores native mode.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["set","status"]},"mode":{"type":"string","enum":["off","balanced","performance"]},"seconds":{"type":"integer","minimum":30,"maximum":120}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.grass", grassDesc, &GrassToolHandler, nullptr);
 		static constexpr const char* lodDesc =
-			R"({"description":"Temporary LOD groups. 0 restore, 1 measure, 2 conservative early, 3 all early, 4 complete visible groups, 5 include reflection views. Restore before changing worlds.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","set"]},"mode":{"type":"integer","minimum":0,"maximum":5}},"required":["action"]}})";
+			R"({"description":"Temporary LOD groups. 0 restore, 1 measure, 2 conservative early, 3 all early, 4 complete visible groups, 5 include reflection views, 6 observe complete segments, 7 batch complete segments. Restore before changing worlds.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","set"]},"mode":{"type":"integer","minimum":0,"maximum":7}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.lodbatches", lodDesc, &LodToolHandler, nullptr);
 		static constexpr const char* cascadesDesc =
 			R"({"description":"Measure per-cascade update cadence and CPU/GPU intervals over a finite sequence of Presents.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status"]},"frames":{"type":"integer","minimum":1,"maximum":600}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.cascades", cascadesDesc, &CascadesToolHandler, nullptr);
 		static constexpr const char* depthDesc =
-			R"({"description":"Measure depth prepass. Timing modes 0 all stages, 1 full only, 2 census. The passive occlusion capture samples indexed draws without omitting them on SE 1.5.97. Retrieve rows with occlusion-status and nextOffset.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status","occlusion-capture","occlusion-status"]},"frames":{"type":"integer","minimum":1,"maximum":600},"mode":{"type":"integer","minimum":0,"maximum":2},"stride":{"type":"integer","minimum":1,"maximum":32768},"budget":{"type":"integer","minimum":1,"maximum":16},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":512},"id":{"type":"integer","minimum":1}},"required":["action"]}})";
+			R"({"description":"Measure depth prepass. Timing modes 0 all stages, 1 full only, 2 census. Occlusion capture requires DrawSurvey.enable and 1-360 frames. Probe modes 0 visibility, 1 CPU, 2 GPU, 3 marker control. Retrieve rows with occlusion-status and nextOffset.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status","occlusion-capture","occlusion-status"]},"frames":{"type":"integer","minimum":1,"maximum":600},"mode":{"type":"integer","minimum":0,"maximum":2},"probeMode":{"type":"integer","minimum":0,"maximum":3},"stride":{"type":"integer","minimum":1,"maximum":32768},"budget":{"type":"integer","minimum":1,"maximum":16},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":512},"id":{"type":"integer","minimum":1}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.depthsurvey", depthDesc, &DepthToolHandler, nullptr);
 		static constexpr const char* lightsDesc =
 			R"({"description":"Finite light attach A/B. Observe keeps original calls. Gate skips redundant walks with periodic audits.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status"]},"mode":{"type":"string","enum":["observe","gate"]},"milliseconds":{"type":"integer","minimum":50,"maximum":5000}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.lightattach", lightsDesc, &LightsToolHandler, nullptr);
 		static constexpr const char* reflectionDesc =
-			R"({"description":"Bounded reflection test. 0 observe, 1 allow deferral under four frames, 2 under six. Always refresh the first face.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status"]},"mode":{"type":"integer","minimum":0,"maximum":2},"milliseconds":{"type":"integer","minimum":100,"maximum":15000}},"required":["action"]}})";
+			R"({"description":"Bounded reflection test. 0 observe, 1 allow deferral under four frames, 2 under six, 3 adaptive deferral, 4 predict adaptive deferral with all faces kept.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status"]},"mode":{"type":"integer","minimum":0,"maximum":4},"milliseconds":{"type":"integer","minimum":100,"maximum":15000}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.reflectiontrial", reflectionDesc, &ReflectionsToolHandler, nullptr);
 		static constexpr const char* gpuDesc =
-			R"({"description":"Diagnostic GPU visibility replay. Optional single frame exports depth with projection and viewport.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status"]},"frames":{"type":"integer","minimum":1,"maximum":32},"saveDepth":{"type":"boolean"},"minimumPixels":{"type":"number","minimum":0}},"required":["action"]}})";
+			R"({"description":"Diagnostic GPU visibility replay. Layouts 0 material packets, 1 flat, 2 spatial BVH. Optional single frame exports depth with projection and viewport.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status","state","cancel"]},"id":{"type":"integer","minimum":1},"frames":{"type":"integer","minimum":1,"maximum":32},"boxPadding":{"type":"number","minimum":-1,"maximum":256},"saveDepth":{"type":"boolean"},"layout":{"type":"integer","minimum":0,"maximum":2},"prepass":{"type":"boolean"},"frustumOnly":{"type":"boolean"},"timing":{"type":"boolean"},"minimumPixels":{"type":"number","minimum":0}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.gpureplay", gpuDesc, &GpuReplayToolHandler, nullptr);
 
 		static constexpr const char* waterDesc =

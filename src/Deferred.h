@@ -34,6 +34,8 @@ public:
 
 	/** @brief Creates render targets, samplers, and the directional shadow structured buffer. */
 	void SetupResources();
+	static void PublishLabPrepass();
+	static void DiscardLabPrepass();
 
 	/** @brief Runs feature reflection prepasses with render targets unbound. */
 	void ReflectionsPrepasses();

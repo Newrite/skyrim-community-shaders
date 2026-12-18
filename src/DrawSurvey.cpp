@@ -1,6 +1,9 @@
 #include "DrawSurvey.h"
 #include "LabDepth.h"
 #include "LabShadow.h"
+#include "LabIndirect.h"
+#include "LabInstances.h"
+#include "ShadowLab.h"
 
 #include "EngineFixes/WaterReflectionCubemapFix.h"
 #include "Globals.h"
@@ -34,7 +37,7 @@ namespace DrawSurvey
 
 		struct TagInfo
 		{
-			const void* geometry{};
+			const RE::BSGeometry* geometry{};
 			const void* vb{};
 			const void* ib{};
 			uint32_t owner{}, base{}, type{}, vertices{}, triangles{}, pass{}, lights{};
@@ -45,6 +48,7 @@ namespace DrawSurvey
 			float scale{};
 			RE::NiPoint3 position{};
 			float radius{};
+			std::array<float, 13> world{};
 		};
 
 		struct UtilityTag
@@ -99,6 +103,60 @@ namespace DrawSurvey
 		uint32_t sequence{};
 		thread_local bool utilityCapture{};
 		thread_local std::vector<UtilityTag> utilityTags;
+		// Latched on the immediate thread after Present. Leave deferred contexts
+		// alone, including callers sharing the installed D3D vtable.
+		enum class Trial : uint8_t { None, Indirect, Instances, Shadows };
+		thread_local Trial trial = Trial::None;
+
+		bool ShadowDraw(Context* ctx, uint32_t kind, uint32_t n, uint32_t instances, uint32_t first,
+			int32_t base, ShadowLab::IndexedCall original)
+		{
+			if (!ShadowLab::Observing())
+				return false;
+			const auto* shader = globals::state->currentShader;
+			ShadowLab::DrawInput draw{};
+			draw.kind = kind;
+			draw.count = n;
+			draw.first = first;
+			draw.baseVertex = base;
+			draw.instances = instances;
+			draw.shader = shader ? static_cast<uint32_t>(shader->shaderType.get()) : 0u;
+			draw.descriptor = globals::state->currentPixelDescriptor;
+			ShadowLab::Caster caster{};
+			if (kind == 0 && draw.shader == static_cast<uint32_t>(RE::BSShader::Type::Utility) && !utilityTags.empty()) {
+				const auto& current = utilityTags.back();
+				const auto cascade = LabShadow::CurrentCascade();
+				if (cascade && current.cascade == *cascade && current.tag.vb && current.tag.ib) {
+					const auto& t = current.tag;
+					caster.ref = t.owner;
+					caster.base = t.base;
+					caster.formType = t.type;
+					caster.model = t.model;
+					caster.leaf = t.name;
+					caster.geometry = t.geometry;
+					caster.vertexBuffer = t.vb;
+					caster.indexBuffer = t.ib;
+					caster.alpha = t.alpha;
+					caster.skinned = t.skin;
+					caster.world = t.world;
+					caster.hasWorld = true;
+					draw.caster = &caster;
+				}
+			}
+			return ShadowLab::ObserveDraw(ctx, draw, original);
+		}
+
+		void NonIndexed(Context* ctx, uint32_t kind, uint32_t n = 0, uint32_t instances = 1, uint32_t first = 0, int32_t base = 0)
+		{
+			if (trial == Trial::None || ctx != immediate)
+				return;
+			switch (trial) {
+			case Trial::Indirect: LabIndirect::CancelTag(); break;
+			case Trial::Instances: LabInstances::Barrier(ctx); break;
+			case Trial::Shadows: ShadowDraw(ctx, kind, n, instances, first, base, nullptr); break;
+			default: break;
+			}
+		}
 
 		void Detail(Context* ctx, uint32_t kind, uint32_t n, uint32_t instances, uint32_t start, int base)
 		{
@@ -252,12 +310,35 @@ namespace DrawSurvey
 			{
 				Record(ctx, 0, n, 1, first, base);
 				if (phase.load(std::memory_order_relaxed) == Phase::Drawing && ctx == immediate &&
-					cap.probe && ProbeBlock(ctx, n, first, base))
+					cap.probe && ProbeBlock(ctx, n, first, base)) {
+					if (trial == Trial::Indirect)
+						LabIndirect::CancelTag();
 					return;
+				}
 				if (LabDepth::InOcclusionDepth()) {
+					if (trial == Trial::Indirect)
+						LabIndirect::CancelTag();
 					const auto measure = LabDepth::OcclusionDraw(ctx, n);
 					func(ctx, n, first, base);
 					return;
+				}
+				if (trial != Trial::None && ctx == immediate) {
+					switch (trial) {
+					case Trial::Indirect:
+						if (LabIndirect::MayTag() && LabIndirect::TryDraw(ctx, n, first, base))
+							return;
+						break;
+					case Trial::Instances:
+						LabInstances::ObserveIndexed(ctx, n, first, base);
+						break;
+					case Trial::Shadows:
+						if (ShadowDraw(ctx, 0, n, 1, first, base, [](Context* c, uint32_t count, uint32_t begin, int32_t offset) {
+								Indexed::func(c, count, begin, offset);
+							}))
+							return;
+						break;
+					default: break;
+					}
 				}
 				func(ctx, n, first, base);
 			}
@@ -268,6 +349,7 @@ namespace DrawSurvey
 			static void WINAPI thunk(Context* ctx, UINT n, UINT first)
 			{
 				Record(ctx, 1, n, 1, first);
+				NonIndexed(ctx, 1, n, 1, first);
 				func(ctx, n, first);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
@@ -277,6 +359,7 @@ namespace DrawSurvey
 			static void WINAPI thunk(Context* ctx, UINT n, UINT count, UINT first, INT base, UINT start)
 			{
 				Record(ctx, 2, n, count, first, base);
+				NonIndexed(ctx, 2, n, count, first, base);
 				func(ctx, n, count, first, base, start);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
@@ -286,6 +369,7 @@ namespace DrawSurvey
 			static void WINAPI thunk(Context* ctx, UINT n, UINT count, UINT first, UINT start)
 			{
 				Record(ctx, 3, n, count, first);
+				NonIndexed(ctx, 3, n, count, first);
 				func(ctx, n, count, first, start);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
@@ -296,6 +380,7 @@ namespace DrawSurvey
 			static void WINAPI thunk(Context* ctx, ID3D11Buffer* args, UINT offset)
 			{
 				Record(ctx, Kind, 0, 0, offset);
+				NonIndexed(ctx, Kind, 0, 0, offset);
 				func(ctx, args, offset);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
@@ -305,6 +390,7 @@ namespace DrawSurvey
 			static void WINAPI thunk(Context* ctx)
 			{
 				Record(ctx, 6);
+				NonIndexed(ctx, 6);
 				func(ctx);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
@@ -314,6 +400,7 @@ namespace DrawSurvey
 			static void WINAPI thunk(Context* ctx, UINT x, UINT y, UINT z)
 			{
 				Record(ctx, 7, x, y, z);
+				NonIndexed(ctx, 7, x, y, z);
 				func(ctx, x, y, z);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
@@ -385,6 +472,11 @@ namespace DrawSurvey
 		return state == Phase::Queued || state == Phase::Drawing || state == Phase::Waiting;
 	}
 
+	bool Installed() noexcept
+	{
+		return phase.load(std::memory_order_acquire) != Phase::Off;
+	}
+
 	bool EnabledAtStartup()
 	{
 		static const bool enabled = REL::Module::get().version() == SKSE::RUNTIME_SSE_1_5_97 &&
@@ -405,6 +497,7 @@ namespace DrawSurvey
 		stl::detour_vfunc<40, Indirect<5>>(ctx);
 		stl::detour_vfunc<41, Dispatch>(ctx);
 		stl::detour_vfunc<42, Indirect<8>>(ctx);
+		ShadowLab::HooksInstalled(ctx, true);
 		phase.store(Phase::Idle);
 		logger::info("[DrawSurvey] immediate context capture enabled");
 	}
@@ -434,6 +527,15 @@ namespace DrawSurvey
 				t.layer = geom->parent->name.c_str();
 		}
 		t.position = geom->worldBound.center;
+		if (utility && trial == Trial::Shadows) {
+			const auto& w = geom->world;
+			t.world[0] = w.translate.x;
+			t.world[1] = w.translate.y;
+			t.world[2] = w.translate.z;
+			for (uint32_t i = 0; i < 9; ++i)
+				t.world[i + 3] = w.rotate.entry[i / 3][i % 3];
+			t.world[12] = w.scale;
+		}
 		t.radius = geom->worldBound.radius;
 		t.skin = bool(g.skinInstance);
 		t.alpha = bool(g.alphaProperty);
@@ -466,6 +568,14 @@ namespace DrawSurvey
 	void Tag(RE::BSRenderPass* pass)
 	{
 		cap.tag = MakeTag(pass, cap.probe != 0, false);
+	}
+
+	void AfterLighting(const RE::BSRenderPass* pass, uint32_t renderFlags) noexcept
+	{
+		if (trial == Trial::Indirect && LabIndirect::MayTag())
+			LabIndirect::TagLighting(pass);
+		else if (trial == Trial::Instances)
+			LabInstances::Tag(pass, renderFlags);
 	}
 
 	void BeginUtilityTag(const RE::BSRenderPass* pass)
@@ -521,6 +631,8 @@ namespace DrawSurvey
 
 	void EndFrame()
 	{
+		lightingTrial = false;
+		trial = Trial::None;
 		if (utilityCapture) {
 			utilityTags.clear();
 			utilityCapture = false;
@@ -560,6 +672,18 @@ namespace DrawSurvey
 
 	void BeginFrame()
 	{
+		trial = Trial::None;
+		if (Installed()) {
+			if (ShadowLab::Active()) {
+				trial = Trial::Shadows;
+				utilityCapture = true;
+			} else if (LabIndirect::Active()) {
+				trial = Trial::Indirect;
+			} else if (LabInstances::Busy()) {
+				trial = Trial::Instances;
+			}
+		}
+		lightingTrial = trial == Trial::Indirect || trial == Trial::Instances;
 		if (phase.load() != Phase::Queued)
 			return;
 		const D3D11_QUERY_DESC pipeline{ D3D11_QUERY_PIPELINE_STATISTICS, 0 };
@@ -571,7 +695,7 @@ namespace DrawSurvey
 		}
 		immediate->Begin(cap.pipeline.get());
 		cap.start = std::chrono::steady_clock::now();
-		utilityCapture = cap.details;
+		utilityCapture = cap.details || trial == Trial::Shadows;
 		detailed.store(cap.details || cap.probe != 0);
 		phase.store(Phase::Drawing);
 	}

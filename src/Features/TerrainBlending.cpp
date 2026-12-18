@@ -1,5 +1,6 @@
 #include "TerrainBlending.h"
 #include "LabDepth.h"
+#include "LabGpuReplay.h"
 #include "DrawSurvey.h"
 
 #include "Deferred.h"
@@ -272,6 +273,8 @@ void TerrainBlending::Hooks::Main_RenderDepth::thunk(bool a1, bool a2)
 		const LabDepth::Scope engine(LabDepth::Stage::Engine);
 		const LabDepth::OcclusionDepth occlusion(REX::W32::AsReal(mainDepth.views[0]));
 		func(a1, a2);
+		if (LabGpuReplay::PrepassRequested())
+			Deferred::PublishLabPrepass();
 		return;
 	}
 	auto& zPrepassCopy = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY];
@@ -316,6 +319,8 @@ void TerrainBlending::Hooks::Main_RenderDepth::thunk(bool a1, bool a2)
 			func(a1, a2);
 		}
 	}
+	if (LabGpuReplay::PrepassRequested())
+		Deferred::PublishLabPrepass();
 }
 
 void TerrainBlending::Hooks::BSBatchRenderer__RenderPassImmediately::thunk(RE::BSRenderPass* a_pass, uint32_t a_technique, bool a_alphaTest, uint32_t a_renderFlags)
@@ -348,7 +353,10 @@ void TerrainBlending::Hooks::BSBatchRenderer__RenderPassImmediately::thunk(RE::B
 			else
 				kind = M::Static;
 		}
-		material.Set(kind);
+		const auto* data = a_pass->geometry ? a_pass->geometry->GetGeometryRuntimeData().rendererData : nullptr;
+		material.Set(kind, a_pass->geometry, a_technique,
+			data ? REX::W32::AsReal(data->vertexBuffer) : nullptr,
+			data ? REX::W32::AsReal(data->indexBuffer) : nullptr);
 	}
 	if (LabDepth::Counting()) {
 		using M = LabDepth::Material;

@@ -3,6 +3,11 @@
 #include "DrawSurvey.h"
 #include "LabShadow.h"
 #include "LabDepth.h"
+#include "LabIndirect.h"
+#include "LabGpuReplay.h"
+#include "Deferred.h"
+#include "LabInstances.h"
+#include "LabTransforms.h"
 #include "Features/TerrainBlending.h"
 #include "LodBatches.h"
 
@@ -260,6 +265,8 @@ namespace LightingExtensions
 			if (OfflineBatches::diagnostics.load(std::memory_order_relaxed))
 				OfflineBatches::CountLightingPass(pass->geometry);
 			func(shader, pass, renderFlags);
+			if (DrawSurvey::lightingTrial)
+				DrawSurvey::AfterLighting(pass, renderFlags);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -514,9 +521,13 @@ struct IDXGISwapChain_Present
 	{
 		// Nsight Perf passes span one frame's rendering: ended before the overlay and Present, begun after.
 		NvPerf::OnPresentBegin();
+		LabTransforms::EndFrame();
+		LabInstances::EndFrame();
 		DrawSurvey::EndFrame();
 		LabShadow::EndFrame();
 		LabDepth::EndFrame();
+		Deferred::DiscardLabPrepass();
+		LabGpuReplay::OnPresent();
 
 		HRESULT retval = globals::features::hdrDisplay.HandleSwapChainPresent(
 			This,
@@ -533,8 +544,11 @@ struct IDXGISwapChain_Present
 		LodBatches::QueueUpdate();
 
 		NvPerf::OnPresentEnd();
-		DrawSurvey::BeginFrame();
+		LabIndirect::BeginFrame();
+		LabInstances::BeginFrame(globals::d3d::context);
+		LabTransforms::BeginFrame(!globals::state->IsMainOrLoadingMenuOpen());
 		LabShadow::BeginFrame(globals::d3d::context);
+		DrawSurvey::BeginFrame();
 		LabDepth::BeginFrame(globals::d3d::context);
 		if (LabDepth::OcclusionBusy())
 			LabDepth::BeginOcclusionFrame(globals::d3d::context,
@@ -1304,6 +1318,7 @@ namespace Hooks
 		}
 
 		stl::write_thunk_call<BSLightingShader_SetupGeometry_GeometrySetupConstantPointLights>(REL::RelocationID(100565, 107300).address() + Util::VersionedRelocation::Select(0x523, 0xB0E, 0xB30));
+		LabTransforms::Install();
 	}
 
 	void InstallEarlyHooks()
