@@ -661,6 +661,11 @@ namespace LabGpuReplay
 			std::scoped_lock lock(mutex);
 			if (!request || request->prepass != prepass)
 				return;
+			// A DevBench request can arrive after this frame's RenderDepth.
+			// Do not start a new window halfway through a frame. Once started,
+			// every missing witness is still reported. Present bounds the wait.
+			if (prepass && !input.viewportCount)
+				return;
 			active.emplace();
 			active->request = std::move(*request);
 			request.reset();

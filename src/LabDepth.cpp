@@ -1,4 +1,5 @@
 #include "LabDepth.h"
+#include "LabGpuReplay.h"
 
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -67,6 +68,8 @@ namespace LabDepth
 		DepthOcclusion::Probe occlusionProbe;
 		ID3D11DeviceContext* occlusionContext{};
 		thread_local bool occlusionDepthActive{};
+		thread_local ID3D11DepthStencilView* expectedPrepassDepth{};
+		thread_local std::optional<D3D11_VIEWPORT> prepassViewport;
 		thread_local DepthOcclusion::Dispatch occlusionDispatch;
 
 		void PublishOcclusion(DepthOcclusion::Report result, uint32_t measuredFrames)
@@ -298,13 +301,37 @@ namespace LabDepth
 		}
 	}
 
-	bool InOcclusionDepth() noexcept
+	bool InOcclusionDepth(ID3D11DeviceContext* drawContext) noexcept
 	{
+		// The rasterizer may already be drawing a cubemap when RenderWorld starts.
+		// Snapshot an indexed draw inside RenderDepth on the actual main DSV.
+		if (drawContext && expectedPrepassDepth && !prepassViewport &&
+		    drawContext->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+			ComPtr<ID3D11DepthStencilView> bound;
+			drawContext->OMGetRenderTargets(0, nullptr, bound.GetAddressOf());
+			if (bound.Get() == expectedPrepassDepth) {
+				D3D11_VIEWPORT vp{};
+				UINT count = 1;
+				drawContext->RSGetViewports(&count, &vp);
+				if (count == 1)
+					prepassViewport = vp;
+			}
+		}
 		return occlusionDepthActive;
+	}
+
+	std::optional<D3D11_VIEWPORT> TakePrepassViewport() noexcept
+	{
+		return std::exchange(prepassViewport, std::nullopt);
 	}
 
 	OcclusionDepth::OcclusionDepth(ID3D11DepthStencilView* depth)
 	{
+		if (depth && !expectedPrepassDepth && LabGpuReplay::PrepassRequested()) {
+			prepassViewport.reset();
+			expectedPrepassDepth = depth;
+			sampling = true;
+		}
 		if (!depth || occlusionDepthActive || occlusionPhase.load() != Phase::Recording)
 			return;
 		opened = occlusionProbe.BeginDepth(depth);
@@ -313,6 +340,8 @@ namespace LabDepth
 
 	OcclusionDepth::~OcclusionDepth()
 	{
+		if (sampling)
+			expectedPrepassDepth = nullptr;
 		if (opened) {
 			occlusionProbe.EndDepth();
 			occlusionDepthActive = false;

@@ -1,5 +1,6 @@
 #include "Deferred.h"
 #include "LabCulling.h"
+#include "LabDepth.h"
 #include "LabDepthSource.h"
 #include "LabGpuReplay.h"
 #include "LabIndirect.h"
@@ -323,11 +324,15 @@ namespace
 	{
 		LabDepth::PrepassSource source;
 		std::array<float, 19> camera{};
+		std::optional<D3D11_VIEWPORT> viewport;
 		const char* status = "missing RenderDepth publication";
 		bool published{};
 	};
 
 	PrepassWitness witness;
+	// The first opaque batch can contain no LOD at all. The main opaque
+	// interval ends before blended decals, not at the first batch return.
+	thread_local std::optional<LabIndirect::OpaqueScope> labOpaque;
 
 	LabDepthPolicy::ViewStamp DepthStamp()
 	{
@@ -375,12 +380,18 @@ namespace
 		input.textureWidth = desc.Width;
 		input.textureHeight = desc.Height;
 		UINT viewportCount = 0;
-		context->RSGetViewports(&viewportCount, nullptr);
+		if (prepass)
+			viewportCount = witness.viewport ? 1u : 0u;
+		else
+			context->RSGetViewports(&viewportCount, nullptr);
 		input.viewportCount = viewportCount;
 
 		D3D11_VIEWPORT viewport{};
 		if (viewportCount == 1) {
-			context->RSGetViewports(&viewportCount, &viewport);
+			if (prepass)
+				viewport = *witness.viewport;
+			else
+				context->RSGetViewports(&viewportCount, &viewport);
 			input.x = viewport.TopLeftX;
 			input.y = viewport.TopLeftY;
 			input.width = viewport.Width;
@@ -428,6 +439,7 @@ namespace
 
 void Deferred::DiscardLabPrepass()
 {
+	witness.viewport.reset();
 	if (witness.published) {
 		witness.source.Clear();
 		witness.published = false;
@@ -438,6 +450,7 @@ void Deferred::DiscardLabPrepass()
 void Deferred::PublishLabPrepass()
 {
 	DiscardLabPrepass();
+	witness.viewport = LabDepth::TakePrepassViewport();
 	auto& targets = globals::game::renderer->GetDepthStencilData().depthStencils;
 	auto& depth = targets[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
 	auto& copy = targets[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY];
@@ -942,11 +955,13 @@ void Deferred::Hooks::Main_RenderShadowMaps::thunk()
 
 void Deferred::Hooks::Main_RenderWorld::thunk(bool a1)
 {
+	labOpaque.reset();
 	auto* const state = globals::state;
 	state->permutationData.ExtraShaderDescriptor |= static_cast<uint32_t>(State::ExtraShaderDescriptors::InWorld);
 	state->inWorld = true;
 	func(a1);
 
+	labOpaque.reset();
 	state->inWorld = false;
 	state->permutationData.ExtraShaderDescriptor &= ~static_cast<uint32_t>(State::ExtraShaderDescriptors::InWorld);
 };
@@ -960,11 +975,8 @@ void Deferred::Hooks::Main_RenderWorld_Start::thunk(RE::BSBatchRenderer* This, u
 			RunLabReplay(true);
 			Deferred::DiscardLabPrepass();
 		}
-		if (LabIndirect::Active()) {
-			const LabIndirect::OpaqueScope opaque(globals::d3d::context);
-			func(This, StartRange, EndRanges, RenderFlags, GeometryGroup);
-			return;
-		}
+		if (LabIndirect::Active() && !labOpaque)
+			labOpaque.emplace(globals::d3d::context);
 	}
 
 	func(This, StartRange, EndRanges, RenderFlags, GeometryGroup);  // RenderBatches
@@ -972,6 +984,7 @@ void Deferred::Hooks::Main_RenderWorld_Start::thunk(RE::BSBatchRenderer* This, u
 
 void Deferred::Hooks::Main_RenderWorld_BlendedDecals::thunk(RE::BSShaderAccumulator* This, uint32_t RenderFlags)
 {
+	labOpaque.reset();
 	auto deferred = globals::deferred;
 
 	if (globals::shaderCache->IsEnabled() && globals::state->inWorld) {

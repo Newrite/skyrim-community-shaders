@@ -62,6 +62,8 @@ namespace LabIndirect
 			Triangles,
 			ArgumentUpdates,
 			DeviceFailures,
+			LightingVisits,
+			NamedWrongShader,
 			Size
 		};
 
@@ -69,7 +71,7 @@ namespace LabIndirect
 			"frames", "confirmed", "invalidConfirmation", "ambiguous", "scope", "scopeBeforeConfirmation", "scopeDuplicate", "scopeMissingTarget", "lateConfirmation",
 			"tagSeen", "tagUnconfirmed", "tagUnsupported", "tagged", "cancelledTag",
 			"drawRangeRejected", "drawBindingRejected", "drawTargetRejected", "drawStale", "eligible",
-			"indirect", "triangles", "argumentUpdates", "deviceFailures"
+			"indirect", "triangles", "argumentUpdates", "deviceFailures", "lightingVisits", "namedWrongShader"
 		};
 		static_assert(names.size() == static_cast<size_t>(Count::Size));
 
@@ -370,13 +372,17 @@ namespace LabIndirect
 	void TagLighting(const RE::BSRenderPass* pass) noexcept
 	{
 		tag = {};
-		if (!MayTag() || !pass || !pass->geometry || !pass->shader ||
-			pass->shader->shaderType.get() != RE::BSShader::Type::Lighting)
+		if (!MayTag() || !pass || !pass->geometry || !pass->shader)
 			return;
+		Inc(Count::LightingVisits);
 		auto* geometry = pass->geometry;
 		const auto* name = geometry->name.c_str();
 		if (!name || !std::string_view(name).starts_with("cslod_"))
 			return;
+		if (pass->shader->shaderType.get() != RE::BSShader::Type::Lighting) {
+			Inc(Count::NamedWrongShader);
+			return;
+		}
 		Inc(Count::TagSeen);
 
 		Packet candidate;
@@ -398,7 +404,7 @@ namespace LabIndirect
 		const auto stride = static_cast<uint32_t>(desc & 15u) * 4;
 		const auto* alpha = data.alphaProperty.get();
 		if (!shape || !renderer || !renderer->vertexBuffer || !renderer->indexBuffer ||
-			(alpha && (alpha->GetAlphaBlending() || alpha->GetAlphaTesting())) ||
+			(alpha && alpha->GetAlphaBlending()) ||
 			data.skinInstance || property != pass->shaderProperty || !property || !property->material ||
 			property->material->GetType() != RE::BSShaderMaterial::Type::kLighting ||
 			(desc != 0x3B00007650408ull && desc != 0x1B00000650407ull) ||

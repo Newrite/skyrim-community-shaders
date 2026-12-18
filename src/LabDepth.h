@@ -98,7 +98,8 @@ namespace LabDepth
 	bool OcclusionBusy() noexcept;
 	std::shared_ptr<const OcclusionResult> ReadOcclusion();
 	void BeginOcclusionFrame(ID3D11DeviceContext* context, bool drawHookAvailable);
-	bool InOcclusionDepth() noexcept;
+	bool InOcclusionDepth(ID3D11DeviceContext* drawContext = nullptr) noexcept;
+	std::optional<D3D11_VIEWPORT> TakePrepassViewport() noexcept;
 	DepthOcclusion::Probe::Draw OcclusionDraw(ID3D11DeviceContext* context, uint32_t indexCount);
 
 	class OcclusionDepth
@@ -111,6 +112,7 @@ namespace LabDepth
 
 	private:
 		bool opened{};
+		bool sampling{};
 	};
 
 	class OcclusionMaterial
