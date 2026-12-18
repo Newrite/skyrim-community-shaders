@@ -1,6 +1,7 @@
 #include "WaterReflectionCubemapFix.h"
 
 #include "Globals.h"
+#include "LabWaterCadence.h"
 #include "State.h"
 #include <nlohmann/json.hpp>
 #include <bit>
@@ -23,10 +24,12 @@ namespace
 		std::array<uint32_t, 6> ageBase{}, updates{}, requests{};
 		std::array<uint32_t, 64> masks{};
 		uint32_t valid{}, maxAge{}, frameMask{}, deferred{}, hold{};
+		LabWater::Cadence adaptive;
 	};
 	CubemapTrial trial{};
 	std::mutex trialMutex;
 	std::atomic<bool> trialActive{};
+	std::atomic<uint64_t> clearEpoch{};
 	bool Running()
 	{
 		if (!trialActive.load(std::memory_order_relaxed))
@@ -35,6 +38,93 @@ namespace
 			return true;
 		trialActive.store(false, std::memory_order_relaxed);
 		return false;
+	}
+
+	LabWater::View CaptureView(RE::NiAVObject* camera, const RE::PlayerCharacter* player,
+		const RE::TESWorldSpace* world, bool exterior)
+	{
+		LabWater::View view{};
+		view.menu = globals::state->IsMainOrLoadingMenuOpen() || globals::state->isMapMenuOpen ||
+		            globals::state->IsPausedOrMenuOpen(globals::game::ui);
+		auto* sky = globals::game::sky;
+		auto* renderer = globals::game::renderer;
+		auto* cell = player ? player->GetParentCell() : nullptr;
+		if (!cell || !world || !sky || !renderer || !sky->sun || !sky->sun->root || !sky->root ||
+			sky->mode.get() != RE::Sky::Mode::kFull || !sky->currentWeather)
+			return view;
+
+		view.scene = { camera, cell, world };
+		view.exterior = exterior;
+		view.weather = { sky->currentWeather, sky->lastWeather };
+		view.clearEpoch = clearEpoch.load(std::memory_order_relaxed);
+		auto& cube = renderer->GetRendererData().cubemapRenderTargets[RE::RENDER_TARGETS_CUBEMAP::kREFLECTIONS];
+		view.targets[0] = cube.texture;
+		view.targets[1] = cube.SRV;
+		for (std::size_t i = 0; i < std::size(cube.cubeSideRTV); ++i)
+			view.targets[2 + i] = cube.cubeSideRTV[i];
+
+		const auto position = camera->world.translate;
+		view.position = { position.x, position.y, position.z };
+		const auto sun = sky->sun->root->world.translate - sky->root->world.translate;
+		const float length = sun.Length();
+		if (!std::isfinite(length) || length < 1.f)
+			return view;
+		view.light[0] = sun.x / length;
+		view.light[1] = sun.y / length;
+		view.light[2] = sun.z / length;
+		std::size_t index = 3;
+		for (const auto& axis : sky->directionalAmbientColors) {
+			for (const auto& color : axis) {
+				view.light[index++] = color.red;
+				view.light[index++] = color.green;
+				view.light[index++] = color.blue;
+			}
+		}
+		view.weatherPct = sky->currentWeatherPct;
+		view.gameHour = sky->currentGameHour;
+		view.flash = sky->flash;
+		const auto finite = [](float x) { return std::isfinite(x); };
+		view.valid = std::all_of(view.position.begin(), view.position.end(), finite) &&
+		             std::all_of(view.light.begin(), view.light.end(), finite) &&
+		             finite(view.weatherPct) && finite(view.gameHour) && finite(view.flash) &&
+		             std::abs(view.flash) < 0.02f &&
+		             std::all_of(view.targets.begin(), view.targets.end(), [](const void* target) { return target != nullptr; });
+		return view;
+	}
+
+	int ChooseAdaptiveFaces(RE::NiAVObject* camera, RE::PlayerCharacter* player,
+		RE::TESWorldSpace* world, bool exterior, uint32_t frame, uint32_t mask)
+	{
+		auto& t = trial;
+		const auto view = CaptureView(camera, player, world, exterior);
+		const double now = std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count();
+		const auto before = t.adaptive.resetCount;
+		const auto predicted = t.adaptive.Select(view, frame, now, mask);
+		const auto output = t.mode == 4 ? mask : predicted;
+		if (t.adaptive.resetCount != before)
+			t.valid = 0;
+		t.resets = t.adaptive.resetCount;
+		const auto count = std::popcount(mask);
+		++t.calls;
+		t.forced += exterior;
+		t.two += count == 2;
+		t.requested += count;
+		++t.masks[mask];
+		t.reduced += output != mask;
+		t.adaptive.appliedSkippedFaces += std::popcount(mask & ~output);
+		for (uint32_t i = 0; i < 6; ++i) {
+			const auto bit = 1u << i;
+			t.requests[i] += (mask & bit) != 0;
+			if (output & bit) {
+				if (t.valid & bit)
+					t.maxAge = (std::max)(t.maxAge, frame - t.ageBase[i]);
+				++t.updates[i];
+				t.ageBase[i] = frame;
+			}
+		}
+		t.valid |= output;
+		t.kept += std::popcount(output);
+		return static_cast<int>(output);
 	}
 
 	int ChooseFaces(RE::NiAVObject* camera, int faces)
@@ -49,6 +139,8 @@ namespace
 		auto* player = RE::PlayerCharacter::GetSingleton();
 		auto* world = player ? player->GetWorldspace() : nullptr;
 		const bool exterior = WaterReflectionCubemapFix::IsForcedExteriorPass();
+		if (t.mode >= 3)
+			return ChooseAdaptiveFaces(camera, player, world, exterior, frame, mask);
 		const bool cut = t.camera != camera || !world || world != t.world || frame - t.lastFrame > 2 ||
 		                 (position - t.position).Length() > 32.f || !std::isfinite(position.Length()) ||
 		                 globals::state->IsMainOrLoadingMenuOpen() || globals::state->isMapMenuOpen;
@@ -163,6 +255,7 @@ void WaterReflectionCubemapFix::ResetCubemapOnSceneChange()
 	previousInteriorCell = interiorCell;
 	previousWorldSpace = worldSpace;
 	initialized = true;
+	clearEpoch.fetch_add(1, std::memory_order_relaxed);
 }
 
 void WaterReflectionCubemapFix::RenderExteriorCubemap()
@@ -235,8 +328,8 @@ nlohmann::json WaterReflectionCubemapFix::LabControl(const nlohmann::json& args)
 	const auto action = args.value("action", "status");
 	if (action == "start") {
 		const auto mode = args.value("mode", 0), ms = args.value("milliseconds", 8000);
-		if (Running() || mode < 0 || mode > 2 || ms < 100 || ms > 15000 || REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97)
-			return { { "error", "Expected idle SE 1.5.97, mode 0..2, 100..15000 milliseconds" } };
+		if (Running() || mode < 0 || mode > 4 || ms < 100 || ms > 15000 || REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97)
+			return { { "error", "Expected idle SE 1.5.97, mode 0..4, 100..15000 milliseconds" } };
 		trial = {};
 		trial.mode = mode;
 		trial.deadline = Clock::now() + std::chrono::milliseconds(ms);
@@ -247,7 +340,23 @@ nlohmann::json WaterReflectionCubemapFix::LabControl(const nlohmann::json& args)
 		return { { "error", "Expected start, status or stop" } };
 	}
 	const auto& t = trial;
-	return { { "active", Running() }, { "mode", t.mode }, { "calls", t.calls }, { "forced", t.forced },
+	nlohmann::json result{ { "active", Running() }, { "mode", t.mode }, { "calls", t.calls }, { "forced", t.forced },
 		{ "two", t.two }, { "requested", t.requested }, { "kept", t.kept }, { "reduced", t.reduced },
 		{ "resets", t.resets }, { "requests", t.requests }, { "updates", t.updates }, { "masks", t.masks }, { "maxAge", t.maxAge } };
+	if (t.mode >= 3) {
+		const auto& a = t.adaptive;
+		constexpr std::array resetNames{ "scene", "target", "weather", "lighting", "motion", "gap", "menu" };
+		constexpr std::array keepNames{ "startup", "untracked", "invalid", "stale", "deferred", "coverage", "motion", "lighting" };
+		nlohmann::json resetReasons = nlohmann::json::object(), keepReasons = nlohmann::json::object();
+		for (std::size_t i = 0; i < resetNames.size(); ++i)
+			resetReasons[resetNames[i]] = a.resets[i];
+		for (std::size_t i = 0; i < keepNames.size(); ++i)
+			keepReasons[keepNames[i]] = a.keeps[i];
+		result["adaptive"] = { { "shadow", t.mode == 4 }, { "skippedFaces", a.skippedFaces },
+			{ "servicedFaces", a.servicedFaces }, { "appliedSkippedFaces", a.appliedSkippedFaces },
+			{ "maxSkippedAgeMs", a.maxSkippedAgeMs }, { "maxWindowMs", a.maxWindowMs },
+			{ "maxPaybackAgeMs", a.maxPaybackAgeMs }, { "latePaybacks", a.latePaybacks },
+			{ "resetReasons", std::move(resetReasons) }, { "keepReasons", std::move(keepReasons) } };
+	}
+	return result;
 }
