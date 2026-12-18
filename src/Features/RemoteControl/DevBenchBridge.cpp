@@ -1029,7 +1029,7 @@ namespace DevBenchBridge
 		dvb->RegisterTool("communityshaders.batches", batchesDesc, &BatchToolHandler, nullptr);
 
 		static constexpr const char* surveyDesc =
-			R"({"description":"Opt-in D3D11 frame survey. Capture 1 to 600 frames, or a single detail frame. Poll status until busy is false. Export a completed detail id into the SKSE log directory.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status","export"]},"frames":{"type":"integer"},"detail":{"type":"boolean"},"id":{"type":"integer"}},"required":["action"]}})";
+			R"({"description":"Opt-in D3D11 frame survey. Capture 1 to 600 frames, or a single detail frame. Poll status until busy is false. Export a completed detail id into the SKSE log directory. Optional lodProbe for up to 240 non-detail frames. 1 counts BTO draws. 2-5 visibly omit far BTO grass, unnamed-parent BTO, all matched BTO or all BTO grass respectively.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status","export"]},"frames":{"type":"integer"},"detail":{"type":"boolean"},"id":{"type":"integer"},"lodProbe":{"type":"integer","minimum":0,"maximum":5}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.survey", surveyDesc, &SurveyToolHandler, nullptr);
 
 		static constexpr const char* waterDesc =

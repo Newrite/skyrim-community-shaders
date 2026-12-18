@@ -3,6 +3,7 @@
 #include "Globals.h"
 #include "State.h"
 
+#include <chrono>
 #include <fstream>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -34,7 +35,9 @@ namespace DrawSurvey
 			uint32_t owner{}, base{}, type{}, vertices{}, triangles{}, pass{}, lights{};
 			uint64_t flags{};
 			bool skin{}, alpha{};
-			std::string name, model;
+			std::string name, model, layer;
+			RE::NiPoint3 origin{};
+			float scale{};
 			RE::NiPoint3 position{};
 			float radius{};
 		};
@@ -51,6 +54,11 @@ namespace DrawSurvey
 			uint32_t target{}, elapsed{}, age{};
 			std::array<uint64_t, 9> counts{};
 			bool details{}, clipped{};
+			// Optional, finite diagnostic only. 1 runs the same checks without omitting draws.
+			int probe{};
+			uint64_t matched{}, omitted{}, omittedTriangles{}, cards{}, cards16{}, matchedTriangles{};
+			std::chrono::steady_clock::time_point start{};
+			double elapsedMs{};
 			TagInfo tag;
 			Json rows = Json::array();
 			std::unordered_map<const void*, uint32_t> ids;
@@ -139,6 +147,7 @@ namespace DrawSurvey
 				row["tag"] = { { "name", t.name }, { "model", t.model }, { "ref", t.owner }, { "base", t.base },
 					{ "type", t.type }, { "flags", t.flags }, { "skin", t.skin }, { "alpha", t.alpha },
 					{ "pass", t.pass }, { "lights", t.lights }, { "vertices", t.vertices }, { "triangles", t.triangles },
+					{ "layer", t.layer }, { "scale", t.scale }, { "origin", { t.origin.x, t.origin.y, t.origin.z } },
 					{ "pos", { t.position.x, t.position.y, t.position.z } }, { "radius", t.radius } };
 			}
 			cap.tag.vb = nullptr;
@@ -162,11 +171,45 @@ namespace DrawSurvey
 				Detail(ctx, kind, n, instances, start, base);
 		}
 
+		bool ProbeBlock(Context* ctx, UINT n, UINT first, INT base)
+		{
+			const auto& t = cap.tag;
+			const auto* vb = std::exchange(cap.tag.vb, nullptr);
+			if (!vb || !t.ib || base != 0 || !n || n % 3 || first % 3 || uint64_t(first) + n > 3ull * t.triangles ||
+				(t.scale != 4.f && t.scale != 8.f && t.scale != 16.f))
+				return false;
+			Com<ID3D11Buffer> actualVB, actualIB;
+			UINT stride{}, vo{}, io{};
+			DXGI_FORMAT format{};
+			ctx->IAGetVertexBuffers(0, 1, actualVB.put(), &stride, &vo);
+			ctx->IAGetIndexBuffer(actualIB.put(), &format, &io);
+			if (actualVB.get() != vb || actualIB.get() != t.ib || vo || io ||
+				(stride != 28 && stride != 32) || format != DXGI_FORMAT_R16_UINT)
+				return false;
+			const bool grass = t.layer.starts_with("AL:grass:") || t.layer.starts_with("PL:grass:");
+			// A runtime alpha property also exists on shapes without one in the BTO.
+			const bool unlayered = t.layer.empty();
+			++cap.matched;
+			cap.matchedTriangles += n / 3;
+			cap.cards += grass;
+			cap.cards16 += grass && t.scale == 16.f;
+			const bool omit = (cap.probe == 2 && grass && t.scale == 16.f) || (cap.probe == 3 && unlayered) ||
+			                  cap.probe == 4 || (cap.probe == 5 && grass);
+			if (omit) {
+				++cap.omitted;
+				cap.omittedTriangles += n / 3;
+			}
+			return omit;
+		}
+
 		struct Indexed
 		{
 			static void WINAPI thunk(Context* ctx, UINT n, UINT first, INT base)
 			{
 				Record(ctx, 0, n, 1, first, base);
+				if (phase.load(std::memory_order_relaxed) == Phase::Drawing && ctx == immediate &&
+					cap.probe && ProbeBlock(ctx, n, first, base))
+					return;
 				func(ctx, n, first, base);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
@@ -259,6 +302,9 @@ namespace DrawSurvey
 			return {
 				{ "id", sequence }, { "frames", cap.elapsed }, { "detail", cap.details }, { "clipped", cap.clipped },
 				{ "calls", cap.counts }, { "grassRuns", cap.grass.size() },
+				{ "probe", cap.probe }, { "ms", cap.elapsedMs }, { "matched", cap.matched },
+				{ "matchedTriangles", cap.matchedTriangles }, { "omitted", cap.omitted },
+				{ "omittedTriangles", cap.omittedTriangles }, { "cards", cap.cards }, { "cards16", cap.cards16 },
 				{ "iaVertices", s.IAVertices }, { "iaPrimitives", s.IAPrimitives }, { "vs", s.VSInvocations },
 				{ "ps", s.PSInvocations }, { "cs", s.CSInvocations }, { "preClip", s.CInvocations }, { "postClip", s.CPrimitives }
 			};
@@ -293,9 +339,14 @@ namespace DrawSurvey
 
 	void Tag(RE::BSRenderPass* pass)
 	{
+		cap.tag.vb = nullptr;
 		if (!pass || !pass->geometry)
 			return;
 		auto* geom = pass->geometry;
+		const std::string_view name = geom->name.c_str();
+		const bool block = name == "obj" || name == "objSnow" || name == "objSnowHD";
+		if (cap.probe && !block)
+			return;
 		auto& g = geom->GetGeometryRuntimeData();
 		auto* data = g.rendererData;
 		if (!data || !data->vertexBuffer || !data->indexBuffer)
@@ -303,7 +354,13 @@ namespace DrawSurvey
 		TagInfo t;
 		t.vb = data->vertexBuffer;
 		t.ib = data->indexBuffer;
-		t.name = geom->name.c_str();
+		t.name = name;
+		if (block) {
+			t.scale = geom->world.scale;
+			t.origin = geom->world.translate;
+			if (geom->parent)
+				t.layer = geom->parent->name.c_str();
+		}
 		t.position = geom->worldBound.center;
 		t.radius = geom->worldBound.radius;
 		t.skin = bool(g.skinInstance);
@@ -314,6 +371,11 @@ namespace DrawSurvey
 		if (auto* shape = geom->AsTriShape()) {
 			t.vertices = shape->GetTrishapeRuntimeData().vertexCount;
 			t.triangles = shape->GetTrishapeRuntimeData().triangleCount;
+		}
+		if (cap.probe) {
+			if (!t.skin && !geom->GetUserData())
+				cap.tag = std::move(t);
+			return;
 		}
 		if (auto* ref = geom->GetUserData()) {
 			t.owner = ref->GetFormID();
@@ -331,6 +393,8 @@ namespace DrawSurvey
 
 	void Grass(ID3D11Buffer* args, uint32_t offset, uint32_t tier, const char* texture)
 	{
+		if (!cap.details)
+			return;
 		if (cap.arguments.get() != args) {
 			EndGrass();
 			cap.arguments.copy_from(args);
@@ -364,8 +428,10 @@ namespace DrawSurvey
 	{
 		const auto p = phase.load();
 		if (p == Phase::Drawing) {
+			cap.tag.vb = nullptr;
 			if (++cap.elapsed < cap.target)
 				return;
+			cap.elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap.start).count();
 			EndGrass();
 			detailed.store(false);
 			immediate->End(cap.pipeline.get());
@@ -405,7 +471,8 @@ namespace DrawSurvey
 			return;
 		}
 		immediate->Begin(cap.pipeline.get());
-		detailed.store(cap.details);
+		cap.start = std::chrono::steady_clock::now();
+		detailed.store(cap.details || cap.probe != 0);
 		phase.store(Phase::Drawing);
 	}
 
@@ -421,11 +488,15 @@ namespace DrawSurvey
 		if (action == "capture") {
 			const auto n = args.value("frames", 1);
 			const bool detail = args.value("detail", false);
+			const auto probe = args.value("lodProbe", 0);
+			if (probe < 0 || probe > 5 || (probe && (detail || n > 240)))
+				return { { "error", "Expected LOD probe 1..5, up to 240 non-detail frames" } };
 			if (n < 1 || n > 600 || (detail && n != 1))
 				return { { "error", "Expected 1..600 frames or one detail frame" } };
 			cap = Capture{};
 			cap.target = n;
 			cap.details = detail;
+			cap.probe = probe;
 			++sequence;
 			phase.store(Phase::Queued);
 			return { { "id", sequence }, { "queued", true } };
