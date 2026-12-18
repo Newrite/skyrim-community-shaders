@@ -1,4 +1,5 @@
 #include "LabCulling.h"
+#include "LabSpatial.h"
 
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
@@ -239,7 +240,7 @@ namespace LabCulling
 				for (auto* object : cbs) if (object) object->Release();
 				for (auto* object : srvs) if (object) object->Release();
 				for (auto* object : uavs) if (object) object->Release();
-				for (UINT i = 0; i < classCount; ++i) classes[i]->Release();
+				for (UINT i = 0; i < classCount; ++i) if (classes[i]) classes[i]->Release();
 			}
 
 			ID3D11DeviceContext* context;
@@ -333,18 +334,21 @@ namespace LabCulling
 		return false;
 	}
 
-	HRESULT Culling::Initialize(ID3D11Device* device, const wchar_t* shaderPath)
+	HRESULT Culling::Initialize(ID3D11Device* device, const wchar_t* shaderPath, Layout layout, const wchar_t* spatialShaderPath)
 	{
 		if (!device || !shaderPath)
 			return E_INVALIDARG;
 		if (device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0)
 			return E_NOTIMPL;
 
+		if (layout > Layout::Spatial || (layout == Layout::Spatial && !spatialShaderPath))
+			return E_INVALIDARG;
 		Culling replacement;
+		replacement.layout_ = layout;
 		replacement.device_ = device;
-		const auto compile = [&](const char* entry, ID3D11ComputeShader** out) {
+		const auto compile = [&](const char* entry, ID3D11ComputeShader** out, const wchar_t* source = nullptr) {
 			ComPtr<ID3DBlob> code, messages;
-			HRESULT result = D3DCompileFromFile(shaderPath, nullptr, nullptr, entry, "cs_5_0",
+			HRESULT result = D3DCompileFromFile(source ? source : shaderPath, nullptr, nullptr, entry, "cs_5_0",
 				D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS,
 				0, &code, &messages);
 			if (messages)
@@ -363,7 +367,8 @@ namespace LabCulling
 		if (FAILED(result)) return result;
 		result = compile("ResetDraws", &replacement.reset_);
 		if (FAILED(result)) return result;
-		result = compile("CullGroups", &replacement.groups_);
+		result = layout == Layout::Spatial ? compile("CullRegions", &replacement.groups_, spatialShaderPath) :
+			compile("CullGroups", &replacement.groups_);
 		if (FAILED(result)) return result;
 		result = compile("CullInstances", &replacement.instances_);
 		if (FAILED(result)) return result;
@@ -378,6 +383,7 @@ namespace LabCulling
 
 	HRESULT Culling::Upload(std::span<const Group> groups, std::span<const Instance> instances, std::span<const Draw> draws)
 	{
+		epoch_ = pass_ = 0;
 		if (!device_)
 			return E_UNEXPECTED;
 		if (groups.empty() || instances.empty() || draws.empty() ||
@@ -417,19 +423,54 @@ namespace LabCulling
 		const auto gc = static_cast<UINT>(groups.size());
 		const auto ic = static_cast<UINT>(instances.size());
 		const auto dc = static_cast<UINT>(draws.size());
-		HRESULT result = Structured(device_.Get(), "Groups", gc, sizeof(Group), groups.data(), &group);
+		const bool spatial = layout_ == Layout::Spatial;
+		LabSpatial::Tree tree;
+		std::vector<Instance> remapped;
+		if (spatial) {
+			std::vector<LabSpatial::Box> boxes(instances.size());
+			for (size_t i = 0; i < instances.size(); ++i) {
+				std::copy_n(instances[i].bounds.min, 3, boxes[i].lower.begin());
+				std::copy_n(instances[i].bounds.max, 3, boxes[i].upper.begin());
+			}
+			tree = LabSpatial::Build(boxes);
+			if (!tree.roots || tree.slots.size() != instances.size() || tree.nodes.size() > MaxRecords)
+				return E_INVALIDARG;
+			remapped.assign(instances.begin(), instances.end());
+			for (size_t i = 0; i < instances.size(); ++i)
+				remapped[i].group = tree.slots[i];
+			instances = remapped;
+		}
+		HRESULT result = spatial ?
+			Structured(device_.Get(), "Spatial nodes", static_cast<UINT>(tree.nodes.size()), sizeof(LabSpatial::Node), tree.nodes.data(), &group) :
+			Structured(device_.Get(), "Groups", gc, sizeof(Group), groups.data(), &group);
 		if (FAILED(result)) return result;
 		result = Structured(device_.Get(), "Instances", ic, sizeof(Instance), instances.data(), &instance);
 		if (FAILED(result)) return result;
 		result = Structured(device_.Get(), "Draws", dc, sizeof(Draw), draws.data(), &draw);
 		if (FAILED(result)) return result;
-		result = Structured(device_.Get(), "Group visibility", gc, sizeof(UINT), nullptr, &groupResult, &groupUav);
+		result = Structured(device_.Get(), "Group visibility", spatial ? ic : gc, sizeof(UINT), nullptr, &groupResult, &groupUav);
 		if (FAILED(result)) return result;
 		result = Structured(device_.Get(), "Visible indices", visibleCount, sizeof(UINT), nullptr, &visible, &visibleUav);
 		if (FAILED(result)) return result;
-		result = Buffer(device_.Get(), "Indirect arguments", dc, ArgsSize, D3D11_BIND_UNORDERED_ACCESS,
+		bool single = draws.size() == instances.size();
+		for (size_t i = 0; single && i < instances.size(); ++i)
+			single = instances[i].draw == i && draws[i].visibleCapacity == 1;
+		const UINT bindings = single ? D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE : D3D11_BIND_UNORDERED_ACCESS;
+		result = Buffer(device_.Get(), "Indirect arguments", dc, ArgsSize, bindings,
 			D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS | D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, nullptr, &args);
 		if (FAILED(result)) return result;
+
+		ComPtr<ID3D11ShaderResourceView> memberSRV;
+		if (single) {
+			D3D11_SHADER_RESOURCE_VIEW_DESC raw{};
+			raw.Format = DXGI_FORMAT_R32_TYPELESS;
+			raw.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+			raw.BufferEx.NumElements = dc * (ArgsSize / 4);
+			raw.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+			result = device_->CreateShaderResourceView(args.Get(), &raw, &memberSRV);
+			if (FAILED(result)) return result;
+			Name(memberSRV.Get(), "Member visibility arguments");
+		}
 
 		D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
 		view.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -440,7 +481,8 @@ namespace LabCulling
 		if (FAILED(result)) return result;
 		Name(argsUav.Get(), "Indirect arguments UAV");
 
-		groupCount_ = gc;
+		groupCount_ = spatial ? tree.roots : gc;
+		spatialRecords_ = static_cast<uint32_t>(tree.nodes.size());
 		instanceCount_ = ic;
 		drawCount_ = dc;
 		groupSRV_ = std::move(group);
@@ -451,6 +493,7 @@ namespace LabCulling
 		groupsUAV_ = std::move(groupUav);
 		visibleUAV_ = std::move(visibleUav);
 		args_ = std::move(args);
+		memberSRV_ = std::move(memberSRV);
 		argsUAV_ = std::move(argsUav);
 		return S_OK;
 	}
@@ -503,8 +546,10 @@ namespace LabCulling
 		return S_OK;
 	}
 
-	HRESULT Culling::Execute(ID3D11DeviceContext* context, const Frame& frame, ID3D11ShaderResourceView* depth)
+	HRESULT Culling::Execute(ID3D11DeviceContext* context, const Frame& frame, ID3D11ShaderResourceView* depth,
+		uint64_t epoch, uint64_t pass)
 	{
+		epoch_ = pass_ = 0;
 		if (!device_ || !args_)
 			return E_UNEXPECTED;
 		if (!context || !frame.width || !frame.height ||
@@ -596,9 +641,14 @@ namespace LabCulling
 		context->CSSetUnorderedAccessViews(0, 1, argsUAV_.GetAddressOf(), nullptr);
 		context->Dispatch((drawCount_ + Threads - 1) / Threads, 1, 1);
 
-		context->CSSetShader(groups_.Get(), nullptr, 0);
-		context->CSSetUnorderedAccessViews(1, 1, groupsUAV_.GetAddressOf(), nullptr);
-		context->Dispatch((groupCount_ + Threads - 1) / Threads, 1, 1);
+		if (layout_ == Layout::Flat) {
+			constexpr UINT keep[] = { 1u, 1u, 1u, 1u };
+			context->ClearUnorderedAccessViewUint(groupsUAV_.Get(), keep);
+		} else {
+			context->CSSetShader(groups_.Get(), nullptr, 0);
+			context->CSSetUnorderedAccessViews(1, 1, groupsUAV_.GetAddressOf(), nullptr);
+			context->Dispatch((groupCount_ + Threads - 1) / Threads, 1, 1);
+		}
 
 		context->CSSetShader(instances_.Get(), nullptr, 0);
 		context->CSSetUnorderedAccessViews(1, 1, noUavs, nullptr);
@@ -607,6 +657,8 @@ namespace LabCulling
 		context->Dispatch((instanceCount_ + Threads - 1) / Threads, 1, 1);
 		context->CSSetUnorderedAccessViews(0, 4, noUavs, nullptr);
 		context->CSSetShaderResources(0, 6, noSrvs);
+		epoch_ = epoch;
+		pass_ = pass;
 		return S_OK;
 	}
 }

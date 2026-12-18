@@ -234,7 +234,8 @@ void CullInstances(uint3 id : SV_DispatchThreadID)
 	Instance instance = InstanceData[id.x];
 	if (GroupVisibility[instance.group] == 0)
 		return;
-	if (!Visible(instance.bounds, true))
+	// Full frustum containment never bypasses Hi-Z or a pixel-size policy.
+	if ((GroupVisibility[instance.group] != 2 || MipCount != 0 || MinimumPixels > 0) && !Visible(instance.bounds, true))
 		return;
 
 	Draw draw = DrawData[instance.draw];

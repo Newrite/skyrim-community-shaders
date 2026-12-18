@@ -12,11 +12,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <future>
-#include <chrono>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -41,6 +42,10 @@ namespace LabGpuReplay
 			uint32_t frames;
 			float minimumPixels;
 			bool saveDepth;
+			uint32_t layout;
+			bool frustumOnly, timing, prepass;
+			uint32_t id;
+			float boxPadding;
 		};
 
 		struct Slot
@@ -48,6 +53,8 @@ namespace LabGpuReplay
 			ComPtr<ID3D11Buffer> args, indices;
 			ComPtr<ID3D11Texture2D> depth;
 			ComPtr<ID3D11Query> ready;
+			ComPtr<ID3D11Query> start, stop, disjoint;
+			std::optional<double> cpuMs;
 			Frame camera{};
 			DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 			std::string depthStatus;
@@ -60,6 +67,7 @@ namespace LabGpuReplay
 		{
 			Request request;
 			Report report;
+			ComPtr<ID3D11Device> owner;
 			std::vector<Group> groups;
 			std::vector<Instance> instances;
 			std::vector<Draw> draws;
@@ -72,6 +80,12 @@ namespace LabGpuReplay
 
 		std::mutex mutex;
 		std::atomic_bool busy{ false };
+		std::atomic_bool early{ false };
+		uint32_t sequence{};
+		std::atomic_bool cancel{ false };
+		// Updated only on the immediate-context thread.
+		uint32_t presentId{}, skippedPresents{};
+		bool reachedPass{};
 		std::optional<Request> request;
 		std::optional<Report> completed;
 		std::optional<Capture> active;  // Render thread only.
@@ -89,6 +103,7 @@ namespace LabGpuReplay
 			std::scoped_lock lock(mutex);
 			completed = std::move(active->report);
 			active.reset();
+			early = false;
 			busy = false;
 		}
 
@@ -110,6 +125,30 @@ namespace LabGpuReplay
 			return bounds;
 		}
 
+		// Isolated visibility replay only. Never change the live bounds, LOD
+		// residency decisions or the per-pass authority to issue a draw.
+		bool ApplyStaticBox(Bounds& bounds, const nlohmann::json& member, float padding)
+		{
+			if (!member.contains("multibound"))
+				return false;
+			const auto& box = member.at("multibound");
+			if (!box.is_object() || box.value("mode", 0u) != 1)
+				return false;
+			const auto center = box.at("center").get<std::array<double, 3>>();
+			const auto extent = box.at("extent").get<std::array<double, 3>>();
+			Bounds padded{};
+			for (size_t axis = 0; axis < 3; ++axis) {
+				const auto lo = center[axis] - extent[axis], hi = center[axis] + extent[axis];
+				if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi ||
+					lo < bounds.min[axis] - 0.125 || hi > bounds.max[axis] + 0.125)
+					return false;
+				padded.min[axis] = std::nextafter(static_cast<float>(lo - padding), -std::numeric_limits<float>::infinity());
+				padded.max[axis] = std::nextafter(static_cast<float>(hi + padding), std::numeric_limits<float>::infinity());
+			}
+			bounds = padded;
+			return true;
+		}
+
 		void LoadManifest(Capture& capture)
 		{
 			std::ifstream stream(capture.request.manifest);
@@ -123,18 +162,36 @@ namespace LabGpuReplay
 			const auto& packets = doc.at("groups");
 			if (!packets.is_array() || packets.empty() || packets.size() > 20000)
 				throw std::runtime_error("invalid packet count");
+			// Compare the ordered, consumed geometry across layout runs. Provider
+			// strings and unrelated formatting have no effect on this replay.
+			capture.report.boxPadding = capture.request.boxPadding;
+			uint32_t sceneKey = 2166136261u;
+			const auto mix = [&](uint32_t bits) { sceneKey = (sceneKey ^ bits) * 16777619u; };
 			for (const auto& packet : packets) {
 				const auto& leaves = packet.at("members");
 				if (!leaves.is_array() || leaves.empty() || capture.instances.size() + leaves.size() > 100000)
 					throw std::runtime_error("invalid manifest member count");
 				const auto group = static_cast<uint32_t>(capture.groups.size());
-				Bounds combined = WorldBounds(leaves.front());
+				const bool tryBox = capture.request.boxPadding > 0 && version == 2 &&
+					!packet.value("alphaTest", true) && packet.value("category", "") == "other" &&
+					(packet.value("lod", 0u) == 8 || packet.value("lod", 0u) == 16);
+				Bounds combined{};
 				UINT firstIndex = 0;
 				for (const auto& leaf : leaves) {
-					const auto bounds = WorldBounds(leaf);
+					auto bounds = WorldBounds(leaf);
+					if (tryBox && ApplyStaticBox(bounds, leaf, capture.request.boxPadding))
+						++capture.report.boxMembers;
+					if (!firstIndex)
+						combined = bounds;
 					const auto triangles = leaf.at("triangles").get<uint32_t>();
 					if (!triangles || triangles > 65535)
 						throw std::runtime_error("invalid triangle count");
+					mix(group);
+					mix(triangles);
+					for (size_t axis = 0; axis < 3; ++axis) {
+						mix(std::bit_cast<uint32_t>(bounds.min[axis]));
+						mix(std::bit_cast<uint32_t>(bounds.max[axis]));
+					}
 					const auto indexCount = triangles * 3;
 					const auto id = static_cast<uint32_t>(capture.instances.size());
 					capture.draws.push_back({ indexCount, firstIndex, 0, id, 1 });
@@ -149,6 +206,7 @@ namespace LabGpuReplay
 					throw std::runtime_error("packet triangle count does not match members");
 				capture.groups.push_back({ combined });
 			}
+			capture.report.sceneKey = sceneKey;
 			capture.report.groups = static_cast<uint32_t>(capture.groups.size());
 			capture.report.instances = static_cast<uint32_t>(capture.instances.size());
 		}
@@ -174,13 +232,31 @@ namespace LabGpuReplay
 		void Setup(ID3D11Device* device, Capture& capture)
 		{
 			LoadManifest(capture);
-			Check(capture.culling.Initialize(device, capture.request.shader.c_str()), "initialize culling");
+			const auto spatial = capture.request.shader.parent_path() / L"LabSpatial.hlsl";
+			capture.report.layout = capture.request.layout;
+			capture.report.frustumOnly = capture.request.frustumOnly;
+			capture.report.timing = capture.request.timing;
+			capture.report.prepass = capture.request.prepass;
+			Check(capture.culling.Initialize(device, capture.request.shader.c_str(),
+				static_cast<LabCulling::Layout>(capture.request.layout), spatial.c_str()), "initialize culling");
 			Check(capture.culling.Upload(capture.groups, capture.instances, capture.draws), "upload manifest");
+			capture.report.roots = capture.culling.SpatialRoots();
+			capture.report.spatialRecords = capture.culling.SpatialRecords();
 			const auto indices = IndicesBuffer(capture);
 			for (auto& slot : capture.slots) {
 				const D3D11_QUERY_DESC query{ D3D11_QUERY_EVENT, 0 };
 				Check(device->CreateQuery(&query, &slot.ready), "create readback event");
 				Util::SetResourceName(slot.ready.Get(), "LabGpuReplay::Readback event");
+				if (capture.request.timing) {
+					const D3D11_QUERY_DESC timestamp{ D3D11_QUERY_TIMESTAMP, 0 };
+					const D3D11_QUERY_DESC disjoint{ D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
+					Check(device->CreateQuery(&timestamp, &slot.start), "create start timestamp");
+					Check(device->CreateQuery(&timestamp, &slot.stop), "create stop timestamp");
+					Check(device->CreateQuery(&disjoint, &slot.disjoint), "create disjoint query");
+					Util::SetResourceName(slot.start.Get(), "LabGpuReplay::Start");
+					Util::SetResourceName(slot.stop.Get(), "LabGpuReplay::Stop");
+					Util::SetResourceName(slot.disjoint.Get(), "LabGpuReplay::Disjoint");
+				}
 				StagingBuffer(device, capture.culling.IndirectArgs(), "Indirect arguments staging", &slot.args);
 				StagingBuffer(device, indices.Get(), "Visible indices staging", &slot.indices);
 			}
@@ -217,9 +293,21 @@ namespace LabGpuReplay
 		{
 			slot.camera = frame;
 			slot.camera.minimumPixels = capture.request.minimumPixels;
-			Check(capture.culling.Execute(context, slot.camera, input.unavailableReason ? nullptr : depth), "execute culling");
+			auto* source = input.unavailableReason || capture.request.frustumOnly ? nullptr : depth;
+			if (slot.disjoint) {
+				context->Begin(slot.disjoint.Get());
+				context->End(slot.start.Get());
+				const auto start = std::chrono::steady_clock::now();
+				const HRESULT hr = capture.culling.Execute(context, slot.camera, source);
+				slot.cpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+				context->End(slot.stop.Get());
+				context->End(slot.disjoint.Get());
+				Check(hr, "execute timed culling");
+			} else {
+				Check(capture.culling.Execute(context, slot.camera, source), "execute culling");
+			}
 			const auto& diagnostics = capture.culling.LastDepthDiagnostics();
-			slot.depthStatus = input.unavailableReason ? input.unavailableReason : diagnostics.status;
+			slot.depthStatus = capture.request.frustumOnly ? "frustum only" : input.unavailableReason ? input.unavailableReason : diagnostics.status;
 #ifndef LAB_CULLING_STANDALONE
 			spdlog::info("LabGpuReplay depth frame={} status={} viewports={} raster=({},{} {}x{}) crop=({},{} {}x{}) "
 						 "texture={}x{} DR=({}, {}) format={} samples={} mip={} reverseZ={} depthRange=[{},{}] error={:#x}",
@@ -372,6 +460,16 @@ namespace LabGpuReplay
 			const auto* visible = static_cast<const UINT*>(indices.data.pData);
 			Sample sample{};
 			sample.frame = slot.frame;
+			sample.cpuMs = slot.cpuMs;
+			if (slot.disjoint) {
+				constexpr UINT flags = D3D11_ASYNC_GETDATA_DONOTFLUSH;
+				D3D11_QUERY_DATA_TIMESTAMP_DISJOINT stats{};
+				UINT64 start{}, stop{};
+				if (context->GetData(slot.disjoint.Get(), &stats, sizeof(stats), flags) == S_OK && !stats.Disjoint && stats.Frequency &&
+					context->GetData(slot.start.Get(), &start, sizeof(start), flags) == S_OK &&
+					context->GetData(slot.stop.Get(), &stop, sizeof(stop), flags) == S_OK && stop >= start)
+					sample.gpuMs = static_cast<double>(stop - start) * 1000.0 / static_cast<double>(stats.Frequency);
+			}
 			sample.usedDepth = !depth.empty();
 			sample.depthStatus = slot.depthStatus;
 			for (UINT i = 0; i < capture.instances.size(); ++i) {
@@ -385,6 +483,11 @@ namespace LabGpuReplay
 					++sample.invalidOutput;
 				sample.gpuVisible += gpuVisible;
 				sample.cpuVisible += leafVisible;
+				sample.extraVisible += gpuVisible && !leafVisible;
+				if (leafVisible)
+					sample.cpuTriangles += draw.indexCount / 3;
+				if (gpuVisible)
+					sample.gpuTriangles += draw.indexCount / 3;
 				if (leafVisible && !gpuVisible)
 					sample.falseRejects.push_back(i);
 			}
@@ -413,16 +516,75 @@ namespace LabGpuReplay
 		}
 	}
 
-	bool Arm(std::filesystem::path manifest, std::filesystem::path shader, uint32_t frames, float minimumPixels, bool saveDepth)
+	bool Arm(std::filesystem::path manifest, std::filesystem::path shader, uint32_t frames, float minimumPixels,
+		bool saveDepth, uint32_t layout, bool frustumOnly, bool timing, bool prepass, uint32_t* captureId, float boxPadding)
 	{
+		if (boxPadding != -1.f && !(boxPadding >= .125f && boxPadding <= 256.f))
+			return false;
+		if (layout > 2 || (frustumOnly && (saveDepth || prepass)))
+			return false;
 		if (manifest.empty() || shader.empty() || !frames || frames > 32 || (saveDepth && frames != 1) || !std::isfinite(minimumPixels) || minimumPixels < 0)
 			return false;
 		std::scoped_lock lock(mutex);
 		if (busy)
 			return false;
+		if (!++sequence)
+			++sequence;
+		request = Request{ std::move(manifest), std::move(shader), frames, minimumPixels, saveDepth, layout, frustumOnly, timing, prepass, sequence, boxPadding };
+		if (captureId)
+			*captureId = sequence;
+		cancel = false;
+		early = prepass;
 		busy = true;
-		request = Request{ std::move(manifest), std::move(shader), frames, minimumPixels, saveDepth };
 		return true;
+	}
+
+	bool Cancel(uint32_t captureId) noexcept
+	{
+		std::scoped_lock lock(mutex);
+		if (!captureId || captureId != sequence || !busy)
+			return false;
+		cancel = true;
+		return true;
+	}
+
+	void OnPresent()
+	{
+		if (!busy)
+			return;
+		// No deferred pass is guaranteed in menus. Count consecutive Presents
+		// without a matching source, independently of the D3D query timeout.
+		uint32_t id{};
+		{
+			std::scoped_lock lock(mutex);
+			id = sequence;
+		}
+		if (id != presentId || reachedPass)
+			skippedPresents = 0;
+		presentId = id;
+		reachedPass = false;
+		if (!cancel && ++skippedPresents <= 120)
+			return;
+		// Destroying a future for an active export would block Present.
+		if (active && active->writer.valid() &&
+			active->writer.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+			return;
+		if (!active) {
+			std::scoped_lock lock(mutex);
+			if (!request)
+				return;
+			active.emplace();
+			active->report.id = request->id;
+			active->report.framesRequested = request->frames;
+			request.reset();
+		}
+		active->report.error = cancel ? "GPU replay cancelled" : "no matching deferred pass for 120 Presents";
+		Publish();
+	}
+
+	bool PrepassRequested() noexcept
+	{
+		return early.load();
 	}
 
 	bool Busy() noexcept
@@ -436,15 +598,15 @@ namespace LabGpuReplay
 		return completed;
 	}
 
-	void RunFrame(ID3D11DeviceContext* context, const Frame& frame, ID3D11ShaderResourceView* depth, const DepthInput& input)
+	void RunFrame(ID3D11DeviceContext* context, const Frame& frame, ID3D11ShaderResourceView* depth, const DepthInput& input, bool prepass)
 	{
-		if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+		if (!context || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE || cancel)
 			return;
 
 		bool initialize = false;
 		if (!active) {
 			std::scoped_lock lock(mutex);
-			if (!request)
+			if (!request || request->prepass != prepass)
 				return;
 			active.emplace();
 			active->request = std::move(*request);
@@ -453,14 +615,22 @@ namespace LabGpuReplay
 		}
 
 		auto& capture = *active;
+		if (capture.request.prepass != prepass)
+			return;
 		try {
 			ComPtr<ID3D11Device> device;
 			context->GetDevice(&device);
 			if (initialize) {
+				capture.report.id = capture.request.id;
 				capture.report.framesRequested = capture.request.frames;
+				capture.owner = device;
 				Setup(device.Get(), capture);
 			}
-
+			if (device.Get() != capture.owner.Get()) {
+				cancel = true;
+				return;
+			}
+			reachedPass = true;
 			++capture.frame;
 			for (auto& slot : capture.slots)
 				Collect(context, capture, slot);

@@ -68,11 +68,16 @@ namespace LabCulling
 	/// Conservative oracle that scans base-level pixels. Empty depth runs projection only.
 	bool ReferenceVisible(const Bounds&, const Frame&, std::span<const float> depth = {});
 
+	enum class Layout : uint32_t { Packets, Flat, Spatial };
+
 	class Culling
 	{
 	public:
 		/// Compile the five compute kernels from the supplied HLSL path.
-		HRESULT Initialize(ID3D11Device*, const wchar_t* shaderPath);
+		HRESULT Initialize(ID3D11Device*, const wchar_t* shaderPath, Layout layout = Layout::Packets,
+			const wchar_t* spatialShaderPath = nullptr);
+		uint32_t SpatialRoots() const { return layout_ == Layout::Spatial ? groupCount_ : 0; }
+		uint32_t SpatialRecords() const { return spatialRecords_; }
 
 		/// Replace the scene atomically. Group bounds must enclose their members.
 		/// Draws reserve disjoint output ranges. Each slot must fit all of its instances.
@@ -82,7 +87,15 @@ namespace LabCulling
 		/// SRV from this exact frame and projection. Unbind writable depth and previous
 		/// VisibleIndices() SRV bindings before calling. Null depth disables occlusion.
 		/// Preserve the compute state that is used by this operation.
-		HRESULT Execute(ID3D11DeviceContext*, const Frame&, ID3D11ShaderResourceView* trustedDepth = nullptr);
+		HRESULT Execute(ID3D11DeviceContext*, const Frame&, ID3D11ShaderResourceView* trustedDepth = nullptr,
+			uint64_t epoch = 0, uint64_t pass = 0);
+
+		// The compact pass consumes exactly one indirect record per atlas member.
+		// A new execute, failed dispatch or a new scene invalidates the old view.
+		ID3D11ShaderResourceView* MemberVisibility(uint64_t epoch, uint64_t pass, size_t members) const noexcept
+		{
+			return epoch && pass && epoch == epoch_ && pass == pass_ && members == drawCount_ ? memberSRV_.Get() : nullptr;
+		}
 
 		/// Draw slot i uses indirect byte offset i * 20.
 		ID3D11Buffer* IndirectArgs() const { return args_.Get(); }
@@ -99,11 +112,15 @@ namespace LabCulling
 		Microsoft::WRL::ComPtr<ID3D11Device> device_;
 		Microsoft::WRL::ComPtr<ID3D11ComputeShader> depthCopy_, reduce_, reset_, groups_, instances_;
 		Microsoft::WRL::ComPtr<ID3D11Buffer> frameCB_, reduceCB_, args_;
+		Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> memberSRV_;
+		uint64_t epoch_ = 0, pass_ = 0;
 		Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> groupSRV_, instanceSRV_, drawsSRV_, groupResultSRV_, visibleSRV_, pyramidSRV_;
 		Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> argsUAV_, groupsUAV_, visibleUAV_;
 		std::vector<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>> mipSRVs_;
 		std::vector<Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView>> mipUAVs_;
 		uint32_t groupCount_ = 0, instanceCount_ = 0, drawCount_ = 0;
+		Layout layout_ = Layout::Packets;
+		uint32_t spatialRecords_ = 0;
 		bool usedDepth_ = false;
 		DepthDiagnostics depthDiagnostics_;
 		uint32_t pyramidWidth_ = 0, pyramidHeight_ = 0;
