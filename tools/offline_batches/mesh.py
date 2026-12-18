@@ -7,8 +7,8 @@ import numpy as np
 
 
 MAGIC = b"Gamebryo File Format, Version 20.2.0.7\n"
-TYPES = (b"BSFadeNode", b"BSTriShape", b"BSLightingShaderProperty", b"BSShaderTextureSet")
-INPUT = (TYPES[0], b"BSXFlags", b"bhkCompressedMeshShapeData", b"bhkCompressedMeshShape",
+TYPES = (b"NiNode", b"BSTriShape", b"BSLightingShaderProperty", b"BSShaderTextureSet")
+INPUT = (b"BSFadeNode", b"BSXFlags", b"bhkCompressedMeshShapeData", b"bhkCompressedMeshShape",
          b"bhkMoppBvTreeShape", b"bhkRigidBody", b"bhkCollisionObject", *TYPES[1:])
 IDENTITY = pack("<13f", 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1)
 LAYOUTS = {0x3B00007650408: 32, 0x1B00000650407: 28}
@@ -123,7 +123,9 @@ def encode(parts, origin, name):
     center = (xyz.min(axis=0) + xyz.max(axis=0)) / 2
     radius = float(np.linalg.norm(xyz - center, axis=1).max()) + 0.05
     payload = data.tobytes() + np.concatenate(indices).astype("<u2").tobytes()
-    root = pack("<iIiI", 0, 0, -1, 0x8000E) + IDENTITY + pack("<iIII", -1, 1, 1, 0)
+    # A standalone BSFadeNode lacks the game's reference-specific fade setup.
+    # Use an ordinary node and let CS manage visibility with the source cell.
+    root = pack("<iIiI", 0, 0, -1, 0xE) + IDENTITY + pack("<iIII", -1, 1, 1, 0)
     shape = (pack("<iIiI", 1, 0, -1, 0) + IDENTITY + pack("<i4f", -1, *center, radius)
              + pack("<iiiQHHI", -1, 2, -1, desc, nt, nv, len(payload)) + payload + bytes(4))
     shader = shader[:40] + pack("<i", 3) + shader[44:]

@@ -71,6 +71,11 @@ The score uses visibility unions. Real bounds, occlusion, shadows, light
 selection and fading can change the result. A larger bound can cost GPU time.
 Each group stays within one cell, material and vertex format, capped at 32
 members and 65535 vertices and triangles. Singletons keep their own shapes.
+The output root is an ordinary NiNode. On the Whiterun test scene an
+independently loaded BSFadeNode stopped submitting groups beyond 10000
+units while the original references still rendered. The current version
+uses the cell lifetime and group bound. Individual fade distances can
+still differ from the original scene.
 
 CS reads Data\SKSE\Plugins\CommunityShaders\OfflineBatches.json at data load.
 Missing manifest, Faster Objects, stale loose files or an unsupported runtime
@@ -89,4 +94,6 @@ subtract two status samples and divide by the frames delta. originalPasses
 and batchPasses count BSLightingShader SetupGeometry calls for WRFenceBase
 and csb_ names, including ungrouped originals. The triangle fields sum the
 shape sizes for those calls. These counters do not measure API draw calls
-or rasterized pixels. Omit --diagnostics for normal use.
+or rasterized pixels. The updateNs delta divided by the frames delta
+estimates wall-clock nanoseconds per Present spent inside the scene update,
+excluding time waiting for the task to run. Omit --diagnostics for normal use.
