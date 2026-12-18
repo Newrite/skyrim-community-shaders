@@ -4,6 +4,7 @@
 #include <mutex>
 
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -38,6 +39,10 @@ namespace OfflineBatches
 			RE::NiPointer<RE::NiNode> replacement;
 			uint32_t vertices{}, triangles{}, retryFrames{};
 			std::string_view status;
+			std::string_view detail;
+			RE::FormID inspected{};
+			uint32_t runtimeFlags{};
+			float fade{};
 			bool failed{};
 		};
 
@@ -185,27 +190,40 @@ namespace OfflineBatches
 			return shape;
 		}
 
-		bool CompatibleLeaf(Shape& source, Shape& output)
+		bool CompatibleLeaf(Shape& source, Shape& output, Batch& batch)
 		{
 			auto* a = netimmerse_cast<RE::BSLightingShaderProperty*>(source.GetGeometryRuntimeData().shaderProperty.get());
 			auto* b = netimmerse_cast<RE::BSLightingShaderProperty*>(output.GetGeometryRuntimeData().shaderProperty.get());
 			using enum RE::BSShaderProperty::EShaderPropertyFlag;
 			using NiFlag = RE::NiAVObject::Flag;
 			const auto shadowFlags = static_cast<uint32_t>(NiFlag::kShadowCaster) | static_cast<uint32_t>(NiFlag::kShadowReceiver);
-			if (!a || !b || a->flags.underlying() != b->flags.underlying() ||
-				a->flags.any(kProjectedUV, kDecal, kDynamicDecal, kTreeAnim, kSnow) ||
-				((source.GetFlags().underlying() ^ output.GetFlags().underlying()) & shadowFlags))
+			const auto reject = [&batch](std::string_view reason) {
+				batch.detail = reason;
 				return false;
+			};
+			if (!a || !b || !a->material || !b->material)
+				return reject("no lighting material");
+			if (a->alpha != b->alpha || std::bit_cast<uint64_t>(source.GetGeometryRuntimeData().vertexDesc) !=
+				std::bit_cast<uint64_t>(output.GetGeometryRuntimeData().vertexDesc))
+				return reject("alpha or vertex layout");
+			if (a->flags.underlying() != b->flags.underlying())
+				return reject("shader flags");
+			if (a->flags.any(kProjectedUV, kDecal, kDynamicDecal, kTreeAnim, kSnow))
+				return reject("unsupported technique");
+			if ((source.GetFlags().underlying() ^ output.GetFlags().underlying()) & shadowFlags)
+				return reject("shadow flags");
 			auto* am = a->material;
 			auto* bm = b->material;
 			if (am->GetType() != RE::BSShaderMaterial::Type::kLighting || am->GetType() != bm->GetType() ||
 				am->GetFeature() != bm->GetFeature() || am->hashKey != bm->hashKey || !am->DoIsCopy(bm))
-				return false;
+				return reject("material mismatch");
 			const auto* al = a->lightData;
 			const auto* bl = b->lightData;
 			if (!al || !bl)
-				return !al && !bl;
-			return al->activeLightMask == bl->activeLightMask && std::ranges::equal(al->lights, bl->lights);
+				return (!al && !bl) || reject("missing light list");
+			if (al->activeLightMask != bl->activeLightMask)
+				return reject("light mask");
+			return std::ranges::equal(al->lights, bl->lights) || reject("light list");
 		}
 
 		void Restore(Batch& b)
@@ -227,6 +245,8 @@ namespace OfflineBatches
 
 		std::string_view Check(Batch& b, bool enable, bool& loaded)
 		{
+			b.inspected = b.runtimeFlags = 0;
+			b.fade = -1.f;
 			if (b.failed)
 				return "failed";
 			if (!enable)
@@ -239,8 +259,15 @@ namespace OfflineBatches
 			size_t i = 0;
 			for (auto& s : b.members) {
 				auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(s.ref);
-				if (!ref || ref->GetParentCell() != cell || ref->IsDisabled() || ref->IsDeleted())
-					return "reference";
+				b.inspected = s.ref;
+				b.runtimeFlags = ref ? ref->GetFormFlags() : 0u;
+				b.fade = -1.f;
+				if (!ref)
+					return "missing reference";
+				if (ref->GetParentCell() != cell)
+					return "moved reference";
+				if (ref->IsDisabled() || ref->IsDeleted())
+					return "disabled or deleted";
 				auto* base = ref->GetBaseObject();
 				if (!base || base->GetFormID() != s.base || !base->Is(RE::FormType::Static))
 					return "base";
@@ -257,11 +284,20 @@ namespace OfflineBatches
 				if (!s.leaf.empty()) {
 					using enum RE::ExtraDataType;
 					auto& extra = ref->extraList;
-					if (ref->GetFormFlags() != 0 || extra.HasType(kEnableStateParent) ||
-						extra.HasType(kLinkedRef) || extra.HasType(kActivateRef) || extra.HasType(kActivateRefChildren))
+					// Zero on disk, 0x9 on initialized Skyrim.esm references in SE.
+					// Keep persistent (0x400), altered and conditional objects out.
+					constexpr auto metadata = static_cast<uint32_t>(RE::TESForm::RecordFlags::kInitialized) |
+					                          static_cast<uint32_t>(RE::TESForm::RecordFlags::kMaster);
+					if (b.runtimeFlags & ~metadata)
+						return "reference flags";
+					if (extra.HasType(kEnableStateParent) || extra.HasType(kLinkedRef) ||
+						extra.HasType(kActivateRef) || extra.HasType(kActivateRefChildren))
 						return "conditional reference";
-					if (auto* fade = root->AsFadeNode(); fade && !(fade->GetRuntimeData().currentFade >= 0.999f))
-						return "fade";
+					if (auto* fade = root->AsFadeNode()) {
+						b.fade = fade->GetRuntimeData().currentFade;
+						if (!(b.fade >= 0.999f))
+							return "fade";
+					}
 				}
 				auto* shape = FindLeaf(root->AsNode(), s.vertices, s.triangles, s.leaf);
 				if (!shape || shape->GetAppCulled() != bool(b.replacement) || (s.hidden && s.hidden.get() != shape))
@@ -275,8 +311,8 @@ namespace OfflineBatches
 					return "detached";
 				if (!b.members.front().leaf.empty()) {
 					auto* combined = FindLeaf(b.replacement.get(), b.vertices, b.triangles);
-					if (!combined || !std::ranges::all_of(std::span(shapes).first(i), [combined](Shape* shape) {
-						return CompatibleLeaf(*shape, *combined);
+					if (!combined || !std::ranges::all_of(std::span(shapes).first(i), [combined, &b](Shape* shape) {
+						return CompatibleLeaf(*shape, *combined, b);
 					})) {
 						b.retryFrames = 120;
 						return "runtime material or lights";
@@ -311,6 +347,29 @@ namespace OfflineBatches
 			const auto name = b.mesh.substr(b.mesh.find_last_of('\\') + 1);
 			node->name = name.c_str();
 			combined->name = name.c_str();
+			if (!b.members.front().leaf.empty()) {
+				// Compare every source to the same live leaf first. The loaded
+				// replacement may still have the raw NIF shader configuration.
+				for (size_t j = 0; j < i; ++j) {
+					if (!CompatibleLeaf(*shapes[j], *shapes[0], b)) {
+						b.retryFrames = 120;
+						return "source incompatibility";
+					}
+				}
+				if (!CompatibleLeaf(*shapes[0], *combined, b)) {
+					// A clone owns its own render pass list. Do not copy raw light
+					// pointers or reuse the original geometry's property instance.
+					auto& original = shapes[0]->GetGeometryRuntimeData().shaderProperty;
+					RE::NiCloningProcess shaderProcess{};
+					shaderProcess.scale = { 1, 1, 1 };
+					RE::NiPointer<RE::NiObject> property(original->CreateClone(shaderProcess));
+					if (!property || property.get() == original.get() || property->GetRTTI() != original->GetRTTI())
+						return "no independent shader";
+					combined->GetGeometryRuntimeData().shaderProperty.reset(static_cast<RE::BSShaderProperty*>(property.get()));
+					if (!combined->GetGeometryRuntimeData().shaderProperty->material)
+						return "missing cloned material";
+				}
+			}
 			auto* material = combined->GetGeometryRuntimeData().shaderProperty->material;
 			for (size_t j = 0; j < i; ++j) {
 				auto* src = shapes[j]->GetGeometryRuntimeData().shaderProperty->material;
@@ -339,8 +398,8 @@ namespace OfflineBatches
 				return "bound";
 			}
 			if (!b.members.front().leaf.empty() &&
-				!std::ranges::all_of(std::span(shapes).first(i), [combined](Shape* shape) {
-					return CompatibleLeaf(*shape, *combined);
+				!std::ranges::all_of(std::span(shapes).first(i), [combined, &b](Shape* shape) {
+					return CompatibleLeaf(*shape, *combined, b);
 				})) {
 				parent->DetachChild(node.get());
 				parent->UpdateUpwardPass(update);
@@ -375,7 +434,8 @@ namespace OfflineBatches
 				if (state != b.status) {
 					changed = true;
 					if (m.trace && state != "queued")
-						logger::info("[OfflineBatches] cell={:08X} {} -> {}", b.cell, b.mesh, state);
+						logger::info("[OfflineBatches] cell={:08X} {} -> {} ref={:08X} flags={:08X} fade={:.4f} {}",
+							b.cell, b.mesh, state, b.inspected, b.runtimeFlags, b.fade, b.retryFrames ? b.detail : std::string_view{});
 					b.status = state;
 				}
 			}
