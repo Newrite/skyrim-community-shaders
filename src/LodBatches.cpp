@@ -69,6 +69,7 @@ namespace LodBatches
 		{
 			uint32_t visited{}, blocks{}, matches{}, candidates{}, active{}, sources{}, descChanges{}, missing{}, ambiguous{}, ancestor{}, rejected{}, held{}, badOutput{};
 			uint32_t moved{}, wrongBounds{};
+			uint32_t bindings{}, blended{}, shader{}, transform{};
 			uint64_t triangles{};
 		};
 
@@ -1009,12 +1010,28 @@ namespace LodBatches
 				const auto* property = data.shaderProperty.get();
 				auto* chunk = shape->parent ? shape->parent->parent : nullptr;
 				const RE::NiMatrix3 identity{};
-				if (!render || !render->vertexBuffer || !render->indexBuffer || data.alphaProperty ||
-				    data.skinInstance || !property || !property->material ||
-				    property->material->GetType() != RE::BSShaderMaterial::Type::kLighting ||
-				    !chunk || s.parentIndex >= chunk->GetChildren().size() ||
+				// SE supplies an alpha property even for opaque BTOs. No alpha
+				// state is moved or copied on this path. Reject actual blending.
+				if (!render || !render->vertexBuffer || !render->indexBuffer) {
+					++stat.bindings;
+					++stat.rejected;
+					continue;
+				}
+				if (data.alphaProperty && data.alphaProperty->GetAlphaBlending()) {
+					++stat.blended;
+					++stat.rejected;
+					continue;
+				}
+				if (data.skinInstance || !property || !property->material ||
+				    property->material->GetType() != RE::BSShaderMaterial::Type::kLighting) {
+					++stat.shader;
+					++stat.rejected;
+					continue;
+				}
+				if (!chunk || s.parentIndex >= chunk->GetChildren().size() ||
 				    chunk->GetChildren()[static_cast<uint16_t>(s.parentIndex)].get() != shape->parent ||
 				    !(shape->world.rotate == identity)) {
+					++stat.transform;
 					++stat.rejected;
 					continue;
 				}
@@ -1298,6 +1315,7 @@ namespace LodBatches
 		}
 		return {
 			{ "native", m->native }, { "pageCount", m->pages.size() }, { "referencedPages", loadedPages }, { "referencedNifBytes", referencedBytes },
+			{ "nativeRejects", { { "buffers", s.bindings }, { "blended", s.blended }, { "shader", s.shader }, { "transformOrOwner", s.transform } } },
 			{ "root", m->parent && m->parent->GetRTTI() ? m->parent->GetRTTI()->GetName() : "" },
 			{ "reflectionViews", v ? v->reflectionViews.load() : 0 }, { "secondarySaved", v ? v->secondarySaved.load() : 0 },
 			{ "listViews", v ? v->listViews.load() : 0 }, { "plainViews", v ? v->plainViews.load() : 0 },
