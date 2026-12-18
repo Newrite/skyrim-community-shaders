@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -44,6 +45,8 @@ namespace OfflineBatches
 			uint32_t runtimeFlags{};
 			float fade{};
 			bool failed{};
+			uint64_t lastVisit{}, fileHash{};
+			uint32_t fileBytes{};
 		};
 
 		struct Manager
@@ -58,6 +61,12 @@ namespace OfflineBatches
 			std::atomic<uint64_t> modelAttempts{}, outputRejects{};
 			size_t nextLoad{};
 			bool trace{};
+			bool byCell{};
+			std::unordered_map<RE::FormID, std::vector<size_t>> byForm;
+			std::vector<size_t> visible, pendingList;
+			uint64_t visit{};
+			std::atomic<uint32_t> candidates{}, cells{};
+			std::atomic<uint64_t> updates{}, visits{}, restored{}, verified{};
 		};
 
 		// No Ni objects are accessed by DevBench or released during DLL teardown.
@@ -82,19 +91,50 @@ namespace OfflineBatches
 			});
 		}
 
-		void Verify(const std::string& path, const Json& desc)
+		void ValidatePath(const std::string& path)
 		{
 			Require(path.size() < 210 && path.ends_with(".nif") && path.find("..") == std::string::npos && path.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_\\-.") == std::string::npos);
+		}
+
+		void Verify(const std::string& path, uint32_t size, uint64_t expected)
+		{
+			ValidatePath(path);
 			std::ifstream input("Data\\meshes\\" + path, std::ios::binary | std::ios::ate);
 			auto length = input.tellg();
-			Require(input.good() && length > 0 && length <= 8 * 1024 * 1024 && length == desc.at("size").get<uint32_t>());
+			Require(input.good() && length > 0 && length <= 8 * 1024 * 1024 && length == size);
 			input.seekg(0);
 			uint64_t hash = 14695981039346656037ull;
 			std::array<char, 16384> buf;
 			while (input.read(buf.data(), buf.size()) || input.gcount()) {
 				for (std::streamsize i = 0; i < input.gcount(); ++i) hash = (hash ^ static_cast<uint8_t>(buf[i])) * 1099511628211ull;
 			}
-			Require(input.eof() && hash == desc.at("fnv").get<uint64_t>());
+			Require(input.eof() && hash == expected);
+		}
+
+		void Verify(const std::string& path, const Json& desc)
+		{
+			Verify(path, desc.at("size").get<uint32_t>(), desc.at("fnv").get<uint64_t>());
+		}
+
+		RE::FormID ResolveForm(const Json& item, const char* number, const char* key, bool qualified)
+		{
+			const auto id = item.at(number).get<RE::FormID>();
+			Require(id && id < 0xff000000);
+			if (qualified) {
+				const auto& form = item.at(key).get_ref<const std::string&>();
+				Require(form.size() > 7 && form[6] == ':' && form.find('\0') == std::string::npos);
+				const std::string_view plugin(form.data() + 7, form.size() - 7);
+				RE::FormID local{};
+				const auto end = form.data() + 6;
+				const auto parsed = std::from_chars(form.data(), end, local, 16);
+				Require(parsed.ec == std::errc{} && parsed.ptr == end && local && (id < 0xfe000000 || local <= 0xfff));
+				auto* mods = RE::TESDataHandler::GetSingleton();
+				if (!mods || mods->LookupFormID(local, plugin) != id)
+					throw std::runtime_error("changed load order for " + form);
+			} else {
+				Require(id <= 0xffffff);
+			}
+			return id;
 		}
 
 		RE::NiPoint3 Point(const Json& value)
@@ -107,31 +147,42 @@ namespace OfflineBatches
 		void Parse(Manager& m, const Json& doc)
 		{
 			const auto version = doc.at("version").get<uint32_t>();
-			Require((version == 1 || version == 2) && doc.at("groups").is_array() && doc.at("groups").size() <= 512);
-			Require(doc.at("models").is_object() && doc.at("models").size() <= 64);
+			m.byCell = version == 3;
+			Require((version == 1 || version == 2 || m.byCell) && doc.at("groups").is_array() && doc.at("groups").size() <= (m.byCell ? 16384u : 512u));
+			Require(doc.at("models").is_object() && doc.at("models").size() <= (m.byCell ? 1024u : 64u));
+			if (m.byCell)
+				Require(doc.at("world") == "Tamriel" && doc.at("mode") == "resident-cell" && !doc.at("enabled").get<bool>());
 			m.trace = doc.value("diagnostics", false);
-			m.namedLeaves = version == 2;
+			m.namedLeaves = version >= 2;
 			m.enabled = doc.at("enabled").get<bool>();
 			std::set<std::pair<RE::FormID, std::string>> owners;
 			std::unordered_set<std::string> meshes;
 			for (const auto& [key, model] : doc.at("models").items()) {
-				Require(version == 2 || key.starts_with("architecture\\whiterun\\wrfarmfence\\wrfencebase"));
+				Require(m.namedLeaves || key.starts_with("architecture\\whiterun\\wrfarmfence\\wrfencebase"));
 				Verify(key, model);
 			}
 			for (const auto& row : doc.at("groups")) {
 				Batch b{};
-				b.cell = row.at("cell").get<uint32_t>();
+				b.cell = ResolveForm(row, "cell", "cellKey", m.byCell);
 				b.mesh = row.at("mesh").get<std::string>();
-				Require(b.cell && b.cell <= 0xffffff && b.mesh.starts_with("csbatches\\csb_") && meshes.insert(b.mesh).second);
-				Verify(b.mesh, row);
+				Require(b.mesh.starts_with("csbatches\\csb_") && meshes.insert(b.mesh).second);
+				if (m.byCell) {
+					ValidatePath(b.mesh);
+					b.fileHash = row.at("fnv").get<uint64_t>();
+					b.fileBytes = row.at("size").get<uint32_t>();
+					Require(b.fileBytes && b.fileBytes <= 8 * 1024 * 1024);
+					m.byForm[b.cell].push_back(m.batches.size());
+				} else {
+					Verify(b.mesh, row);
+					m.visible.push_back(m.batches.size());
+				}
 				b.origin = Point(row.at("origin"));
 				Require(row.at("sources").is_array() && row.at("sources").size() >= 2 && row.at("sources").size() <= 32);
 				for (const auto& item : row.at("sources")) {
 					Source s{};
-					s.ref = item.at("ref").get<uint32_t>();
-					s.base = item.at("base").get<uint32_t>();
-					Require(s.ref && s.base && s.ref <= 0xffffff && s.base <= 0xffffff);
-					if (version == 2) {
+					s.ref = ResolveForm(item, "ref", "refKey", m.byCell);
+					s.base = ResolveForm(item, "base", "baseKey", m.byCell);
+					if (m.namedLeaves) {
 						s.leaf = item.at("leaf").get<std::string>();
 						Require(!s.leaf.empty() && s.leaf.size() < 120 &&
 							s.leaf.find('\0') == std::string::npos);
@@ -141,7 +192,7 @@ namespace OfflineBatches
 						m.tracedLeaves[s.ref].insert(s.leaf);
 					s.path = item.at("model").get<std::string>();
 					const auto& model = doc.at("models").at(s.path);
-					const auto& geometry = version == 2 ? item : model;
+					const auto& geometry = m.namedLeaves ? item : model;
 					s.vertices = geometry.at("vertices").get<uint32_t>();
 					s.triangles = geometry.at("triangles").get<uint32_t>();
 					Require(s.vertices && s.triangles && s.vertices <= 65535 && s.triangles <= 65535);
@@ -160,6 +211,8 @@ namespace OfflineBatches
 				Require(b.vertices <= 65535 && b.triangles <= 65535);
 				m.batches.emplace_back(std::move(b));
 			}
+			m.visible.reserve(m.batches.size());
+			m.pendingList.reserve(m.batches.size());
 		}
 
 		bool Matches(const RE::NiTransform& a, const RE::NiTransform& b)
@@ -246,7 +299,7 @@ namespace OfflineBatches
 			}
 		}
 
-		std::string_view Check(Batch& b, bool enable, bool& loaded)
+		std::string_view Check(Manager& m, Batch& b, bool enable, bool& loaded)
 		{
 			b.inspected = b.runtimeFlags = 0;
 			b.fade = -1.f;
@@ -344,6 +397,17 @@ namespace OfflineBatches
 				return "queued";
 			loaded = true;
 			b.detail = {};
+			if (b.fileBytes) {
+				try {
+					Verify(b.mesh, b.fileBytes, b.fileHash);
+				} catch (const std::exception&) {
+					b.failed = true;
+					logger::warn("[OfflineBatches] changed asset {}", b.mesh);
+					return "output verification";
+				}
+				b.fileBytes = 0;
+				++m.verified;
+			}
 			RE::NiPointer<RE::NiNode> model;
 			auto args = RE::BSModelDB::DBTraits::ArgsType{};
 			auto path = "meshes\\" + b.mesh;
@@ -430,21 +494,69 @@ namespace OfflineBatches
 			return "active";
 		}
 
+		void SelectCells(Manager& m, bool enabled)
+		{
+			// A grid can fill in over multiple frames after travel. Read its
+			// attached cells directly, without searching through the world.
+			auto* tes = RE::TES::GetSingleton();
+			auto* grid = enabled && tes && !tes->interiorCell ? tes->gridCells : nullptr;
+			uint32_t attached = 0;
+			++m.visit;
+			m.pendingList.clear();
+			if (grid && grid->cells && grid->length <= 31) {
+				for (uint32_t x = 0; x < grid->length; ++x) {
+					for (uint32_t y = 0; y < grid->length; ++y) {
+						auto* cell = grid->GetCell(x, y);
+						if (!cell || !cell->IsAttached())
+							continue;
+						const auto it = m.byForm.find(cell->GetFormID());
+						if (it == m.byForm.end())
+							continue;
+						for (const auto i : it->second) {
+							auto& batch = m.batches[i];
+							if (batch.lastVisit == m.visit)
+								continue;
+							batch.lastVisit = m.visit;
+							m.pendingList.push_back(i);
+						}
+						++attached;
+					}
+				}
+			}
+			for (const auto i : m.visible) {
+				auto& batch = m.batches[i];
+				if (batch.lastVisit == m.visit)
+					continue;
+				if (batch.replacement)
+					++m.restored;
+				Restore(batch);
+				batch.status = "inactive";
+				batch.retryFrames = 0;
+			}
+			m.visible.swap(m.pendingList);
+			m.cells = attached;
+		}
+
 		void Update(Manager& m)
 		{
 			auto enabled = m.enabled.load() && !m.reset.exchange(false);
+			if (m.byCell)
+				SelectCells(m, enabled);
+			m.candidates = static_cast<uint32_t>(m.visible.size());
+			++m.updates;
+			m.visits += m.visible.size();
 			bool loaded = false;
 			uint32_t groups = 0, sources = 0, failures = 0;
 			bool changed = false;
 			uint32_t sourceRejects = 0, lightRejects = 0, cooling = 0, queued = 0;
 			const size_t start = m.nextLoad;
-			for (size_t offset = 0; offset < m.batches.size(); ++offset) {
-				const auto index = (start + offset) % m.batches.size();
-				auto& b = m.batches[index];
+			for (size_t offset = 0; offset < m.visible.size(); ++offset) {
+				const auto index = (start + offset) % m.visible.size();
+				auto& b = m.batches[m.visible[index]];
 				const bool hadLoad = loaded;
-				auto state = Check(b, enabled, loaded);
+				auto state = Check(m, b, enabled, loaded);
 				if (loaded && !hadLoad) {
-					m.nextLoad = (index + 1) % m.batches.size();
+					m.nextLoad = (index + 1) % m.visible.size();
 					++m.modelAttempts;
 					if (state != "active")
 						++m.outputRejects;
@@ -534,9 +646,9 @@ namespace OfflineBatches
 			return;
 		SKSE::GetTaskInterface()->AddTask([m] {
 			using Clock = std::chrono::steady_clock;
-			auto start = m->trace ? Clock::now() : Clock::time_point{};
+			auto start = (m->trace || m->byCell) ? Clock::now() : Clock::time_point{};
 			Update(*m);
-			if (m->trace)
+			if (m->trace || m->byCell)
 				updateNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count(), std::memory_order_relaxed);
 			m->pending.store(false);
 		});
@@ -584,6 +696,9 @@ namespace OfflineBatches
 			{ "groups", m->batches.size() }, { "active", m->active.load() }, { "sources", m->sources.load() },
 			{ "failures", m->failures.load() }, { "diagnostics", m->trace }, { "frames", frames.load() },
 			{ "updateNs", updateNs.load() },
+			{ "byCell", m->byCell }, { "cells", m->cells.load() }, { "candidates", m->candidates.load() },
+			{ "updates", m->updates.load() }, { "visits", m->visits.load() }, { "restored", m->restored.load() },
+			{ "verified", m->verified.load() },
 			{ "sourceRejects", m->sourceRejects.load() }, { "lightRejects", m->lightRejects.load() },
 			{ "outputCooldown", m->coolingDown.load() }, { "queuedGroups", m->queuedGroups.load() },
 			{ "modelAttempts", m->modelAttempts.load() }, { "outputRejects", m->outputRejects.load() },
