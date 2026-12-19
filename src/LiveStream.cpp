@@ -5,6 +5,7 @@
 #include "LiveStreamUtilityCode.h"
 #include "LiveStreamSnapshotPacket.h"
 #include "State.h"
+#include "Util.h"
 
 #include <array>
 #include <atomic>
@@ -36,7 +37,10 @@ namespace LiveStream
 			Resources, Eligible, Groups, GroupMembers, NativeReplays, StreamDraws, SavedCalls,
 			Frames, DrawsOutside, ShaderVariant, ShaderCode, PipelineStages, PipelineStreamOutput,
 			PipelineOutput, PipelineDepthState, PipelineRasterState, PipelineInput, PipelineBoundIdentity,
-			SnapshotCopies, SnapshotDispatches, SnapshotPositionScans, SnapshotGroupFallbacks, SnapshotNoFollowing, Count
+			SnapshotCopies, SnapshotDispatches, SnapshotPositionScans, SnapshotGroupFallbacks, SnapshotNoFollowing,
+			SnapshotLegacyShape, SnapshotLegacyVertex, SnapshotLegacyPrecision, SnapshotLayoutUnobserved,
+			SnapshotLayoutUnsupported, SnapshotInvalidVertexStride, SnapshotVertexBufferBudget,
+			SnapshotVertexRange, SnapshotPositionBufferAllocation, SnapshotPositionViewAllocation, Count
 		};
 		constexpr std::array names{
 			"seen", "outsideOpaqueUtility", "ineligibleGeometry", "looseCandidates", "looseAdjacentPairs",
@@ -45,7 +49,10 @@ namespace LiveStream
 			"omittedDrawIndexed", "completedFrames", "outsideCascade", "shaderVariant", "shaderBytecode",
 			"pipelineStagesOrPredication", "pipelineStreamOutput", "pipelineOutput", "pipelineDepthState",
 			"pipelineRasterState", "pipelineInput", "pipelineBoundIdentity",
-			"snapshotCopies", "snapshotDispatches", "snapshotPositionScans", "snapshotGroupFallbacks", "snapshotNoFollowingGeometry"
+			"snapshotCopies", "snapshotDispatches", "snapshotPositionScans", "snapshotGroupFallbacks", "snapshotNoFollowingGeometry",
+			"snapshotLegacyShapeRejected", "snapshotLegacyVertexRejected", "snapshotLegacyFullPrecisionRejected",
+			"snapshotLayoutUnobserved", "snapshotLayoutUnsupported", "snapshotInvalidVertexStride", "snapshotVertexBufferBudget",
+			"snapshotVertexRange", "snapshotPositionBufferAllocation", "snapshotPositionViewAllocation"
 		};
 		static_assert(names.size() == Count);
 		std::array<std::atomic<uint64_t>, Count> counters{};
@@ -54,6 +61,42 @@ namespace LiveStream
 		std::atomic<uint32_t> remaining{};
 		std::atomic<uint32_t> renderThread{};
 		std::mutex controlMutex;
+
+		enum class PositionLayout : uint32_t { Unobserved, Unsupported, SlotZeroFloat4 };
+		constexpr GUID positionLayoutTag{ 0x924ad61b, 0x393a, 0x4af5, { 0x91, 0x73, 0x37, 0x1e, 0x42, 0x51, 0x9f, 0x46 } };
+		bool layoutWitnessInstalled{};
+
+		struct CreateObservedInputLayout
+		{
+			static HRESULT WINAPI thunk(ID3D11Device* device, const D3D11_INPUT_ELEMENT_DESC* elements,
+				UINT count, const void* shader, SIZE_T shaderBytes, ID3D11InputLayout** result)
+			{
+				const auto hr = func(device, elements, count, shader, shaderBytes, result);
+				if (SUCCEEDED(hr) && elements && result && *result) {
+					auto proof = PositionLayout::Unsupported;
+					for (UINT i = 0; i < count; ++i) {
+						const auto& e = elements[i];
+						if (!e.SemanticName || _stricmp(e.SemanticName, "POSITION") || e.SemanticIndex)
+							continue;
+						if (e.Format == DXGI_FORMAT_R32G32B32A32_FLOAT && !e.InputSlot && !e.AlignedByteOffset &&
+							e.InputSlotClass == D3D11_INPUT_PER_VERTEX_DATA && !e.InstanceDataStepRate)
+							proof = PositionLayout::SlotZeroFloat4;
+						break;
+					}
+					(*result)->SetPrivateData(positionLayoutTag, sizeof(proof), &proof);
+				}
+				return hr;
+			}
+			static inline REL::Relocation<decltype(thunk)> func;
+		};
+
+		PositionLayout ReadLayoutWitness(ID3D11InputLayout* layout) noexcept
+		{
+			PositionLayout proof{};
+			UINT bytes = sizeof(proof);
+			const auto result = layout->GetPrivateData(positionLayoutTag, &bytes, &proof);
+			return SUCCEEDED(result) && bytes == sizeof(proof) ? proof : PositionLayout::Unobserved;
+		}
 
 		struct ConstantsRange
 		{
@@ -73,7 +116,8 @@ namespace LiveStream
 			D3D11_VIEWPORT viewport{};
 			D3D11_RECT scissor{};
 			UINT stride{}, scissorCount{}, stencil{}, count{}, first{}, cascade{}, descriptor{}, vertexCount{};
-			bool boundsFormat{};
+			PositionLayout positionLayout{};
+			bool legacyTriShape{}, legacyVertex{}, legacyFullPrecision{};
 			INT base{};
 			DXGI_FORMAT format{};
 			bool SamePacket(const DrawState& other) const noexcept
@@ -82,7 +126,7 @@ namespace LiveStream
 					base == other.base && stride == other.stride && format == other.format && layout == other.layout &&
 					vs == other.vs && depth == other.depth && test == other.test && stencil == other.stencil &&
 					raster == other.raster && cascade == other.cascade && descriptor == other.descriptor &&
-					vertexCount == other.vertexCount && boundsFormat == other.boundsFormat &&
+					vertexCount == other.vertexCount && positionLayout == other.positionLayout &&
 					scissorCount == other.scissorCount &&
 					!std::memcmp(&viewport, &other.viewport, sizeof(viewport)) &&
 					!std::memcmp(&scissor, &other.scissor, sizeof(scissor));
@@ -285,9 +329,36 @@ namespace LiveStream
 				bool snapshotReady = false;
 				if (UsesSnapshot(mode) && groupSize > 1) {
 					bool scanned = false;
+					const bool culling = mode == Mode::SnapshotCull;
+					if (culling) {
+						if (!queued.legacyTriShape)
+							Inc(SnapshotLegacyShape);
+						if (!queued.legacyVertex)
+							Inc(SnapshotLegacyVertex);
+						if (!queued.legacyFullPrecision)
+							Inc(SnapshotLegacyPrecision);
+					}
+					using Scan = GpuCasterSnapshot::ScanRejection;
+					Scan denial{};
 					snapshotReady = snapshotStream.Prepare(groupSize, queued.vertex.Get(), queued.stride,
 						queued.vertexCount, queued.count, queued.first, queued.base,
-						mode == Mode::SnapshotCull && queued.boundsFormat, &scanned);
+						culling && queued.positionLayout == PositionLayout::SlotZeroFloat4, &scanned, &denial);
+					if (culling && snapshotReady && !scanned) {
+						if (queued.positionLayout == PositionLayout::Unobserved)
+							Inc(SnapshotLayoutUnobserved);
+						else if (queued.positionLayout == PositionLayout::Unsupported)
+							Inc(SnapshotLayoutUnsupported);
+						else if (denial == Scan::InvalidStride)
+							Inc(SnapshotInvalidVertexStride);
+						else if (denial == Scan::Budget)
+							Inc(SnapshotVertexBufferBudget);
+						else if (denial == Scan::Range)
+							Inc(SnapshotVertexRange);
+						else if (denial == Scan::BufferAllocation)
+							Inc(SnapshotPositionBufferAllocation);
+						else if (denial == Scan::ViewAllocation)
+							Inc(SnapshotPositionViewAllocation);
+					}
 					if (snapshotReady)
 						Inc(SnapshotDispatches);
 					else
@@ -445,6 +516,19 @@ namespace LiveStream
 		}
 	}
 
+	void InstallLayoutWitness(ID3D11DeviceContext* ctx)
+	{
+		if (!ctx || layoutWitnessInstalled ||
+			!std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\LiveStream.enable)"))
+			return;
+		ComPtr<ID3D11Device> device;
+		ctx->GetDevice(device.GetAddressOf());
+		if (device) {
+			stl::detour_vfunc<11, CreateObservedInputLayout>(device.Get());
+			layoutWitnessInstalled = true;
+		}
+	}
+
 	bool Enabled() noexcept { return active.load(std::memory_order_relaxed) != Mode::Off; }
 	bool Busy() noexcept { return request.load(std::memory_order_acquire) != Mode::Off || Enabled(); }
 
@@ -558,8 +642,9 @@ namespace LiveStream
 		draw.cascade = *cascade;
 		draw.vertexCount = shape->GetTrishapeRuntimeData().vertexCount;
 		using Vertex = RE::BSGraphics::Vertex;
-		draw.boundsFormat = shape->GetType().get() == RE::BSGeometry::Type::kTriShape &&
-			geo.vertexDesc.HasFlag(Vertex::VF_VERTEX) && geo.vertexDesc.HasFlag(Vertex::VF_FULLPREC);
+		draw.legacyTriShape = shape->GetType().get() == RE::BSGeometry::Type::kTriShape;
+		draw.legacyVertex = geo.vertexDesc.HasFlag(Vertex::VF_VERTEX);
+		draw.legacyFullPrecision = geo.vertexDesc.HasFlag(Vertex::VF_FULLPREC);
 		const auto pipelineResult = ReadState(ctx, draw);
 		if (pipelineResult != Eligible) {
 			Inc(pipelineResult);
@@ -571,6 +656,8 @@ namespace LiveStream
 			Inc(PipelineBoundIdentity);
 			return reject(Pipeline);
 		}
+		if (mode == Mode::SnapshotCull)
+			draw.positionLayout = ReadLayoutWitness(draw.layout.Get());
 		if (!gpu.context || gpu.context.Get() != ctx) {
 			if (mode == Mode::Audit) {
 				gpu = {};

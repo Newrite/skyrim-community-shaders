@@ -587,6 +587,7 @@ namespace DrawSurvey
 		if (!ctx || phase.load() != Phase::Off || !EnabledAtStartup() || !InstallIndexed(ctx))
 			return;
 		immediate = ctx;
+		LiveStream::InstallLayoutWitness(ctx);
 		stl::detour_vfunc<13, Draw>(ctx);
 		stl::detour_vfunc<20, IndexedInstances>(ctx);
 		stl::detour_vfunc<21, Instances>(ctx);

@@ -162,24 +162,35 @@ namespace GpuCasterSnapshot
 	}
 
 	bool Stream::Prepare(uint32_t instances, ID3D11Buffer* positions, uint32_t stride,
-		uint32_t vertexCount, uint32_t indices, uint32_t first, int32_t base, bool cull, bool* scannedPositions) noexcept
+		uint32_t vertexCount, uint32_t indices, uint32_t first, int32_t base, bool cull, bool* scannedPositions, ScanRejection* unavailable) noexcept
 	{
 		if (scannedPositions)
 			*scannedPositions = false;
+		if (unavailable)
+			*unavailable = ScanRejection::None;
+		const auto rejectScan = [&](ScanRejection reason) {
+			cull = false;
+			if (unavailable)
+				*unavailable = reason;
+		};
 		auto* d = data_.get();
 		if (!d || d->thread != GetCurrentThreadId() || instances < 2 || instances != d->captured ||
 			!indices || indices % 3 || first % 3)
 			return false;
 		auto* context = d->context.Get();
 		D3D11_BUFFER_DESC vb{};
-		if (cull && positions && stride >= 16 && !(stride % 4) && vertexCount) {
-			positions->GetDesc(&vb);
-			// Cover every addressable vertex in the native slot, including any
-			// padding interpreted as a vertex. Never cap a participating range.
-			if (vb.ByteWidth > 1024 * 1024 || vb.ByteWidth % stride || vb.ByteWidth < uint64_t(vertexCount) * stride)
-				cull = false;
-		} else {
-			cull = false;
+		if (cull) {
+			if (!positions || stride < 16 || stride % 4)
+				rejectScan(ScanRejection::InvalidStride);
+			else {
+				positions->GetDesc(&vb);
+				// Cover every addressable vertex in the native slot. Never
+				// truncate the scan at an allocation budget or partial stride.
+				if (vb.ByteWidth > 1024 * 1024)
+					rejectScan(ScanRejection::Budget);
+				else if (!vertexCount || vb.ByteWidth % stride || vb.ByteWidth < uint64_t(vertexCount) * stride)
+					rejectScan(ScanRejection::Range);
+			}
 		}
 		if (cull && (d->positionBytes != vb.ByteWidth || !d->packedPositions)) {
 			d->packedPositions.Reset();
@@ -189,9 +200,10 @@ namespace GpuCasterSnapshot
 				desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
 				desc.BufferEx.NumElements = vb.ByteWidth / 4;
 				desc.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
-				cull = SUCCEEDED(d->device->CreateShaderResourceView(d->positions.Get(), &desc, d->packedPositions.GetAddressOf()));
+				if (FAILED(d->device->CreateShaderResourceView(d->positions.Get(), &desc, d->packedPositions.GetAddressOf())))
+					rejectScan(ScanRejection::ViewAllocation);
 			} else {
-				cull = false;
+				rejectScan(ScanRejection::BufferAllocation);
 			}
 			d->positionBytes = cull ? vb.ByteWidth : 0;
 		}

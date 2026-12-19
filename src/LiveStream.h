@@ -9,6 +9,7 @@ namespace RE { class BSRenderPass; }
 namespace LiveStream
 {
 	using IndexedCall = void (*)(ID3D11DeviceContext*, uint32_t, uint32_t, int32_t);
+	void InstallLayoutWitness(ID3D11DeviceContext*);
 	bool Busy() noexcept;
 	bool Enabled() noexcept;
 	void BeginFrame(ID3D11DeviceContext*) noexcept;
