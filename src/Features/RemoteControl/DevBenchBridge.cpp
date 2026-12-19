@@ -29,6 +29,7 @@
 #	include "LabIndirect.h"
 #	include "LabInstances.h"
 #	include "LiveStream.h"
+#	include "LabPresentHealth.h"
 #	include "WaterBatch.h"
 #	include "ShadowLab.h"
 #	include "LabTransforms.h"
@@ -401,6 +402,9 @@ namespace
 			return json{
 				{ "plugin", "CommunityShaders" },
 				{ "frame_count", EnqueuedFrame() },
+				{ "presented", LabPresentHealth::succeeded.load() },
+				{ "presentFailure", LabPresentHealth::firstFailure.load() },
+				{ "removalReason", LabPresentHealth::removalReason.load() },
 			};
 		}
 		if (kind == "profiler") {
@@ -445,6 +449,9 @@ namespace
 					{ "totalGpuMs", profiler->GetTotalTimeMs() },
 					{ "totalCpuMs", profiler->GetCpuTotalTimeMs() },
 					{ "frame_count", EnqueuedFrame() },
+				{ "presented", LabPresentHealth::succeeded.load() },
+				{ "presentFailure", LabPresentHealth::firstFailure.load() },
+				{ "removalReason", LabPresentHealth::removalReason.load() },
 					{ "passes", passes },
 				};
 			});
@@ -469,6 +476,9 @@ namespace
 				{ "failedTasks", cache->GetFailedTasks() },
 				{ "currentFailedCount", cache->GetCurrentFailedCount() },
 				{ "frame_count", EnqueuedFrame() },
+				{ "presented", LabPresentHealth::succeeded.load() },
+				{ "presentFailure", LabPresentHealth::firstFailure.load() },
+				{ "removalReason", LabPresentHealth::removalReason.load() },
 			};
 		}
 		return json{ { "error", "unknown kind" }, { "kind", kind }, { "supported", json::array({ "state", "shadercache", "profiler" }) } };

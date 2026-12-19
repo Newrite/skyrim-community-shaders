@@ -1,4 +1,5 @@
 #include "Hooks.h"
+#include "LabPresentHealth.h"
 #include "OfflineBatches.h"
 #include "DrawSurvey.h"
 #include "LabShadow.h"
@@ -544,6 +545,18 @@ struct IDXGISwapChain_Present
 			[&](IDXGISwapChain* swapChain, UINT syncInterval, UINT presentFlags) {
 				return func(swapChain, syncInterval, presentFlags);
 			});
+
+		if (retval == S_OK && (Flags & DXGI_PRESENT_TEST) == 0) {
+			LabPresentHealth::succeeded.fetch_add(1, std::memory_order_relaxed);
+		} else if (FAILED(retval) && retval != DXGI_ERROR_WAS_STILL_DRAWING) {
+			uint32_t expected = 0;
+			if (LabPresentHealth::firstFailure.compare_exchange_strong(expected, static_cast<uint32_t>(retval))) {
+				const auto reason = globals::d3d::device ? globals::d3d::device->GetDeviceRemovedReason() : E_POINTER;
+				LabPresentHealth::removalReason.store(static_cast<uint32_t>(reason));
+				logger::error("[Present] Failure 0x{:08X}, device status 0x{:08X}. Discard this session.",
+					static_cast<uint32_t>(retval), static_cast<uint32_t>(reason));
+			}
+		}
 
 		globals::state->Reset();
 
