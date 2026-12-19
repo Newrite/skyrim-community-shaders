@@ -410,7 +410,9 @@ private:
 	bool UploadSliceTable(ID3D11DeviceContext* ctx);
 
 	/** @brief Culls every visible bucket from the shared pools in one dispatch. Returns false if its inputs cannot be created. */
-	bool DispatchCull(ID3D11DeviceContext* ctx);
+	bool DispatchCull(ID3D11DeviceContext* ctx, uint32_t& submittedGroups);
+	void ClearSharedTrialShaders();
+	json ControlSharedTrial(const json& args, std::string_view command);
 
 	/** @brief Grows the slotted per-bucket constant buffer to hold at least `slots` entries. */
 	bool EnsureCullBucketCapacity(uint32_t slots);
@@ -448,6 +450,10 @@ private:
 
 	winrt::com_ptr<ID3D11ComputeShader> cullCS;
 	winrt::com_ptr<ID3D11ComputeShader> adaptiveCullCS;
+	winrt::com_ptr<ID3D11ComputeShader> plainTrialCullCS;
+	winrt::com_ptr<ID3D11ComputeShader> plainTrialAdaptiveCullCS;
+	bool cullCSIsShared = false;
+	bool adaptiveCullCSIsShared = false;
 	// Cache invalidation permits another compile attempt after a failure.
 	bool cullCSFailed = false;
 	bool adaptiveCullCSFailed = false;

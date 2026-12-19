@@ -1,4 +1,5 @@
 #include "Features/GrassOptimizations.h"
+#include "Features/GrassTrial.h"
 #include "Profiler.h"
 #include "State.h"
 
@@ -128,32 +129,47 @@ void GrassOptimizations::CullGrass(const RE::NiCamera* camera, const CullView& v
 
 namespace
 {
-	ID3D11ComputeShader* CompileCull(bool adaptive)
+	GrassTrial sharedTrial;
+
+	bool SharedLookupAtStartup()
 	{
 		static const bool share = [] {
 			const bool enabled = bool(std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\GrassSharedLookup.enable)"));
 			logger::info("[GRASS OPTIMIZATIONS] Per-group lookup {}", enabled ? "enabled" : "off");
 			return enabled;
 		}();
+		return share;
+	}
+
+	ID3D11ComputeShader* CompileCullVariant(bool adaptive, bool share)
+	{
 		std::vector<std::pair<const char*, const char*>> defines;
 		if (adaptive)
 			defines.emplace_back("GRASS_ADAPTIVE_LOD", "1");
-		constexpr auto path = LR"(Data\Shaders\GrassOptimizations\GrassCullingCS.hlsl)";
-		if (share) {
+		if (share)
 			defines.emplace_back("GRASS_SHARED_LOOKUP", "1");
-			if (auto* shared = Util::CompileShader(path, defines, "cs_5_0"))
-				return static_cast<ID3D11ComputeShader*>(shared);
-			logger::warn("[GRASS OPTIMIZATIONS] Per-group lookup failed to compile, using baseline");
-			defines.pop_back();
-		}
+		constexpr auto path = LR"(Data\Shaders\GrassOptimizations\GrassCullingCS.hlsl)";
 		return static_cast<ID3D11ComputeShader*>(Util::CompileShader(path, defines, "cs_5_0"));
+	}
+
+	ID3D11ComputeShader* CompileCull(bool adaptive, bool& usedShared)
+	{
+		usedShared = false;
+		if (SharedLookupAtStartup()) {
+			if (auto* shared = CompileCullVariant(adaptive, true)) {
+				usedShared = true;
+				return shared;
+			}
+			logger::warn("[GRASS OPTIMIZATIONS] Per-group lookup failed to compile, using baseline");
+		}
+		return CompileCullVariant(adaptive, false);
 	}
 }
 
 ID3D11ComputeShader* GrassOptimizations::GetCullCS()
 {
 	if (!cullCS && !cullCSFailed) {
-		cullCS.attach(CompileCull(false));
+		cullCS.attach(CompileCull(false, cullCSIsShared));
 		if (!cullCS) {
 			cullCSFailed = true;
 			logger::error("[GRASS OPTIMIZATIONS] cull CS load failed; optimized drawing disabled");
@@ -166,7 +182,7 @@ ID3D11ComputeShader* GrassOptimizations::GetCullCS()
 ID3D11ComputeShader* GrassOptimizations::GetAdaptiveCullCS()
 {
 	if (!adaptiveCullCS && !adaptiveCullCSFailed) {
-		adaptiveCullCS.attach(CompileCull(true));
+		adaptiveCullCS.attach(CompileCull(true, adaptiveCullCSIsShared));
 		adaptiveCullCSFailed = !adaptiveCullCS;
 		if (adaptiveCullCSFailed)
 			logger::warn("[GRASS OPTIMIZATIONS] adaptive cull shader unavailable; using configured LOD thresholds");
@@ -174,7 +190,40 @@ ID3D11ComputeShader* GrassOptimizations::GetAdaptiveCullCS()
 	return adaptiveCullCS.get();
 }
 
-bool GrassOptimizations::DispatchCull(ID3D11DeviceContext* ctx)
+void GrassOptimizations::ClearSharedTrialShaders()
+{
+	sharedTrial.Control(json::object(), "cancel", false);
+	plainTrialCullCS = nullptr;
+	plainTrialAdaptiveCullCS = nullptr;
+	cullCSIsShared = false;
+	adaptiveCullCSIsShared = false;
+}
+
+json GrassOptimizations::ControlSharedTrial(const json& args, std::string_view command)
+{
+	const bool available = loaded && OwnsGrass() && SharedLookupAtStartup();
+	if (command == "prepare") {
+		if (!available)
+			return { { "error", "Loaded and active Grass Optimizations with the startup marker required" } };
+		if (sharedTrial.Control(args, "status", true).value("active", false))
+			return { { "error", "Cancel the active override before preparing shaders" } };
+		if (!GetCullCS() || !GetAdaptiveCullCS() || !cullCSIsShared || !adaptiveCullCSIsShared)
+			return { { "error", "The shared GPU variants did not compile" } };
+		if (!plainTrialCullCS)
+			plainTrialCullCS.attach(CompileCullVariant(false, false));
+		if (!plainTrialAdaptiveCullCS)
+			plainTrialAdaptiveCullCS.attach(CompileCullVariant(true, false));
+		if (!plainTrialCullCS || !plainTrialAdaptiveCullCS)
+			return { { "error", "The baseline GPU variants did not compile" } };
+	}
+	const bool ready = available && cullCSIsShared && adaptiveCullCSIsShared &&
+	                   plainTrialCullCS && plainTrialAdaptiveCullCS;
+	auto result = sharedTrial.Control(args, command, command == "set" ? ready : available);
+	result["prepared"] = ready;
+	return result;
+}
+
+bool GrassOptimizations::DispatchCull(ID3D11DeviceContext* ctx, uint32_t& submittedGroups)
 {
 	static_assert((size_t)GrassMeshLibrary::LODTier::kMiddle == 0 && (size_t)GrassMeshLibrary::LODTier::kFar == 1 && kTierCount == 3,
 		"GrassCullingCS tiers must match LODTier");
@@ -218,6 +267,7 @@ bool GrassOptimizations::DispatchCull(ID3D11DeviceContext* ctx)
 	ID3D11UnorderedAccessView* output = bucketStore.cullOutput.records->uav.get();
 	ctx->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
 	ctx->Dispatch(params.dispatchWidth, (params.groupCount + params.dispatchWidth - 1) / params.dispatchWidth, 1);
+	submittedGroups = params.groupCount;
 
 	return true;
 }
@@ -679,7 +729,16 @@ void GrassOptimizations::UploadCullState(ID3D11DeviceContext* ctx, CullParamsCB&
 
 	ID3D11Buffer* paramsCB = cullParamsCB->CB();
 	ctx->CSSetConstantBuffers(0, 1, &paramsCB);
-	ctx->CSSetShader(adaptiveShader ? adaptiveShader : cullCS.get(), nullptr, 0);
+	auto* shader = adaptiveShader ? adaptiveShader : cullCS.get();
+	bool effective = adaptiveShader ? adaptiveCullCSIsShared : cullCSIsShared;
+	const auto trial = SharedLookupAtStartup() ? sharedTrial.Resolve(true) : GrassTrial::Ticket{};
+	if (trial.id && !trial.enabled) {
+		if (auto* plain = adaptiveShader ? plainTrialAdaptiveCullCS.get() : plainTrialCullCS.get()) {
+			shader = plain;
+			effective = false;
+		}
+	}
+	ctx->CSSetShader(shader, nullptr, 0);
 
 	const uint32_t argumentCount = (uint32_t)visibleBuckets.size() * kTierCount * kArgsStride / sizeof(uint32_t);
 	cullArguments.assign(argumentCount, 0);
@@ -701,7 +760,10 @@ void GrassOptimizations::UploadCullState(ID3D11DeviceContext* ctx, CullParamsCB&
 	ID3D11UnorderedAccessView* argumentsUAV = bucketStore.arguments->uav.get();
 	ctx->CSSetUnorderedAccessViews(1, 1, &argumentsUAV, nullptr);
 
-	const bool dispatched = DispatchCull(ctx);
+	uint32_t submittedGroups = 0;
+	const bool dispatched = DispatchCull(ctx, submittedGroups);
+	if (dispatched && shader && submittedGroups)
+		sharedTrial.Publish(trial, effective, submittedGroups);
 
 	ID3D11UnorderedAccessView* nullUAVs[2] = {};
 	ctx->CSSetUnorderedAccessViews(0, (UINT)std::size(nullUAVs), nullUAVs, nullptr);
