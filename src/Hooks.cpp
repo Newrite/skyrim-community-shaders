@@ -8,6 +8,7 @@
 #include "Deferred.h"
 #include "LabInstances.h"
 #include "LiveStream.h"
+#include "WaterBatch.h"
 #include "LabTransforms.h"
 #include "LabTriangleUpload.h"
 #include "Features/TerrainBlending.h"
@@ -527,6 +528,7 @@ struct IDXGISwapChain_Present
 		// Nsight Perf passes span one frame's rendering: ended before the overlay and Present, begun after.
 		NvPerf::OnPresentBegin();
 		LabTransforms::EndFrame();
+		WaterBatch::EndFrame(globals::d3d::context);
 		LiveStream::EndFrame(globals::d3d::context);
 		LabInstances::EndFrame();
 		DrawSurvey::EndFrame();
@@ -555,6 +557,7 @@ struct IDXGISwapChain_Present
 		LabTransforms::BeginFrame(!globals::state->IsMainOrLoadingMenuOpen());
 		LabShadow::BeginFrame(globals::d3d::context);
 		LiveStream::BeginFrame(globals::d3d::context);
+		WaterBatch::BeginFrame(globals::d3d::context);
 		DrawSurvey::BeginFrame();
 		LabDepth::BeginFrame(globals::d3d::context);
 		if (LabDepth::OcclusionBusy())

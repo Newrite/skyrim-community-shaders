@@ -6,6 +6,8 @@
 #include "LabTriangleOrder.h"
 #include "LabInstances.h"
 #include "LiveStream.h"
+#include "WaterBatch.h"
+#include <wrl/client.h>
 #include "ShadowLab.h"
 
 #include "EngineFixes/WaterReflectionCubemapFix.h"
@@ -108,7 +110,7 @@ namespace DrawSurvey
 		thread_local std::vector<UtilityTag> utilityTags;
 		// Latched on the immediate thread after Present. Leave deferred contexts
 		// alone, including callers sharing the installed D3D vtable.
-		enum class Trial : uint8_t { None, Indirect, Instances, Shadows, Stream };
+		enum class Trial : uint8_t { None, Indirect, Instances, Shadows, Stream, Water };
 		thread_local Trial trial = Trial::None;
 
 		bool ShadowDraw(Context* ctx, uint32_t kind, uint32_t n, uint32_t instances, uint32_t first,
@@ -157,6 +159,7 @@ namespace DrawSurvey
 			case Trial::Indirect: LabIndirect::CancelTag(); break;
 			case Trial::Instances: LabInstances::Barrier(ctx); break;
 			case Trial::Stream: LiveStream::Flush(ctx); break;
+			case Trial::Water: WaterBatch::Flush(ctx); break;
 			case Trial::Shadows: ShadowDraw(ctx, kind, n, instances, first, base, nullptr); break;
 			default: break;
 			}
@@ -350,6 +353,11 @@ namespace DrawSurvey
 		{
 			static void WINAPI thunk(Context* ctx, UINT n, UINT first, INT base)
 			{
+				if (trial == Trial::Water && ctx == immediate &&
+					WaterBatch::Indexed(ctx, n, first, base, [](Context* c, uint32_t count, uint32_t begin, int32_t offset) {
+						Indexed::func(c, count, begin, offset);
+					}))
+					return;
 				if (trial == Trial::Stream && ctx == immediate) {
 					const auto cascade = LabShadow::CurrentCascade();
 					const auto* shader = globals::state->currentShader;
@@ -454,10 +462,31 @@ namespace DrawSurvey
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
+		template <bool Begin>
+		struct HardwareQuery
+		{
+			static void WINAPI thunk(Context* ctx, ID3D11Asynchronous* query)
+			{
+				if (ctx == immediate && query) {
+					Microsoft::WRL::ComPtr<ID3D11Query> typed;
+					if (SUCCEEDED(query->QueryInterface(IID_PPV_ARGS(typed.GetAddressOf())))) {
+						D3D11_QUERY_DESC desc{};
+						typed->GetDesc(&desc);
+						if (desc.Query == D3D11_QUERY_OCCLUSION || desc.Query == D3D11_QUERY_OCCLUSION_PREDICATE ||
+							desc.Query == D3D11_QUERY_PIPELINE_STATISTICS)
+							WaterBatch::Query(ctx, Begin);
+					}
+				}
+				func(ctx, query);
+			}
+			static inline REL::Relocation<decltype(thunk)> func;
+		};
 		struct DepthClear
 		{
 			static void WINAPI thunk(Context* ctx, ID3D11DepthStencilView* view, UINT flags, FLOAT depth, UINT8 stencil)
 			{
+				if (trial == Trial::Water && ctx == immediate)
+					WaterBatch::Flush(ctx);
 				if (trial == Trial::Stream && ctx == immediate)
 					LiveStream::Flush(ctx);
 				func(ctx, view, flags, depth, stencil);
@@ -567,6 +596,10 @@ namespace DrawSurvey
 		stl::detour_vfunc<41, Dispatch>(ctx);
 		stl::detour_vfunc<42, Indirect<8>>(ctx);
 		stl::detour_vfunc<53, DepthClear>(ctx);
+		if (std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\WaterBatch.enable)")) {
+			stl::detour_vfunc<27, HardwareQuery<true>>(ctx);
+			stl::detour_vfunc<28, HardwareQuery<false>>(ctx);
+		}
 		ShadowLab::HooksInstalled(ctx, true);
 		phase.store(Phase::Idle);
 		logger::info("[DrawSurvey] immediate context capture enabled");
@@ -744,7 +777,9 @@ namespace DrawSurvey
 	{
 		trial = Trial::None;
 		if (Installed()) {
-			if (LiveStream::Enabled()) {
+			if (WaterBatch::Active()) {
+				trial = Trial::Water;
+			} else if (LiveStream::Enabled()) {
 				trial = Trial::Stream;
 				utilityCapture = true;
 			} else if (ShadowLab::Active()) {

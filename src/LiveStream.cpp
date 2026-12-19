@@ -650,9 +650,9 @@ namespace LiveStream
 				return { { "error", "Expected integer frames and a mode string" } };
 			const auto frames = args.value("frames", 4);
 			const auto mode = args.value("mode", "audit");
-			if (frames < 1 || frames > 120 || (mode != "apply" && mode != "audit" &&
+			if (frames < 1 || frames > 6000 || (mode != "apply" && mode != "audit" &&
 					mode != "snapshot" && mode != "snapshot-cull"))
-				return { { "error", "Use 1–120 frames with audit, apply, snapshot or snapshot-cull" } };
+				return { { "error", "Use 1–6000 frames with audit, apply, snapshot or snapshot-cull" } };
 			for (auto& count : counters)
 				count.store(0, std::memory_order_relaxed);
 			remaining.store(frames, std::memory_order_relaxed);

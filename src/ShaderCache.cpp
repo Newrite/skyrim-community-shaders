@@ -3214,6 +3214,34 @@ namespace SIE
 		return nullptr;
 	}
 
+	// Standalone lab permutations keep the normal water defines and include
+	// resolver. Never publish them under a regular CS shader cache key.
+	winrt::com_ptr<ID3DBlob> CompileWaterPacket(const RE::BSShader& shader, uint32_t descriptor, bool pixel)
+	{
+		if (shader.shaderType.get() != RE::BSShader::Type::Water || !globals::state->GetDefines()->empty() ||
+			ShaderCache::IsDebugCompile())
+			return {};
+		std::array<D3D_SHADER_MACRO, kMaxShaderDefines> defines{};
+		defines[0] = { pixel ? "PSHADER" : "VSHADER", nullptr };
+		defines[1] = { "EXTENDED_HORIZON_INDIRECT", nullptr };
+		SShaderCache::GetShaderDefines(shader, descriptor, std::span{ defines }.subspan(2));
+		const auto path = SShaderCache::GetShaderPath(shader.fxpFilename);
+		TrackingIncludeHandler handler(std::filesystem::path(path).parent_path());
+		uint32_t flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
+		if (globals::state->enablePartialPrecision.load(std::memory_order_relaxed))
+			flags |= D3DCOMPILE_PARTIAL_PRECISION;
+		if (globals::state->enableAvoidFlowControl.load(std::memory_order_relaxed))
+			flags |= D3DCOMPILE_AVOID_FLOW_CONTROL;
+		winrt::com_ptr<ID3DBlob> code, diagnostics;
+		if (FAILED(D3DCompileFromFile(path.c_str(), defines.data(), &handler, "main", pixel ? "ps_5_0" : "vs_5_0",
+				flags, 0, code.put(), diagnostics.put()))) {
+			logger::warn("[Water Packets] Compilation failed at {:08X}: {}", descriptor,
+				diagnostics ? static_cast<const char*>(diagnostics->GetBufferPointer()) : "no diagnostic");
+			return {};
+		}
+		return code;
+	}
+
 	std::string ShaderCache::GetDefinesString(const RE::BSShader& shader, uint32_t descriptor)
 	{
 		std::array<D3D_SHADER_MACRO, kMaxShaderDefines> defines{};
