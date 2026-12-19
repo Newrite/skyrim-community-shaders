@@ -345,7 +345,7 @@ namespace WaterBatch
 		{
 			std::array<Tile, capacity> tiles;
 			std::array<uint32_t, capacity> selection;
-			std::array<RE::BSRenderPass*, capacity> passes;
+			std::array<const RE::BSRenderPass*, capacity> passes;
 			uint32_t size{};
 			Draw a, b;
 			Draw* first = &a;
