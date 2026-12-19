@@ -68,11 +68,17 @@ namespace WaterBatch
 			WaterPackets::Backend packet;
 			std::array<Permutation, 3> programs;
 			bool ready{};
+			ComPtr<IUnknown> identity;
 			bool Init(Context* ctx)
 			{
-				if (context.Get() == ctx)
+				if (context.Get() == ctx && identity)
 					return ready;
-				*this = {};
+				ComPtr<IUnknown> key;
+				if (FAILED(ctx->QueryInterface(IID_PPV_ARGS(key.GetAddressOf()))))
+					return false;
+				if (identity)
+					return identity.Get() == key.Get() && ready;
+				identity = std::move(key);
 				if (FAILED(ctx->QueryInterface(IID_PPV_ARGS(context.GetAddressOf()))))
 					return false;
 				ComPtr<ID3D11Device> owner;

@@ -3,6 +3,7 @@
 
 #include <DirectXTex.h>
 #include <cmath>
+#include <fstream>
 
 #include "../I18n/I18n.h"
 #include "State.h"
@@ -771,7 +772,8 @@ void LinearLighting::Load()
 	stl::write_vfunc<0x6, SetupGeometry<RE::BSShader::Type::Particle>>(RE::VTABLE_BSParticleShader[0]);
 	stl::write_vfunc<0x6, SetupGeometry<RE::BSShader::Type::Water>>(RE::VTABLE_BSWaterShader[0]);
 	SKSE::GetTrampoline().write_call<6>(waterGeometryAddress, reinterpret_cast<uintptr_t>(WaterGeometryUpload::thunk));
-	if (REL::Module::get().version() == SKSE::RUNTIME_SSE_1_5_97) {
+	if (REL::Module::get().version() == SKSE::RUNTIME_SSE_1_5_97 &&
+		std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\WaterBatch.enable)")) {
 		const auto waterVertexGeometryAddress = REL::Module::get().base() + 0x12F6F87;
 		if (std::memcmp(reinterpret_cast<const void*>(waterVertexGeometryAddress), waterUnmapCall.data(), waterUnmapCall.size()) == 0 &&
 			SKSE::GetTrampoline().free_size() >= 16) {

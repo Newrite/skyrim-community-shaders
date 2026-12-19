@@ -110,7 +110,7 @@ namespace WaterNative
 				return nullptr;
 			}
 			const auto read = [&](unsigned slot, auto& output) {
-				const auto wordOffset = shader->constantTable[slot];
+				const auto wordOffset = static_cast<uint8_t>(shader->constantTable[slot]);
 				const size_t offset = 4 * wordOffset;
 				if (wordOffset == 0xff || offset > desc.ByteWidth || sizeof(output) > desc.ByteWidth - offset)
 					return false;
@@ -175,8 +175,9 @@ namespace WaterNative
 		if (pixel) {
 			if (thread.scope.phase == WaterPackets::Phase::Mask)
 				return;
-			auto* shader = state->customPixelShader;
-			if (!thread.pixel && globals::game::currentPixelShader && shader == *globals::game::currentPixelShader) {
+			// CS binds the replacement shader but retains the native upload table.
+			auto* shader = globals::game::currentPixelShader ? *globals::game::currentPixelShader : nullptr;
+			if (!thread.pixel && state->customPixelShader && shader) {
 				result.psGeometry = ReadBuffer(shader, supplied, [&](auto read) {
 					return read(0, result.tile.textureProjection) && read(7, result.reflectionPlane) &&
 					       read(9, result.projectionData);
@@ -188,8 +189,8 @@ namespace WaterNative
 				}
 			}
 		} else {
-			auto* shader = state->customVertexShader;
-			if (!thread.vertex && globals::game::currentVertexShader && shader == *globals::game::currentVertexShader) {
+			auto* shader = globals::game::currentVertexShader ? *globals::game::currentVertexShader : nullptr;
+			if (!thread.vertex && state->customVertexShader && shader) {
 				result.vsGeometry = ReadBuffer(shader, supplied, [&](auto read) {
 					const bool common = read(0, result.tile.worldViewProjection) && read(1, result.tile.world);
 					if (thread.scope.phase == WaterPackets::Phase::Mask)
