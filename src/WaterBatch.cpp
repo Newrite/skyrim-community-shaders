@@ -488,7 +488,9 @@ namespace WaterBatch
 			if ((run == Run::Mask && phase != Phase::Mask) || (tried & bit))
 				return false;
 			const bool probe = run == Run::Plain || run == Run::Args || run == Run::Single;
-			if (probe)
+			// Limit two is a smoke test. Submit at most one pair per phase
+			// before allowing a full list of Dispatch calls.
+			if (probe || limit == 2)
 				tried |= bit;
 			if (program.cleanRuns < 2) {
 				++stats.unqualified;
@@ -736,6 +738,8 @@ namespace WaterBatch
 			Send();
 			return false;
 		}
+		if ((run == Run::Mask && scope->phase != Phase::Mask) || (tried & WaterPackets::PhaseBit(scope->phase)))
+			return false;
 		gpu.packet.SetMode(run == Run::Audit ? WaterPackets::Mode::Observe : WaterPackets::Mode::Apply);
 		auto* draw = group.spare;
 		if (!draw->Read(*scope, payload)) {
