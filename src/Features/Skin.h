@@ -198,6 +198,9 @@ private:
 	winrt::com_ptr<ID3D11SamplerState> savedSampler;
 	bool samplerBound = false;
 	eastl::unique_ptr<ConstantBuffer> PerGeometryCB;
+	SkinMaterials::Parameters inactiveParameters{};
+	SkinData inactiveData{};
+	bool inactiveCached = false;
 	PerGeometryData uploadedPerGeometryData{};
 	bool perGeometryUploaded = false;
 	Editor editor;
@@ -218,6 +221,8 @@ private:
 	SkinMaterials::Material Compose(const std::string& a_key, const SkinCharacters::Customization* a_customization, Layer a_upTo);
 	void Prepare(GeometryEntry& a_entry, const SkinCharacters::State& a_state);
 	SkinData MakeData(const SkinMaterials::Parameters& a_parameters, bool a_head) const;
+	const SkinData& InactiveProfile();
+	void RestoreSamplerLocked();
 	GeometryEntry& Observe(RE::BSGeometry* a_geometry, RE::BSShaderProperty* a_property);
 
 	// Editor

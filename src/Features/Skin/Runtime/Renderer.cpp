@@ -22,7 +22,7 @@ void Skin::Invalidate(bool a_resources)
 void Skin::SetupResources()
 {
 	std::lock_guard lock(mutex);
-	RestoreSampler();
+	RestoreSamplerLocked();
 	detailSampler = nullptr;
 	PerGeometryCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<PerGeometryData>(), "Skin::PerGeometryCB");
 	perGeometryUploaded = false;
@@ -236,7 +236,7 @@ void Skin::Prepass()
 {
 	std::lock_guard lock(mutex);
 	const auto characters = SkinCharacters::Get();
-	RestoreSampler();
+	RestoreSamplerLocked();
 	const bool open = EditorWindow::GetSingleton()->open;
 	if (editor.open != open) {
 		// Drafts preview only while the editor is open.
@@ -302,9 +302,31 @@ Skin::SkinData Skin::GetCommonBufferData()
 	return MakeData(settings.DefaultProfile, false);
 }
 
+const Skin::SkinData& Skin::InactiveProfile()
+{
+	// SetupGeometry holds mutex. The editor can change individual values
+	// without a material revision, so compare the profile bits directly.
+	const auto& values = settings.DefaultProfile.values;
+	if (!inactiveCached || std::memcmp(values.data(), inactiveParameters.values.data(), values.size() * sizeof(float)) != 0) {
+		inactiveParameters = settings.DefaultProfile;
+		inactiveData = MakeData(inactiveParameters, false);
+		inactiveData.skinParams.w = 0;
+		inactiveCached = true;
+	}
+	// These two inputs are independent of the material parameters.
+	inactiveData.skinParams2.y = settings.ExtraSkinWetness;
+	inactiveData.wetParams = settings.WetParams;
+	return inactiveData;
+}
+
 void Skin::RestoreSampler()
 {
 	std::lock_guard lock(mutex);
+	RestoreSamplerLocked();
+}
+
+void Skin::RestoreSamplerLocked()
+{
 	if (samplerBound) {
 		auto* sampler = savedSampler.get();
 		globals::d3d::context->PSSetSamplers(15, 1, &sampler);
@@ -316,14 +338,14 @@ void Skin::RestoreSampler()
 void Skin::BSLightingShader_SetupGeometry(RE::BSRenderPass* a_pass)
 {
 	std::lock_guard lock(mutex);
-	RestoreSampler();
+	RestoreSamplerLocked();
 	pendingViews = {};
 	texturesDirty = true;
 	if (!PerGeometryCB)
 		return;
 	PerGeometryData data{};
 	const GeometryEntry* entry = nullptr;
-	if (a_pass && a_pass->geometry && !SkinSurfaces::IsRaceMenuOverlay(a_pass->geometry, a_pass->shaderProperty)) {
+	if (a_pass && a_pass->geometry && a_pass->shaderProperty && !SkinSurfaces::IsRaceMenuOverlay(a_pass->geometry, a_pass->shaderProperty)) {
 		// GetWetness walks the parent chain to find the actor; skip statics, which are never skinned.
 		if (a_pass->shaderProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kSkinned))
 			data.skinPerGeometry = GetWetness(a_pass->geometry);
@@ -332,8 +354,7 @@ void Skin::BSLightingShader_SetupGeometry(RE::BSRenderPass* a_pass)
 	}
 
 	if (!entry) {
-		data.profile = MakeData(settings.DefaultProfile, false);
-		data.profile.skinParams.w = 0;
+		data.profile = InactiveProfile();
 	} else if (!entry->ready || entry->revision != revision || entry->characterRevision != characterRevision) {
 		data.profile = MakeData(settings.DefaultProfile, entry->head);
 		data.profile.skinDetailParams.w = 0;
