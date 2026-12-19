@@ -381,7 +381,7 @@ namespace LabPlayerLinks
 			return;
 		std::ifstream marker(R"(Data\SKSE\Plugins\CommunityShaders\PlayerLinks.enable)", std::ios::binary);
 		std::string opt;
-		if (!std::getline(marker, opt) || (opt != "audit" && opt != "auto") || !marker.eof())
+		if (!std::getline(marker, opt) || (opt != "audit" && opt != "auto" && opt != "auto-defer") || !marker.eof())
 			return;
 
 		const auto player = REL::ID(39375).address() + 0xAD6;
@@ -413,10 +413,11 @@ namespace LabPlayerLinks
 		stl::write_thunk_call<Visit>(visit);
 		stl::write_thunk_call<Player>(player);
 		installed = true;
-		autoAllowed = opt == "auto";
+		autoAllowed = opt == "auto" || opt == "auto-defer";
+		rebuildPolicy = opt == "auto-defer" ? RebuildPolicy::DeferUnused : RebuildPolicy::Legacy;
 		mode = autoAllowed ? Mode::Auto : Mode::Off;
 		active.store(autoAllowed);
-		logger::info("[PlayerLinks] SE player light walk available, automatic={}, refresh={}", autoAllowed, owned ? "LightListSearchFix" : "native");
+		logger::info("[PlayerLinks] SE player light walk available, automatic={}, policy={}, refresh={}", autoAllowed, opt, owned ? "LightListSearchFix" : "native");
 	}
 
 	nlohmann::json Control(const nlohmann::json& args)
