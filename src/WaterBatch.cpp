@@ -45,7 +45,7 @@ namespace WaterBatch
 		thread_local Context* immediate{};
 		thread_local uint64_t epoch{};
 		thread_local uint32_t queries{};
-		std::atomic_bool busy{};
+		std::atomic_bool busy{}, cancelling{};
 
 		struct Stats
 		{
@@ -754,6 +754,15 @@ namespace WaterBatch
 			WaterNative::ClearCounters();
 			gpu.packet.ClearCounters();
 		}
+		// Cancelling during Present must finalize the previous window even
+		// though there is no active draw between EndFrame and BeginFrame.
+		if (cancelling.load(std::memory_order_acquire)) {
+			std::scoped_lock lock(reportMutex);
+			report = Result();
+			request.store(Run::Off, std::memory_order_release);
+			busy.store(false, std::memory_order_release);
+			return;
+		}
 		immediate = c;
 		gridAudit = next == Run::GridAudit;
 		if (gridAudit)
@@ -787,7 +796,8 @@ namespace WaterBatch
 		}
 		WaterNative::Configure(WaterPackets::Mode::Off);
 		++stats.frames;
-		const bool done = request.load(std::memory_order_acquire) == Run::Off || remaining.fetch_sub(1) <= 1;
+		const bool done = cancelling.load(std::memory_order_acquire) ||
+			request.load(std::memory_order_acquire) == Run::Off || remaining.fetch_sub(1) <= 1;
 		run = Run::Off;
 		auditDraws = false;
 		immediate = nullptr;
@@ -1062,12 +1072,13 @@ namespace WaterBatch
 				return { { "error", "Invalid packet limit or probe duration" } };
 			limit = static_cast<uint32_t>(maximum);
 			report = Json::object();
+			cancelling.store(false, std::memory_order_relaxed);
 			remaining.store(count, std::memory_order_relaxed);
 			request.store(selected, std::memory_order_release);
 			return { { "state", "armed" }, { "mode", mode }, { "frames", count } };
 		}
 		if (action == "cancel") {
-			request.store(Run::Off, std::memory_order_release);
+			cancelling.store(true, std::memory_order_release);
 			return { { "state", "cancelled" } };
 		}
 		if (action != "status")
