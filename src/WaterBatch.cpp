@@ -728,18 +728,18 @@ namespace WaterBatch
 		const bool compatible = WaterNative::Compatible(group.origin, scope->pass, scope->technique);
 		stats.compatible += compatible;
 		if (!compatible) {
-			auto* first = group.origin;
+			auto* sourcePass = group.origin;
 			auto* next = scope->pass;
 			auto& delta = stats.linkDelta;
-			const auto& a = first->geometry->GetGeometryRuntimeData();
+			const auto& a = sourcePass->geometry->GetGeometryRuntimeData();
 			const auto& b = next->geometry->GetGeometryRuntimeData();
-			const auto* left = static_cast<const RE::BSWaterShaderProperty*>(first->shaderProperty);
+			const auto* left = static_cast<const RE::BSWaterShaderProperty*>(sourcePass->shaderProperty);
 			const auto* right = static_cast<const RE::BSWaterShaderProperty*>(next->shaderProperty);
-			delta[0] += first->shader != next->shader;
-			delta[1] += first->passEnum != scope->technique || next->passEnum != scope->technique;
+			delta[0] += sourcePass->shader != next->shader;
+			delta[1] += sourcePass->passEnum != scope->technique || next->passEnum != scope->technique;
 			delta[2] += next->numLights || next->numShadowLights;
 			delta[3] += next->geometry->GetAppCulled();
-			delta[4] += first->geometry->GetFlags02() != next->geometry->GetFlags02();
+			delta[4] += sourcePass->geometry->GetFlags02() != next->geometry->GetFlags02();
 			delta[5] += a.alphaProperty.get() != b.alphaProperty.get();
 			delta[6] += a.rendererData->vertexBuffer != b.rendererData->vertexBuffer;
 			delta[7] += a.rendererData->indexBuffer != b.rendererData->indexBuffer;
