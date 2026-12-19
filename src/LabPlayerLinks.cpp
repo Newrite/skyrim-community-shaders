@@ -21,8 +21,20 @@ namespace LabPlayerLinks
 		using Refresh = void (*)(RE::BSShaderPropertyLightData*, Light*, const RE::NiBound*);
 		Refresh refresh{};
 
+		// Diagnostic categories only. A matching +1 stamp is not a membership proof.
+		enum class CopyKind : unsigned
+		{
+			Cold, AfterDelay, AfterHit, AfterMissOther, AfterMissPlusOneStatic, AfterMissPlusOneDynamic, Count
+		};
+		struct CopyStats
+		{
+			uint64_t builds{}, nodes{}, slots{}, positiveBuilds{}, usedBuilds{}, usedNodes{}, usedSlots{}, skips{};
+		};
+
 		struct Stats
 		{
+			CopyStats copies[static_cast<unsigned>(CopyKind::Count)]{};
+			uint64_t unbuiltResets{}, fencedStampResets{}, sizeStampResets{}, unusedRebuildDeferrals{};
 			uint64_t walks{}, visits{}, accepted{}, shortLists{}, fenced{}, maxList{}, builds{}, indexedNodes{};
 			uint64_t hits{}, misses{}, verified{}, mismatch{}, skipped{}, steps{}, maxSteps{}, failures{};
 			uint64_t changed{}, nested{}, untracked{}, deferred{}, elapsedNs{}, longestNs{}, indexedNs{};
@@ -35,11 +47,17 @@ namespace LabPlayerLinks
 			Apply,
 			Auto
 		};
+		enum class RebuildPolicy
+		{
+			Legacy,
+			DeferUnused
+		};
 		std::mutex guard;
 		Stats totals;
 		Mode mode{};
+		RebuildPolicy rebuildPolicy{};
 		Clock::time_point deadline{};
-		bool installed{}, autoAllowed{}, qualified{}, failed{};
+		bool installed{}, autoAllowed{}, qualified{}, audited{}, failed{};
 
 		uint64_t Fingerprint(uintptr_t address, size_t count) noexcept
 		{
@@ -64,6 +82,39 @@ namespace LabPlayerLinks
 			size_t count{};
 			unsigned stableQueries{};
 			std::vector<const Shape*> keys;
+
+			CopyKind copyKind{ CopyKind::Count };
+			uintptr_t previousMiss{};
+			bool used{}, observedPositive{}, deferRebuild{};
+
+			// A fenced or out-of-range observation breaks continuity even
+			// when the next eligible observation has the old endpoints.
+			bool Forget() noexcept
+			{
+				const bool hadStamp = count != 0;
+				keys.clear();
+				first = last = nullptr;
+				count = 0;
+				stableQueries = 0;
+				previousMiss = 0;
+				return hadStamp;
+			}
+
+			CopyKind Classify(bool immediate) const noexcept
+			{
+				if (copyKind == CopyKind::Count)
+					return CopyKind::Cold;
+				if (!immediate)
+					return CopyKind::AfterDelay;
+				if (!previousMiss)
+					return CopyKind::AfterHit;
+				auto& list = light->geomList;
+				if (list.size() != count + 1 || std::addressof(list.back()) != last ||
+					std::addressof(list.front()) == first ||
+					reinterpret_cast<uintptr_t>(list.front().get()) != previousMiss)
+					return CopyKind::AfterMissOther;
+				return light->dynamic ? CopyKind::AfterMissPlusOneDynamic : CopyKind::AfterMissPlusOneStatic;
+			}
 
 			size_t Slot(const Shape* shape) const noexcept
 			{
@@ -121,19 +172,19 @@ namespace LabPlayerLinks
 			{
 				const size_t size = source->geomList.size();
 				totals.maxList = std::max<uint64_t>(totals.maxList, size);
-				if (source->geomListFence) {
+				const bool fenced = source->geomListFence;
+				if (fenced)
 					++totals.fenced;
-					return false;
-				}
-				if (size < 32) {
+				else if (size < 32)
 					++totals.shortLists;
-					return false;
-				}
-				if (size > 1024 * 1024) {
+				else if (size > 1024 * 1024)
 					++totals.untracked;
+				auto item = std::find_if(entries.begin(), entries.end(), [source](const Entry& e) { return e.light == source; });
+				if (fenced || size < 32 || size > 1024 * 1024) {
+					if (item != entries.end() && item->Forget())
+						++(fenced ? totals.fencedStampResets : totals.sizeStampResets);
 					return false;
 				}
-				auto item = std::find_if(entries.begin(), entries.end(), [source](const Entry& e) { return e.light == source; });
 				if (item == entries.end()) {
 					// Leave the first search to the game. A light queried only
 					// once does not justify materializing the list.
@@ -141,31 +192,46 @@ namespace LabPlayerLinks
 					entries.back().Observe();
 					return false;
 				}
-				if (!item->keys.empty() && !item->Same()) {
+				const bool immediate = !item->keys.empty() && !item->Same();
+				if (immediate) {
 					++totals.changed;
 					item->keys.clear();
+					item->deferRebuild = rebuildPolicy == RebuildPolicy::DeferUnused && !item->observedPositive;
 				}
 				if (item->keys.empty()) {
-					// Copying a short list on every insertion can cost more than
-					// the linear searches it replaces. Wait for four visits to
-					// the same endpoints. Large lists keep the second-visit path.
-					if (size < 1024) {
-						if (!item->Same())
+					// If a large copy was invalidated before it yielded a
+					// positive, the opt-in policy also lets churn settle.
+					if (size < 1024 || item->deferRebuild) {
+						if (!item->Same()) {
+							if (!immediate)
+								++totals.unbuiltResets;
 							item->Observe();
-						else
+						} else
 							++item->stableQueries;
 						if (item->stableQueries < 4) {
 							++totals.deferred;
+							if (size >= 1024)
+								++totals.unusedRebuildDeferrals;
 							return false;
 						}
 					}
+					const auto kind = item->Classify(immediate);
 					if (!item->Build(totals)) {
 						++totals.failures;
 						invalid = true;
 						return false;
 					}
+					auto& built = totals.copies[static_cast<unsigned>(kind)];
+					++built.builds;
+					built.nodes += item->count;
+					built.slots += item->keys.size();
+					item->copyKind = kind;
+					item->used = false;
+					item->observedPositive = false;
+					item->deferRebuild = false;
 				}
 				const bool found = item->keys[item->Slot(shape)] == shape;
+				item->previousMiss = found ? 0 : reinterpret_cast<uintptr_t>(shape);
 				found ? ++totals.hits : ++totals.misses;
 				// With automatic opt-in, check the first positive and sample
 				// the same native search periodically. Negative lookups always
@@ -193,7 +259,27 @@ namespace LabPlayerLinks
 						return false;
 					qualified = true;
 				}
-				return found && qualified && item->Same();
+				if (found && !item->Same()) {
+					++totals.changed;
+					item->Forget();
+					return false;
+				}
+				if (found && !item->observedPositive) {
+					item->observedPositive = true;
+					++totals.copies[static_cast<unsigned>(item->copyKind)].positiveBuilds;
+				}
+				if (found && qualified) {
+					auto& served = totals.copies[static_cast<unsigned>(item->copyKind)];
+					if (!item->used) {
+						item->used = true;
+						++served.usedBuilds;
+						served.usedNodes += item->count;
+						served.usedSlots += item->keys.size();
+					}
+					++served.skips;
+					return true;
+				}
+				return false;
 			}
 		};
 
@@ -341,9 +427,20 @@ namespace LabPlayerLinks
 		if (!args["playerLinks"].is_string())
 			return { { "error", "Expected playerLinks mode" } };
 		const auto action = args["playerLinks"].get<std::string>();
+		RebuildPolicy requested = action == "apply" ? rebuildPolicy : RebuildPolicy::Legacy;
+		if (const auto option = args.find("rebuildPolicy"); option != args.end()) {
+			if (action != "audit" && action != "apply" && action != "auto")
+				return { { "error", "rebuildPolicy requires audit, apply or auto" } };
+			if (*option == "legacy")
+				requested = RebuildPolicy::Legacy;
+			else if (*option == "defer-unused")
+				requested = RebuildPolicy::DeferUnused;
+			else
+				return { { "error", "Expected rebuildPolicy legacy or defer-unused" } };
+		}
 		const auto& t = totals;
 		if (mode == Mode::Audit && t.verified && t.hits && t.walks >= 3 && !failed && !t.mismatch)
-			qualified = true;
+			qualified = audited = true;
 		if (action == "off") {
 			active.store(false);
 			mode = Mode::Off;
@@ -351,27 +448,47 @@ namespace LabPlayerLinks
 			if (!autoAllowed || failed)
 				return { { "error", "Automatic player links unavailable" } };
 			mode = Mode::Auto;
-			qualified = false;
+			rebuildPolicy = requested;
+			qualified = audited = false;
 			totals = {};
 			active.store(true);
 		} else if (action == "audit" || action == "apply") {
-			if (failed || (action == "apply" && !qualified))
-				return { { "error", "A clean live membership audit is required" } };
+			if (failed || (action == "apply" && (!audited || requested != rebuildPolicy)))
+				return { { "error", "A clean live membership audit for this rebuild policy is required" } };
 			mode = action == "audit" ? Mode::Audit : Mode::Apply;
+			rebuildPolicy = requested;
 			if (mode == Mode::Audit)
-				qualified = false;
+				qualified = audited = false;
 			totals = {};
 			deadline = Clock::now() + std::chrono::seconds(120);
 			active.store(true);
 		} else if (action != "status") {
 			return { { "error", "Unknown playerLinks mode" } };
 		}
+		nlohmann::json copyStudy = nlohmann::json::object();
+		static constexpr const char* names[] = {
+			"cold", "afterDelay", "afterHit", "afterMissOther", "afterMissPlusOneStatic", "afterMissPlusOneDynamic"
+		};
+		static_assert(sizeof(names) / sizeof(*names) == static_cast<unsigned>(CopyKind::Count));
+		for (unsigned i = 0; i < static_cast<unsigned>(CopyKind::Count); ++i) {
+			const auto& c = t.copies[i];
+			copyStudy[names[i]] = {
+				{ "builds", c.builds }, { "nodes", c.nodes }, { "positiveBuilds", c.positiveBuilds }, { "usedBuilds", c.usedBuilds },
+				{ "slots", c.slots }, { "usedSlots", c.usedSlots },
+				{ "usedNodes", c.usedNodes }, { "skips", c.skips }
+			};
+		}
 		const char* name = mode == Mode::Off ? "off" : mode == Mode::Audit ? "audit" :
 		                                           mode == Mode::Auto      ? "auto" :
 		                                                                     "apply";
 		return {
 			{ "available", true }, { "active", active.load() }, { "qualified", qualified && !failed }, { "failed", failed },
+			{ "audited", audited && !failed },
 			{ "mode", name }, { "automatic", autoAllowed },
+			{ "rebuildPolicy", rebuildPolicy == RebuildPolicy::Legacy ? "legacy" : "defer-unused" },
+			{ "copyStudy", copyStudy }, { "unbuiltResets", t.unbuiltResets },
+			{ "fencedStampResets", t.fencedStampResets }, { "sizeStampResets", t.sizeStampResets },
+			{ "unusedRebuildDeferrals", t.unusedRebuildDeferrals },
 			{ "walks", t.walks }, { "visits", t.visits }, { "accepted", t.accepted }, { "small", t.shortLists },
 			{ "fenced", t.fenced }, { "maxList", t.maxList }, { "builds", t.builds }, { "indexedNodes", t.indexedNodes },
 			{ "hits", t.hits }, { "misses", t.misses }, { "verified", t.verified }, { "mismatch", t.mismatch },
