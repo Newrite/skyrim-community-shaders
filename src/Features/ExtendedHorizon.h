@@ -62,6 +62,8 @@ struct ExtendedHorizon : Feature
 	/** @brief A positive distance enables far-water shading only while the skirt is present. */
 	Settings GetCommonBufferData() const;
 
+	bool OwnsSkirtTile(const RE::BSGeometry*) const;
+
 	static constexpr auto kTileName = "CS_ExtendedHorizon_Water";
 
 private:

@@ -1,4 +1,5 @@
 #include "LinearLighting.h"
+#include "ExtendedHorizon/WaterNative.h"
 
 #include <DirectXTex.h>
 #include <cmath>
@@ -578,6 +579,16 @@ namespace
 					WriteRGB(Group::PerGeometry, 18, ll.LightColorToWorking(light) * (data.fade * bsLight->lodDimmer * lightScale), i);
 				}
 			}
+			WaterNative::CaptureGeometry(true, buffer);
+			context->Unmap(buffer, 0);
+		}
+	};
+
+	struct WaterVertexGeometryUpload
+	{
+		static void thunk(ID3D11DeviceContext* context, ID3D11Resource* buffer)
+		{
+			WaterNative::CaptureGeometry(false, buffer);
 			context->Unmap(buffer, 0);
 		}
 	};
@@ -760,6 +771,16 @@ void LinearLighting::Load()
 	stl::write_vfunc<0x6, SetupGeometry<RE::BSShader::Type::Particle>>(RE::VTABLE_BSParticleShader[0]);
 	stl::write_vfunc<0x6, SetupGeometry<RE::BSShader::Type::Water>>(RE::VTABLE_BSWaterShader[0]);
 	SKSE::GetTrampoline().write_call<6>(waterGeometryAddress, reinterpret_cast<uintptr_t>(WaterGeometryUpload::thunk));
+	if (REL::Module::get().version() == SKSE::RUNTIME_SSE_1_5_97) {
+		const auto waterVertexGeometryAddress = REL::Module::get().base() + 0x12F6F87;
+		if (std::memcmp(reinterpret_cast<const void*>(waterVertexGeometryAddress), waterUnmapCall.data(), waterUnmapCall.size()) == 0 &&
+			SKSE::GetTrampoline().free_size() >= 16) {
+			SKSE::GetTrampoline().write_call<6>(waterVertexGeometryAddress, reinterpret_cast<uintptr_t>(WaterVertexGeometryUpload::thunk));
+			logger::info("[Water Packets] Installed exact Water b2 capture");
+		} else {
+			logger::warn("[Water Packets] Vertex b2 upload site is inaccessible or already hooked");
+		}
+	}
 	for (const auto& [name, address, code] : calls)
 		SKSE::GetTrampoline().write_call<6>(address, reinterpret_cast<uintptr_t>(code));
 }

@@ -472,6 +472,11 @@ void ExtendedHorizon::OnSkyUpdate()
 	skirt.Update(tes, player->GetPosition(), height, camera);
 }
 
+bool ExtendedHorizon::OwnsSkirtTile(const RE::BSGeometry* geometry) const
+{
+	return geometry && skirt.root && geometry->parent == skirt.root.get() && geometry->name == kTileName;
+}
+
 ExtendedHorizon::Settings ExtendedHorizon::GetCommonBufferData() const
 {
 	return { .farWaterDistance = loaded ? farWaterDistance.load() : 0.0f };

@@ -73,9 +73,16 @@ PS_OUTPUT main(PS_INPUT input)
 #		include "Common/ExtendedHorizon.hlsli"
 #	endif
 
+#	if defined(EXTENDED_HORIZON_INDIRECT)
+#		include "Common/WaterPackets.hlsli"
+#	endif
+
 #	if defined(VSHADER)
 struct VS_INPUT
 {
+#		if defined(EXTENDED_HORIZON_INDIRECT)
+	uint Instance : SV_InstanceID;
+#		endif
 #		if defined(SPECULAR) || defined(UNDERWATER) || defined(STENCIL) || defined(SIMPLE)
 	float4 Position: POSITION0;
 #			if defined(NORMAL_TEXCOORD)
@@ -139,6 +146,9 @@ struct VS_OUTPUT
 #	endif
 
 	float4 NormalsScale: TEXCOORD8;
+#	if defined(EXTENDED_HORIZON_INDIRECT) && !defined(STENCIL)
+	nointerpolation uint TileIndex: TEXCOORD15;
+#	endif
 };
 
 #	ifdef VSHADER
@@ -174,8 +184,25 @@ VS_OUTPUT main(VS_INPUT input)
 	vsout.NormalsScale = NormalsScale;
 
 	float4 inputPosition = float4(input.Position.xyz, 1.0);
+#		if defined(EXTENDED_HORIZON_INDIRECT)
+	const uint tileIndex = WaterPacketOrder[input.Instance];
+	const WaterPacketTile tile = WaterPacketTiles[tileIndex];
+	const float4x4 tileWorld = float4x4(tile.World[0], tile.World[1], tile.World[2], tile.World[3]);
+	const float4x4 tileWVP = float4x4(tile.WorldViewProjection[0], tile.WorldViewProjection[1],
+		tile.WorldViewProjection[2], tile.WorldViewProjection[3]);
+	float4 worldPos = mul(tileWorld, inputPosition);
+	float4 worldViewPos = mul(tileWVP, inputPosition);
+	const float3 tileUV = tile.ObjectUV.xyz;
+	const float4 tileCell = tile.CellTexCoord;
+#			if !defined(STENCIL)
+	vsout.TileIndex = tileIndex;
+#			endif
+#		else
 	float4 worldPos = mul(World, inputPosition);
 	float4 worldViewPos = mul(WorldViewProj, inputPosition);
+	const float3 tileUV = ObjectUV;
+	const float4 tileCell = CellTexCoordOffset;
+#		endif
 
 	float heightMult = min((1.0 / 10000.0) * max(worldViewPos.z - 70000, 0), 1);
 
@@ -190,7 +217,13 @@ VS_OUTPUT main(VS_INPUT input)
 
 #		if defined(STENCIL)
 	vsout.WorldPosition = worldPos;
+#			if defined(EXTENDED_HORIZON_INDIRECT)
+	const float4x4 tilePrevious = float4x4(tile.PreviousWorld[0], tile.PreviousWorld[1],
+		tile.PreviousWorld[2], tile.PreviousWorld[3]);
+	vsout.PreviousWorldPosition = mul(tilePrevious, inputPosition);
+#			else
 	vsout.PreviousWorldPosition = mul(PreviousWorld, inputPosition);
+#			endif
 #		else
 
 #			if !defined(UNIFIED_WATER)
@@ -204,7 +237,7 @@ VS_OUTPUT main(VS_INPUT input)
 
 #			if defined(LOD)
 	float4 posAdjust =
-		ObjectUV.x ? 0.0 : (QPosAdjust.xyxy + worldPos.xyxy) / NormalsScale.xxyy;
+		tileUV.x ? 0.0 : (QPosAdjust.xyxy + worldPos.xyxy) / NormalsScale.xxyy;
 
 	vsout.TexCoord1.xyzw = NormalsScroll0 + posAdjust;
 #			else
@@ -219,20 +252,20 @@ VS_OUTPUT main(VS_INPUT input)
 	float2 scrollAdjust3 = posAdjust / NormalsScale.zz;
 
 #				if defined(UNIFIED_WATER) && defined(NORMAL_TEXCOORD)
-	float2 cellShift = float2(floor(ObjectUV.z * 0.5), floor((ObjectUV.z - 1.0) * 0.5));
-	float2 scaledUV = input.TexCoord0.xy * ObjectUV.z - cellShift;
+	float2 cellShift = float2(floor(tileUV.z * 0.5), floor((tileUV.z - 1.0) * 0.5));
+	float2 scaledUV = input.TexCoord0.xy * tileUV.z - cellShift;
 #				endif
 
 #				if !(defined(FLOWMAP) && (defined(REFRACTIONS) || defined(BLEND_NORMALS) || defined(DEPTH) || NUM_SPECULAR_LIGHTS == 0))
 #					if defined(NORMAL_TEXCOORD)
 	float3 normalsScale = 0.001 * NormalsScale.xyz;
-	if (ObjectUV.x) {
+	if (tileUV.x) {
 		scrollAdjust1 = input.TexCoord0.xy / normalsScale.xx;
 		scrollAdjust2 = input.TexCoord0.xy / normalsScale.yy;
 		scrollAdjust3 = input.TexCoord0.xy / normalsScale.zz;
 	}
 #					else
-	if (ObjectUV.x) {
+	if (tileUV.x) {
 		scrollAdjust1 = 0.0;
 		scrollAdjust2 = 0.0;
 		scrollAdjust3 = 0.0;
@@ -262,27 +295,27 @@ VS_OUTPUT main(VS_INPUT input)
 #					elif defined(WADING)
 #						if defined(UNIFIED_WATER)
 	float2 wadingUV = (input.TexCoord0.xy - 0.5f) * 0.5f;
-	vsout.TexCoord2.zw = (CellTexCoordOffset.xy + wadingUV) / ObjectUV.xy;
-	vsout.TexCoord3.xy = CellTexCoordOffset.zw + wadingUV;
+	vsout.TexCoord2.zw = (tileCell.xy + wadingUV) / tileUV.xy;
+	vsout.TexCoord3.xy = tileCell.zw + wadingUV;
 #						else
-	vsout.TexCoord2.zw = ((-0.5 + input.TexCoord0.xy) * 0.1 + CellTexCoordOffset.xy) +
-	                     float2(CellTexCoordOffset.z, -CellTexCoordOffset.w + ObjectUV.x) / ObjectUV.xx;
-	vsout.TexCoord3.xy = -0.25 + (input.TexCoord0.xy * 0.5 + ObjectUV.yz);
+	vsout.TexCoord2.zw = ((-0.5 + input.TexCoord0.xy) * 0.1 + tileCell.xy) +
+	                     float2(tileCell.z, -tileCell.w + tileUV.x) / tileUV.xx;
+	vsout.TexCoord3.xy = -0.25 + (input.TexCoord0.xy * 0.5 + tileUV.yz);
 #						endif
 	vsout.TexCoord3.zw = input.TexCoord0.xy;
 #					elif (defined(REFRACTIONS) || NUM_SPECULAR_LIGHTS == 0 || defined(BLEND_NORMALS))
 #						if defined(UNIFIED_WATER)
-	float2 dims = float2(ObjectUV.x, ObjectUV.y);
-	vsout.TexCoord2.zw = (CellTexCoordOffset.xy + scaledUV) / dims;
-	vsout.TexCoord3.xy = CellTexCoordOffset.zw + scaledUV;
+	float2 dims = float2(tileUV.x, tileUV.y);
+	vsout.TexCoord2.zw = (tileCell.xy + scaledUV) / dims;
+	vsout.TexCoord3.xy = tileCell.zw + scaledUV;
 	vsout.TexCoord3.zw = scaledUV;
 #						else
-	vsout.TexCoord2.zw = (CellTexCoordOffset.xy + input.TexCoord0.xy) / ObjectUV.xx;
-	vsout.TexCoord3.xy = CellTexCoordOffset.zw + input.TexCoord0.xy;
+	vsout.TexCoord2.zw = (tileCell.xy + input.TexCoord0.xy) / tileUV.xx;
+	vsout.TexCoord3.xy = tileCell.zw + input.TexCoord0.xy;
 	vsout.TexCoord3.zw = input.TexCoord0.xy;
 #						endif
 #					endif
-	vsout.TexCoord4 = ObjectUV.xy;
+	vsout.TexCoord4 = tileUV.xy;
 #				else
 	vsout.TexCoord1.xy = NormalsScroll0.xy + scrollAdjust1;
 	vsout.TexCoord1.zw = NormalsScroll0.zw + scrollAdjust2;
@@ -1025,7 +1058,14 @@ struct DiffuseOutput
 DiffuseOutput GetWaterDiffuseColor(PS_INPUT input, float3 normal, float3 viewDirection, inout float4 distanceMul, float refractionsDepthFactor, float fresnel, float3 viewPosition, float depth)
 {
 #			if defined(REFRACTIONS)
-	float4 refractionNormal = mul(transpose(TextureProj), float4((VarAmounts.w * refractionsDepthFactor * normal.xy) + input.MPosition.xy, input.MPosition.z, 1));
+#			if defined(EXTENDED_HORIZON_INDIRECT)
+	const WaterPacketTile tile = WaterPacketTiles[input.TileIndex];
+	const float4x4 projection = float4x4(tile.TextureProjection[0], tile.TextureProjection[1],
+		tile.TextureProjection[2], tile.TextureProjection[3]);
+#			else
+	const float4x4 projection = transpose(TextureProj);
+#			endif
+	float4 refractionNormal = mul(projection, float4((VarAmounts.w * refractionsDepthFactor * normal.xy) + input.MPosition.xy, input.MPosition.z, 1));
 
 	float2 refractionUvRaw = float2(refractionNormal.x, refractionNormal.w - refractionNormal.y) / refractionNormal.ww;
 	// Keep the refracted UV half a texel inside the rendered region of both the refraction and depth
