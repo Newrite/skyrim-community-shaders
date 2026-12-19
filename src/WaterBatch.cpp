@@ -51,7 +51,7 @@ namespace WaterBatch
 			WaterProof::Counts proof{};
 			std::array<uint64_t, 10> zero{};
 			uint64_t zeroSkipped{}, zeroEligible{}, zeroSetup{}, zeroHeads{}, querySkips{};
-			uint64_t sevenLights{}, shadowLights{};
+			uint64_t sevenLights{}, shadowLights{}, flagBreaks{}, singletons{};
 			uint64_t frames{}, scopes{}, badRange{}, shader{}, signature{}, state{}, binding{}, occupied{}, compile{};
 			uint64_t mask{}, color{}, flow{}, breaks{}, runs{}, grouped{}, longest{}, replayed{}, replayPackets{};
 			uint64_t predictions{}, exact{}, badView{}, failedBuild{}, badWorld{}, badPrevious{}, badClip{}, badTexture{}, badUV{}, badCell{};
@@ -492,6 +492,8 @@ namespace WaterBatch
 			if (!group.size || internal)
 				return;
 			stats.longest = std::max<uint64_t>(stats.longest, group.size);
+			if (group.size == 1)
+				++stats.singletons;
 			if (group.size >= 2) {
 				++stats.runs;
 				stats.grouped += group.size;
@@ -516,7 +518,7 @@ namespace WaterBatch
 			const bool probe = run == Run::Plain || run == Run::Args || run == Run::Single;
 			// Limit two is a smoke test. Submit at most one pair per phase
 			// before allowing a full list of Dispatch calls.
-			if (probe || limit == 2 || Proof())
+			if (probe)
 				tried |= bit;
 			if (program.cleanRuns < 2) {
 				++stats.unqualified;
@@ -556,6 +558,8 @@ namespace WaterBatch
 				if (count < 2)
 					return false;
 			}
+			if (limit == 2 || Proof())
+				tried |= bit;
 			if (Proof() && !targetsForProof.Init(gpu.device.Get(), immediate, draw.targets.ptr, draw.depth.Get(), stats.proof)) {
 				++stats.proof.failures;
 				targetsForProof = {};
@@ -717,6 +721,7 @@ namespace WaterBatch
 				{ "drawRange", stats.badRange }, { "shader", stats.shader }, { "boundShader", stats.signature },
 				{ "stateMismatch", stats.state }, { "binding", stats.binding }, { "occupied", stats.occupied },
 				{ "notCompiled", stats.compile }, { "breaks", stats.breaks }, { "runs", stats.runs },
+				{ "flagBreaks", stats.flagBreaks }, { "singletons", stats.singletons },
 				{ "grouped", stats.grouped }, { "longest", stats.longest }, { "replayed", stats.replayed },
 				{ "dispatches", p.dispatches }, { "draws", p.draws }, { "represented", p.represented },
 				{ "resourceFailures", p.mappingFailure + p.resourcesUnavailable + p.invalidSelection + p.unsupported + p.badDevice + p.badReadback },
@@ -941,6 +946,12 @@ namespace WaterBatch
 		}
 		if (group.size && (group.size >= capacity || !group.first->Same(*draw, *scope))) {
 			++stats.breaks;
+			Send();
+		}
+		// Use the same geometry boundary as the submit path. A flag
+		// transition splits the linked list even if D3D state matches.
+		if (group.size && group.origin->geometry->GetFlags02() != scope->pass->geometry->GetFlags02()) {
+			++stats.flagBreaks;
 			Send();
 		}
 		if (group.size == 0) {
