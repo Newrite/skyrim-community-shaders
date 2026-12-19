@@ -1,6 +1,8 @@
 #include "WaterBatch.h"
 
 #include "Features/ExtendedHorizon/WaterNative.h"
+#include "Features/ExtendedHorizon/WaterOperands.h"
+#include "ShaderCache.h"
 #include "Features/ExtendedHorizon/WaterPayload.h"
 #include "Features/ExtendedHorizon/WaterZeroPass.h"
 #include "Globals.h"
@@ -53,6 +55,7 @@ namespace WaterBatch
 			uint64_t compatible{}, sameMaterial{}, vertexMaterial{}, pixelMaterial{}, changedVS{}, changedPS{}, certified{};
 			std::array<uint32_t, 56> varyingPS{};
 			std::array<uint32_t, 16> linkDelta{};
+			uint64_t readPS{}, changedReadPS{}, missingProgram{};
 			uint64_t stopLink{}, plain{}, unqualified{}, rejectedHead{}, skippedSetup{}, brokenChain{};
 			uint32_t vertexWidth{}, pixelWidth{};
 			uint32_t exampleVS{}, examplePS{}, exampleStride{}, exampleFlags{};
@@ -67,7 +70,18 @@ namespace WaterBatch
 			uint32_t vsID{}, psID{};
 			bool attempted{}, plain{}, checked{}, single{};
 			uint64_t cleanRuns{};
+			uint64_t pixelReads{ WaterPackets::AllMaterialWords };
 		};
+		uint64_t ReadMask(ID3DBlob* blob)
+		{
+			ComPtr<ID3DBlob> code;
+			if (!blob || FAILED(D3DDisassemble(blob->GetBufferPointer(), blob->GetBufferSize(), 0, nullptr, code.GetAddressOf())) ||
+				!code || code->GetBufferSize() <= 1)
+				return WaterPackets::AllMaterialWords;
+			return WaterPackets::PixelMaterialReads(std::string_view(
+				static_cast<const char*>(code->GetBufferPointer()), code->GetBufferSize() - 1));
+		}
+
 		struct DeviceState
 		{
 			ComPtr<ID3D11DeviceContext1> context;
@@ -134,6 +148,17 @@ namespace WaterBatch
 					if (a && b &&
 						SUCCEEDED(device->CreateVertexShader(a->GetBufferPointer(), a->GetBufferSize(), nullptr, shader.vs.GetAddressOf())) &&
 						SUCCEEDED(device->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, shader.ps.GetAddressOf()))) {
+						if (s.phase == Phase::Color) {
+							auto native = SIE::ShaderCache::Instance().GetCompletedShader(SIE::ShaderClass::Pixel, *s.pass->shader, p);
+							ComPtr<ID3D11PixelShader> expected;
+							// The driver interns identical bytecode. Refuse to narrow
+							// the mask if the cache cannot reproduce the live object.
+							if (native && SUCCEEDED(device->CreatePixelShader(native->GetBufferPointer(), native->GetBufferSize(),
+									nullptr, expected.GetAddressOf())) && expected.Get() == ps)
+								shader.pixelReads = ReadMask(native.get()) | ReadMask(b.get());
+							else
+								++stats.missingProgram;
+						}
 						logger::info("[Water Packets] Prepared {:08X} VS {:X} PS {:X}", s.technique, v, p);
 					}
 				}
@@ -417,11 +442,21 @@ namespace WaterBatch
 			const bool samePS = pixel && Exact(a.pixelMaterial, b.pixelMaterial);
 			stats.changedVS += vertex && !sameVS;
 			stats.changedPS += pixel && !samePS;
+			if (draw.phase == Phase::Mask)
+				return true;
+			const uint64_t reads = draw.prepared->pixelReads;
+			stats.readPS |= reads;
+			uint64_t changed{};
 			if (pixel && !samePS) {
-				for (size_t j = 0; j < stats.varyingPS.size(); ++j)
-					stats.varyingPS[j] += std::memcmp(a.pixelMaterial.data() + j * 4, b.pixelMaterial.data() + j * 4, 4) != 0;
+				for (size_t j = 0; j < stats.varyingPS.size(); ++j) {
+					if (std::memcmp(a.pixelMaterial.data() + j * 4, b.pixelMaterial.data() + j * 4, 4) != 0) {
+						++stats.varyingPS[j];
+						changed |= uint64_t{ 1 } << j;
+					}
+				}
 			}
-			return draw.phase == Phase::Mask || (sameVS && samePS);
+			stats.changedReadPS += (reads & changed) != 0;
+			return sameVS && pixel && !(reads & changed);
 		}
 
 		// Audit holds only measurements. It never queues or reconstructs a
@@ -531,6 +566,7 @@ namespace WaterBatch
 				{ "predictions", stats.predictions }, { "exact", stats.exact }, { "badView", stats.badView },
 				{ "failedBuild", stats.failedBuild }, { "badWorld", stats.badWorld }, { "badPrevious", stats.badPrevious },
 				{ "badClip", stats.badClip }, { "badTexture", stats.badTexture }, { "badUV", stats.badUV }, { "badCell", stats.badCell },
+				{ "readPS", stats.readPS }, { "changedReadPS", stats.changedReadPS }, { "missingProgram", stats.missingProgram },
 				{ "varyingPS", stats.varyingPS }, { "linkDelta", stats.linkDelta },
 				{ "compatible", stats.compatible }, { "sameMaterial", stats.sameMaterial }, { "vertexMaterial", stats.vertexMaterial },
 				{ "pixelMaterial", stats.pixelMaterial }, { "changedVS", stats.changedVS }, { "changedPS", stats.changedPS },
