@@ -3,8 +3,6 @@
 #include "Profiler.h"
 #include "State.h"
 
-#include <atomic>
-#include <cstring>
 #include <fstream>
 
 void GrassOptimizations::CullGrass(const RE::NiCamera* camera, const CullView& view)
@@ -133,40 +131,6 @@ namespace
 {
 	GrassTrial sharedTrial;
 
-	GrassTrial decodeTrial;
-	std::atomic_uint32_t decodeCapacity{};
-	std::atomic_bool probeRequested{};
-	std::mutex probeMutex;
-	json probeReport;
-
-	// Only service an explicit diagnostic request, after all UAVs are unbound.
-	// This intentionally waits for the GPU and is never part of a timed window.
-	std::vector<uint32_t> SnapshotWords(ID3D11DeviceContext* ctx, ID3D11Buffer* source, uint32_t bytes)
-	{
-		if (!source || !bytes || bytes % 4 || bytes > 16u * 1024 * 1024)
-			return {};
-		D3D11_BUFFER_DESC desc{};
-		source->GetDesc(&desc);
-		if (bytes > desc.ByteWidth)
-			return {};
-		desc = {};
-		desc.ByteWidth = bytes;
-		desc.Usage = D3D11_USAGE_STAGING;
-		desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-		winrt::com_ptr<ID3D11Buffer> staging;
-		if (FAILED(globals::d3d::device->CreateBuffer(&desc, nullptr, staging.put())))
-			return {};
-		const D3D11_BOX range{ 0, 0, 0, bytes, 1, 1 };
-		ctx->CopySubresourceRegion(staging.get(), 0, 0, 0, 0, source, 0, &range);
-		std::vector<uint32_t> result(bytes / 4);
-		D3D11_MAPPED_SUBRESOURCE read{};
-		if (FAILED(ctx->Map(staging.get(), 0, D3D11_MAP_READ, 0, &read)))
-			return {};
-		std::memcpy(result.data(), read.pData, bytes);
-		ctx->Unmap(staging.get(), 0);
-		return result;
-	}
-
 	bool SharedLookupAtStartup()
 	{
 		static const bool share = [] {
@@ -259,26 +223,7 @@ json GrassOptimizations::ControlSharedTrial(const json& args, std::string_view c
 	return result;
 }
 
-json GrassOptimizations::ControlDecodeTrial(const json& args, std::string_view command)
-{
-	const uint32_t capacity = decodeCapacity.load();
-	const bool available = loaded && OwnsGrass() && capacity != 0;
-	auto result = decodeTrial.Control(args, command, available);
-	result["limit"] = capacity;
-	const std::scoped_lock lock(probeMutex);
-	if (command == "probe") {
-		if (!available || !result.value("active", false) || args.value("id", uint64_t{}) != result.value("id", uint64_t{}))
-			return { { "error", "Expected an active transform trial ID" } };
-		probeReport = nullptr;
-		probeRequested.store(true);
-	}
-	if (command == "cancel" && !result.contains("error"))
-		probeRequested.store(false);
-	result["probe"] = probeReport;
-	return result;
-}
-
-bool GrassOptimizations::DispatchCull(ID3D11DeviceContext* ctx, uint32_t& submittedGroups, uint32_t decodeLimit)
+bool GrassOptimizations::DispatchCull(ID3D11DeviceContext* ctx, uint32_t& submittedGroups)
 {
 	static_assert((size_t)GrassMeshLibrary::LODTier::kMiddle == 0 && (size_t)GrassMeshLibrary::LODTier::kFar == 1 && kTierCount == 3,
 		"GrassCullingCS tiers must match LODTier");
@@ -298,7 +243,7 @@ bool GrassOptimizations::DispatchCull(ID3D11DeviceContext* ctx, uint32_t& submit
 	}
 
 	// Contiguous dispatch ranges let the shader find each bucket by binary search.
-	CullDispatchCB params{ (uint32_t)cullEntries.size(), 0, 0, decodeLimit };
+	CullDispatchCB params{ (uint32_t)cullEntries.size(), 0, 0, 0 };
 	for (auto& entry : cullEntries) {
 		entry.dispatchStart = params.groupCount;
 		params.groupCount += entry.cull.groupCount;
@@ -816,15 +761,7 @@ void GrassOptimizations::UploadCullState(ID3D11DeviceContext* ctx, CullParamsCB&
 	ctx->CSSetUnorderedAccessViews(1, 1, &argumentsUAV, nullptr);
 
 	uint32_t submittedGroups = 0;
-	const uint32_t capacity = bucketStore.cullOutput.decodeLimit;
-	if (capacity != decodeCapacity.load(std::memory_order_relaxed))
-		decodeCapacity.store(capacity);
-	const bool decodeEnabled = capacity != 0;
-	const auto decodeTicket = decodeEnabled ? decodeTrial.Resolve(false) : GrassTrial::Ticket{};
-	const auto limit = decodeTicket.enabled ? capacity : 0u;
-	const bool dispatched = DispatchCull(ctx, submittedGroups, limit);
-	if (dispatched && shader && submittedGroups && decodeTicket.id)
-		decodeTrial.Publish(decodeTicket, limit > 0, submittedGroups);
+	const bool dispatched = DispatchCull(ctx, submittedGroups);
 	if (dispatched && shader && submittedGroups)
 		sharedTrial.Publish(trial, effective, submittedGroups);
 
@@ -834,36 +771,6 @@ void GrassOptimizations::UploadCullState(ID3D11DeviceContext* ctx, CullParamsCB&
 	ctx->CSSetShaderResources(0, (UINT)std::size(nullSRVs), nullSRVs);
 	ctx->CSSetShader(nullptr, nullptr, 0);
 	globals::profiler->EndPass();
-
-	if (decodeEnabled && dispatched && submittedGroups && probeRequested.exchange(false)) {
-		const auto& out = bucketStore.cullOutput;
-		const auto args = SnapshotWords(ctx, bucketStore.arguments->resource.get(), argumentBox.right);
-		const auto rows = SnapshotWords(ctx, out.records->resource.get(), out.decodeLimit * kCullRecordStride);
-		uint64_t total = 0, examined = 0, cached = 0, invalid = 0;
-		for (const auto& entry : cullEntries) {
-			const auto& cb = entry.cull;
-			const auto countAt = cb.argsOffset / 4 + 1;
-			if (countAt >= args.size() || cb.outputOffset > out.capacity ||
-				args[countAt] > out.capacity - cb.outputOffset) {
-				++invalid;
-				continue;
-			}
-			const auto count = args[countAt];
-			total += count;
-			const auto end = std::min(cb.outputOffset + count, out.decodeLimit);
-			for (auto slot = cb.outputOffset; slot < end; ++slot) {
-				if (4 * slot >= rows.size()) {
-					++invalid;
-					break;
-				}
-				++examined;
-				cached += rows[4 * slot] >> 31;
-			}
-		}
-		const std::scoped_lock lock(probeMutex);
-		probeReport = { { "id", decodeTicket.id }, { "capacity", out.capacity }, { "fullMesh", total },
-			{ "examined", examined }, { "cached", cached }, { "invalid", invalid }, { "requested", limit > 0 } };
-	}
 
 	if (!dispatched) {
 		PublishAdaptiveLodSample(adaptive, "cull_dispatch_failed");

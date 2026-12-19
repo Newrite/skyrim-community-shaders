@@ -3,7 +3,6 @@
 #include "Features/LinearLighting.h"
 
 #include <bit>
-#include <fstream>
 
 void GrassOptimizations::SetupResources()
 {
@@ -493,18 +492,14 @@ std::unique_ptr<Buffer> GrassBucketStore::CreateGroupPoolBuffer(uint32_t capacit
 
 bool GrassBucketStore::CreateCullOutput(GrassCullBuffers& buffers, uint32_t capacity)
 {
-	static_assert(kTierCount == 3 && kCullRecordStride == 16);
-	static const bool trial = bool(std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\GrassDecode.enable)"));
-	const uint64_t normalBytes = uint64_t(capacity) * kTierCount * kCullRecordStride;
-	const auto create = [&](uint32_t count) {
-		const auto total = normalBytes + uint64_t(count) * 48;
-		buffers.records = CreateRawBuffer(total, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, 0, "GrassOptimizations::CompactedBuf");
+	try {
+		buffers.records = CreateRawBuffer((uint64_t)capacity * kTierCount * kCullRecordStride, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, 0, "GrassOptimizations::CompactedBuf");
 		for (uint32_t tier = 0; tier < kTierCount; ++tier) {
 			D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
 			srv.Format = DXGI_FORMAT_R32_TYPELESS;
 			srv.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
 			srv.BufferEx.FirstElement = tier * capacity * kCullRecordStride / 4;
-			srv.BufferEx.NumElements = tier == 0 && count ? static_cast<UINT>(total / 4) : capacity * kCullRecordStride / 4;
+			srv.BufferEx.NumElements = capacity * kCullRecordStride / 4;
 			srv.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
 
 			buffers.records->CreateSRV(srv);
@@ -513,21 +508,7 @@ bool GrassBucketStore::CreateCullOutput(GrassCullBuffers& buffers, uint32_t capa
 		}
 
 		buffers.capacity = capacity;
-		buffers.decodeLimit = count;
-	};
-	const auto limit = std::min(capacity, 524288u);
-	if (trial && normalBytes + uint64_t(limit) * 48 <= 512ull * 1024 * 1024) {
-		try {
-			create(limit);
-			logger::info("[GRASS OPTIMIZATIONS] Transform cache slots {} in {} records per tier", limit, capacity);
-			return true;
-		} catch (...) {
-			buffers = {};
-			logger::warn("[GRASS OPTIMIZATIONS] Transform cache unavailable, keeping compact records");
-		}
-	}
-	try {
-		create(0);
+
 		return true;
 	} catch (...) {
 		logger::error("[GRASS OPTIMIZATIONS] cull output create failed instances={}", capacity);
