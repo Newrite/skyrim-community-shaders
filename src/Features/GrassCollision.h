@@ -100,6 +100,7 @@ public:
 	 * Called once per frame from the grass shader setup geometry hook.
 	 */
 	void Update();
+	json ControlCollisionTrial(const json& args, std::string_view command);
 
 	virtual void LoadSettings(json& o_json) override;
 	virtual void SaveSettings(json& o_json) override;

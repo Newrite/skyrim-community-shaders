@@ -32,6 +32,7 @@ public:
 	struct RollingHistory
 	{
 		float history[kHistorySize]{};
+		uint64_t totalSamples = 0;
 		uint32_t head = 0;
 		uint32_t count = 0;
 		float lastMs = 0.0f;
@@ -44,6 +45,7 @@ public:
 			if (count < kHistorySize)
 				count++;
 			lastMs = ms;
+			++totalSamples;
 			sortedDirty = true;
 		}
 
@@ -80,6 +82,7 @@ public:
 		const float* historyBuffer = nullptr;
 		uint32_t historyHead = 0;
 		uint32_t historyCount = 0;
+		uint64_t totalGpuSamples = 0;
 
 		/**
 		 * @brief Gets a history sample by age-ordered index (0 = oldest).

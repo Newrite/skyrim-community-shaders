@@ -32,6 +32,7 @@
 #	include "WaterBatch.h"
 #	include "ShadowLab.h"
 #	include "LabTransforms.h"
+#	include "Features/GrassCollision.h"
 #	include "Features/GrassOptimizations.h"
 #	include "LabDepth.h"
 #	include "LabGpuReplay.h"
@@ -419,6 +420,7 @@ namespace
 						{ "name", r.name },
 						{ "gpuMs", r.gpuTimeMs },
 						{ "gpuAvgMs", r.avgMs },
+						{ "gpuSampleCount", r.totalGpuSamples },
 						{ "gpuP95Ms", r.p95Ms },
 						{ "gpuP99Ms", r.p99Ms },
 						{ "cpuMs", r.cpuTimeMs },
@@ -989,7 +991,12 @@ namespace
 	void GrassToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
 	{
 		RunHandler("communityshaders.grass", [](const json& args) -> json {
-			return RunOnMainThread([args] { return globals::features::grassOptimizations.Control(args); });
+			return RunOnMainThread([args] {
+				const auto action = args.value("action", "status");
+				if (action == "collision-set" || action == "collision-status" || action == "collision-cancel")
+					return globals::features::grassCollision.ControlCollisionTrial(args, std::string_view(action).substr(10));
+				return globals::features::grassOptimizations.Control(args);
+			});
 		}, a_argsJson, a_sink, a_write);
 	}
 
@@ -1333,7 +1340,7 @@ namespace DevBenchBridge
 			R"({"description":"Finite per-frame transform reuse audit on SE 1.5.97. Requires Transforms.enable.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status"]},"frames":{"type":"integer","minimum":1,"maximum":300},"mode":{"type":"string","enum":["stock","observe","cache"]}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.transforms", transformsDesc, &TransformsToolHandler, nullptr);
 		static constexpr const char* grassDesc =
-			R"({"description":"Temporary screen-space grass LOD trial. Off restores native mode.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["set","status"]},"mode":{"type":"string","enum":["off","balanced","performance"]},"seconds":{"type":"integer","minimum":30,"maximum":120}},"required":["action"]}})";
+			R"({"description":"Temporary screen-space grass LOD trial. Also supports collision-set/status/cancel with the GrassCollisionEarlyOut startup marker and a finite lease.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["set","status","collision-set","collision-status","collision-cancel"]},"mode":{"type":"string","enum":["off","balanced","performance"]},"seconds":{"type":"integer","minimum":1,"maximum":120},"enabled":{"type":"boolean"},"id":{"type":"integer","minimum":1}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.grass", grassDesc, &GrassToolHandler, nullptr);
 		static constexpr const char* lodDesc =
 			R"({"description":"Temporary LOD groups. 0 restore, 1 measure, 2 conservative early, 3 all early, 4 complete visible groups, 5 include reflection views, 6 observe complete segments, 7 batch complete segments, 8 index ranges of native BTO (v4 only). Restore before changing worlds.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","set"]},"mode":{"type":"integer","minimum":0,"maximum":8}},"required":["action"]}})";

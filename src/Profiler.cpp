@@ -314,6 +314,7 @@ void Profiler::CollectResults()
 		result.historyBuffer = known.gpu.history;
 		result.historyHead = known.gpu.head;
 		result.historyCount = known.gpu.count;
+		result.totalGpuSamples = known.gpu.totalSamples;
 		results.push_back(std::move(result));
 	}
 }

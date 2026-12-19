@@ -1,4 +1,5 @@
 #include "GrassCollision.h"
+#include "GrassTrial.h"
 
 #include "Globals.h"
 #include "I18n/I18n.h"
@@ -9,6 +10,11 @@
 #include <fstream>
 
 #define I18N_KEY_PREFIX "feature.grass_collision."
+
+namespace
+{
+	GrassTrial collisionTrial;
+}
 
 static constexpr uint MAX_BOUNDING_BOXES = 64;
 static constexpr uint MAX_COLLISIONS_PER_BOUNDING_BOX = 64;
@@ -156,7 +162,8 @@ void GrassCollision::Update()
 	static Util::FrameChecker frameChecker;
 	if (frameChecker.IsNewFrame()) {
 		PerFrame perFrameData{};
-		perFrameData.SkipCollisionReads = skipDisabledReads && !settings.EnableGrassCollision;
+		const auto trial = skipDisabledReads ? collisionTrial.Resolve(true) : GrassTrial::Ticket{};
+		perFrameData.SkipCollisionReads = trial.enabled && !settings.EnableGrassCollision;
 
 		perFrameData.BoundingBoxCount = 0;
 
@@ -228,7 +235,15 @@ void GrassCollision::Update()
 
 		ID3D11ShaderResourceView* srvs[] = { collisionTexture->srv.get() };
 		context->VSSetShaderResources(100, ARRAYSIZE(srvs), srvs);
+		collisionTrial.Publish(trial, perFrameData.SkipCollisionReads != 0);
 	}
+}
+
+json GrassCollision::ControlCollisionTrial(const json& args, std::string_view command)
+{
+	auto result = collisionTrial.Control(args, command, loaded && skipDisabledReads);
+	result["collisionEnabled"] = settings.EnableGrassCollision;
+	return result;
 }
 
 void GrassCollision::LoadSettings(json& o_json)
