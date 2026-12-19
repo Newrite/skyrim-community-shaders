@@ -133,6 +133,10 @@ namespace WaterBatch
 				const auto* st = globals::state;
 				const auto v = st->modifiedVertexDescriptor, p = st->modifiedPixelDescriptor;
 				const uint32_t index = s.phase == Phase::Mask ? 0u : (s.technique == 0x5C00038F ? 2u : 1u);
+				// Do not carry cell independence over to an unfamiliar VS.
+				if ((index == 0 && v != 0x5000u) || (index == 1 && v != 0x1Au && v != 0x41Au) ||
+					(index == 2 && v != 0x21Au && v != 0x61Au))
+					return nullptr;
 				auto& shader = programs[index];
 				if (shader.originalVS.Get() != vs || shader.originalPS.Get() != ps || shader.vsID != v || shader.psID != p) {
 					shader = {};

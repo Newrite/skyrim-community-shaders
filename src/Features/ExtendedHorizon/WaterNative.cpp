@@ -223,8 +223,14 @@ namespace WaterNative
 			return false;
 		const auto* left = static_cast<const RE::BSWaterShaderProperty*>(one);
 		const auto* right = static_cast<const RE::BSWaterShaderProperty*>(two);
-		if (left->waterFlags != right->waterFlags || left->cellX != right->cellX || left->cellY != right->cellY ||
-			left->flowX != right->flowX || left->flowY != right->flowY ||
+		// Only the flow permutation consumes the cell-specific c13. Its
+		// coordinates belong to each property even for shared materials.
+		if (technique != MaskTechnique && technique != ColorTechnique && technique != FlowTechnique)
+			return false;
+		if (technique == FlowTechnique && (left->cellX != right->cellX || left->cellY != right->cellY ||
+			left->flowX != right->flowX || left->flowY != right->flowY))
+			return false;
+		if (left->waterFlags != right->waterFlags ||
 			std::memcmp(&left->plane, &right->plane, sizeof(left->plane)) != 0)
 			return false;
 		if (one->material == two->material)
