@@ -35,6 +35,9 @@ namespace WaterNative
 	struct Counters
 	{
 		uint64_t visits{};
+		uint64_t shaderMismatch{}, lights{}, invalidProperty{}, alphaProperty{}, skin{}, wrongShape{}, wrongSize{};
+		uint64_t vertexInvalid{}, pixelInvalid{}, wrongResource{}, wrongStorage{}, invalidOffset{};
+		uint32_t exampleWidth{}, exampleFlags{};
 		uint64_t eligible{};
 		uint64_t wrongView{};
 		uint64_t alpha{};

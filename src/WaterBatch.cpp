@@ -403,6 +403,11 @@ namespace WaterBatch
 			return {
 				{ "zero", reasons }, { "zeroSkipped", stats.zeroSkipped }, { "queries", stats.querySkips },
 				{ "frames", stats.frames }, { "seen", w.visits }, { "eligible", w.eligible },
+				{ "shaderMismatch", w.shaderMismatch }, { "extraLights", w.lights }, { "invalidProperty", w.invalidProperty },
+				{ "alphaProperty", w.alphaProperty }, { "skin", w.skin }, { "wrongShape", w.wrongShape }, { "wrongSize", w.wrongSize },
+				{ "vertexInvalid", w.vertexInvalid }, { "pixelInvalid", w.pixelInvalid }, { "wrongResource", w.wrongResource },
+				{ "wrongStorage", w.wrongStorage }, { "invalidOffset", w.invalidOffset },
+				{ "exampleWidth", w.exampleWidth }, { "flags02", w.exampleFlags },
 				{ "wrongView", w.wrongView }, { "property", w.property }, { "geometry", w.geometry }, { "alpha", w.alpha },
 				{ "vertexUploads", w.vertexUploads }, { "pixelUploads", w.pixelUploads }, { "badUpload", w.badUpload },
 				{ "incompleteScopes", w.incompleteScopes }, { "completePayloads", w.completePayloads },
@@ -481,7 +486,8 @@ namespace WaterBatch
 			if (run != Run::Audit && run != Run::Zero)
 				return false;
 			const auto* st = globals::state;
-			const bool mainWorld = !st->activeReflections && !st->isMapMenuOpen && !st->IsMainOrLoadingMenuOpen();
+			const bool mainWorld = st->inWorld && !st->IsFullScreenMenuOpen() && globals::game::shadowState &&
+				globals::game::shadowState->GetRuntimeData().depthStencil == RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN;
 			WaterZeroPass::Witness w{};
 			const auto verdict = WaterZeroPass::Inspect(c, { 0x5C003073, st->currentPixelDescriptor, count, true,
 				mainWorld, !queries && first == 0 && base == 0 }, &w);
@@ -512,6 +518,14 @@ namespace WaterBatch
 			return false;
 		}
 		++stats.scopes;
+		// activeReflections records whether the frame ran a reflection
+		// prepass. Identify this draw by its committed main depth target.
+		if (!globals::game::shadowState ||
+			globals::game::shadowState->GetRuntimeData().depthStencil != RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN) {
+			++stats.state;
+			Send();
+			return false;
+		}
 		if (count != 6 || first || base || !original) {
 			++stats.badRange;
 			Send();

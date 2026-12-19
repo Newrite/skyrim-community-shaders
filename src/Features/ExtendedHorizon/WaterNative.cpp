@@ -41,7 +41,7 @@ namespace WaterNative
 			++stats.visits;
 			const auto* state = globals::state;
 			if (REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97 ||
-				state->activeReflections || state->isMapMenuOpen || state->IsMainOrLoadingMenuOpen()) {
+				!state->inWorld || state->IsFullScreenMenuOpen()) {
 				++stats.wrongView;
 				return false;
 			}
@@ -52,19 +52,38 @@ namespace WaterNative
 			const auto* geometry = pass->geometry;
 			const auto& data = geometry->GetGeometryRuntimeData();
 			if (!pass->shader || pass->shader->shaderType != RE::BSShader::Type::Water ||
-				pass->passEnum != technique || pass->numLights || pass->numShadowLights ||
-				!pass->shaderProperty || pass->shaderProperty != data.shaderProperty.get() ||
-				!pass->shaderProperty->material || pass->shaderProperty->GetRTTI() != globals::rtti::BSWaterShaderPropertyRTTI.get()) {
+				pass->passEnum != technique) {
+				++stats.shaderMismatch;
 				++stats.property;
 				return false;
 			}
-			if (data.alphaProperty || data.skinInstance || (geometry->GetFlags02() & 8) ||
+			if (pass->numLights || pass->numShadowLights) {
+				++stats.lights;
+				++stats.property;
+				return false;
+			}
+			if (!pass->shaderProperty || pass->shaderProperty != data.shaderProperty.get() ||
+				!pass->shaderProperty->material || pass->shaderProperty->GetRTTI() != globals::rtti::BSWaterShaderPropertyRTTI.get()) {
+				++stats.invalidProperty;
+				++stats.property;
+				return false;
+			}
+			stats.exampleFlags = geometry->GetFlags02();
+			if ((data.alphaProperty && (data.alphaProperty->GetAlphaTesting() || data.alphaProperty->GetAlphaBlending())) ||
+				data.skinInstance || (geometry->GetFlags02() & 8) ||
 				geometry->GetType() != RE::BSGeometry::Type::kTriShape || !data.rendererData || geometry->GetAppCulled()) {
+				if (data.alphaProperty && (data.alphaProperty->GetAlphaTesting() || data.alphaProperty->GetAlphaBlending()))
+					++stats.alphaProperty;
+				else if (data.skinInstance || (geometry->GetFlags02() & 8))
+					++stats.skin;
+				else
+					++stats.wrongShape;
 				++stats.geometry;
 				return false;
 			}
 			const auto& mesh = static_cast<const RE::BSTriShape*>(geometry)->GetTrishapeRuntimeData();
 			if (mesh.vertexCount != 4 || mesh.triangleCount != 2) {
+				++stats.wrongSize;
 				++stats.geometry;
 				return false;
 			}
@@ -79,12 +98,17 @@ namespace WaterNative
 				return nullptr;
 			const auto& group = shader->constantBuffers[2];
 			auto* buffer = REX::W32::AsReal(group.buffer);
-			if (!buffer || buffer != supplied || !group.data)
+			if (!buffer || buffer != supplied || !group.data) {
+				++thread.stats.wrongResource;
 				return nullptr;
+			}
 			D3D11_BUFFER_DESC desc;
 			buffer->GetDesc(&desc);
-			if (!(desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER) || desc.Usage != D3D11_USAGE_DYNAMIC)
+			thread.stats.exampleWidth = desc.ByteWidth;
+			if (!(desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER) || desc.Usage != D3D11_USAGE_DYNAMIC || desc.ByteWidth > 512) {
+				++thread.stats.wrongStorage;
 				return nullptr;
+			}
 			const auto read = [&](unsigned slot, auto& output) {
 				const auto wordOffset = shader->constantTable[slot];
 				const size_t offset = 4 * wordOffset;
@@ -93,8 +117,10 @@ namespace WaterNative
 				std::memcpy(output.data(), static_cast<const std::byte*>(group.data) + offset, sizeof(output));
 				return true;
 			};
-			if (desc.ByteWidth > 512 || !readValues(read))
+			if (!readValues(read)) {
+				++thread.stats.invalidOffset;
 				return nullptr;
+			}
 			auto& capture = thread.payload;
 			const bool vertex = std::is_same_v<Shader, RE::BSGraphics::VertexShader>;
 			auto& bytes = vertex ? capture.vsBytes : capture.psBytes;
@@ -184,6 +210,7 @@ namespace WaterNative
 			}
 		}
 		thread.invalid = true;
+		++(pixel ? thread.stats.pixelInvalid : thread.stats.vertexInvalid);
 		++thread.stats.badUpload;
 	}
 
