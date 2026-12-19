@@ -25,7 +25,7 @@ namespace LabPlayerLinks
 		{
 			uint64_t walks{}, visits{}, accepted{}, shortLists{}, fenced{}, maxList{}, builds{}, indexedNodes{};
 			uint64_t hits{}, misses{}, verified{}, mismatch{}, skipped{}, steps{}, maxSteps{}, failures{};
-			uint64_t changed{}, nested{}, untracked{}, elapsedNs{}, longestNs{}, indexedNs{};
+			uint64_t changed{}, nested{}, untracked{}, deferred{}, elapsedNs{}, longestNs{}, indexedNs{};
 		};
 
 		enum class Mode
@@ -62,6 +62,7 @@ namespace LabPlayerLinks
 			const void* first{};
 			const void* last{};
 			size_t count{};
+			unsigned stableQueries{};
 			std::vector<const Shape*> keys;
 
 			size_t Slot(const Shape* shape) const noexcept
@@ -79,12 +80,19 @@ namespace LabPlayerLinks
 				       first == std::addressof(list.front()) && last == std::addressof(list.back());
 			}
 
-			bool Build(Stats& stats)
+			void Observe() noexcept
 			{
 				auto& list = light->geomList;
 				count = list.size();
 				first = std::addressof(list.front());
 				last = std::addressof(list.back());
+				stableQueries = 1;
+			}
+
+			bool Build(Stats& stats)
+			{
+				auto& list = light->geomList;
+				Observe();
 				const auto start = mode == Mode::Auto ? Clock::time_point{} : Clock::now();
 				keys.assign(std::bit_ceil(2 * count), nullptr);
 				size_t seen = 0;
@@ -130,16 +138,32 @@ namespace LabPlayerLinks
 					// Leave the first search to the game. A light queried only
 					// once does not justify materializing the list.
 					entries.emplace_back().light = source;
+					entries.back().Observe();
 					return false;
 				}
 				if (!item->keys.empty() && !item->Same()) {
 					++totals.changed;
 					item->keys.clear();
 				}
-				if (item->keys.empty() && !item->Build(totals)) {
-					++totals.failures;
-					invalid = true;
-					return false;
+				if (item->keys.empty()) {
+					// Copying a short list on every insertion can cost more than
+					// the linear searches it replaces. Wait for four visits to
+					// the same endpoints. Large lists keep the second-visit path.
+					if (size < 1024) {
+						if (!item->Same())
+							item->Observe();
+						else
+							++item->stableQueries;
+						if (item->stableQueries < 4) {
+							++totals.deferred;
+							return false;
+						}
+					}
+					if (!item->Build(totals)) {
+						++totals.failures;
+						invalid = true;
+						return false;
+					}
 				}
 				const bool found = item->keys[item->Slot(shape)] == shape;
 				found ? ++totals.hits : ++totals.misses;
@@ -352,7 +376,7 @@ namespace LabPlayerLinks
 			{ "fenced", t.fenced }, { "maxList", t.maxList }, { "builds", t.builds }, { "indexedNodes", t.indexedNodes },
 			{ "hits", t.hits }, { "misses", t.misses }, { "verified", t.verified }, { "mismatch", t.mismatch },
 			{ "skipped", t.skipped }, { "steps", t.steps }, { "maxSteps", t.maxSteps }, { "failures", t.failures },
-			{ "changed", t.changed }, { "nested", t.nested }, { "untracked", t.untracked },
+			{ "changed", t.changed }, { "nested", t.nested }, { "untracked", t.untracked }, { "deferred", t.deferred },
 			{ "elapsedNs", t.elapsedNs }, { "longestNs", t.longestNs }, { "indexedNs", t.indexedNs }
 		};
 	}
