@@ -51,6 +51,8 @@ namespace WaterBatch
 			uint64_t mask{}, color{}, flow{}, breaks{}, runs{}, grouped{}, longest{}, replayed{}, replayPackets{};
 			uint64_t predictions{}, exact{}, badView{}, failedBuild{}, badWorld{}, badPrevious{}, badClip{}, badTexture{}, badUV{}, badCell{};
 			uint64_t compatible{}, sameMaterial{}, vertexMaterial{}, pixelMaterial{}, changedVS{}, changedPS{}, certified{};
+			std::array<uint32_t, 56> varyingPS{};
+			std::array<uint32_t, 16> linkDelta{};
 			uint64_t stopLink{}, plain{}, unqualified{}, rejectedHead{}, skippedSetup{}, brokenChain{};
 			uint32_t vertexWidth{}, pixelWidth{};
 			uint32_t exampleVS{}, examplePS{}, exampleStride{}, exampleFlags{};
@@ -415,6 +417,10 @@ namespace WaterBatch
 			const bool samePS = pixel && Exact(a.pixelMaterial, b.pixelMaterial);
 			stats.changedVS += vertex && !sameVS;
 			stats.changedPS += pixel && !samePS;
+			if (pixel && !samePS) {
+				for (size_t j = 0; j < stats.varyingPS.size(); ++j)
+					stats.varyingPS[j] += std::memcmp(a.pixelMaterial.data() + j * 4, b.pixelMaterial.data() + j * 4, 4) != 0;
+			}
 			return draw.phase == Phase::Mask || (sameVS && samePS);
 		}
 
@@ -525,6 +531,7 @@ namespace WaterBatch
 				{ "predictions", stats.predictions }, { "exact", stats.exact }, { "badView", stats.badView },
 				{ "failedBuild", stats.failedBuild }, { "badWorld", stats.badWorld }, { "badPrevious", stats.badPrevious },
 				{ "badClip", stats.badClip }, { "badTexture", stats.badTexture }, { "badUV", stats.badUV }, { "badCell", stats.badCell },
+				{ "varyingPS", stats.varyingPS }, { "linkDelta", stats.linkDelta },
 				{ "compatible", stats.compatible }, { "sameMaterial", stats.sameMaterial }, { "vertexMaterial", stats.vertexMaterial },
 				{ "pixelMaterial", stats.pixelMaterial }, { "changedVS", stats.changedVS }, { "changedPS", stats.changedPS },
 				{ "vertexWidth", stats.vertexWidth }, { "pixelWidth", stats.pixelWidth }, { "certified", stats.certified },
@@ -720,6 +727,31 @@ namespace WaterBatch
 		stats.badView += !valid;
 		const bool compatible = WaterNative::Compatible(group.origin, scope->pass, scope->technique);
 		stats.compatible += compatible;
+		if (!compatible) {
+			auto* first = group.origin;
+			auto* next = scope->pass;
+			auto& delta = stats.linkDelta;
+			const auto& a = first->geometry->GetGeometryRuntimeData();
+			const auto& b = next->geometry->GetGeometryRuntimeData();
+			const auto* left = static_cast<const RE::BSWaterShaderProperty*>(first->shaderProperty);
+			const auto* right = static_cast<const RE::BSWaterShaderProperty*>(next->shaderProperty);
+			delta[0] += first->shader != next->shader;
+			delta[1] += first->passEnum != scope->technique || next->passEnum != scope->technique;
+			delta[2] += next->numLights || next->numShadowLights;
+			delta[3] += next->geometry->GetAppCulled();
+			delta[4] += first->geometry->GetFlags02() != next->geometry->GetFlags02();
+			delta[5] += a.alphaProperty.get() != b.alphaProperty.get();
+			delta[6] += a.rendererData->vertexBuffer != b.rendererData->vertexBuffer;
+			delta[7] += a.rendererData->indexBuffer != b.rendererData->indexBuffer;
+			delta[8] += !Exact(a.vertexDesc, b.vertexDesc);
+			delta[9] += left->flags != right->flags;
+			delta[10] += left->waterFlags != right->waterFlags;
+			delta[11] += left->cellX != right->cellX || left->cellY != right->cellY;
+			delta[12] += left->flowX != right->flowX || left->flowY != right->flowY;
+			delta[13] += !Exact(left->plane, right->plane);
+			delta[14] += left->material != right->material;
+			delta[15] += right != b.shaderProperty.get();
+		}
 		stats.sameMaterial += group.origin->shaderProperty->material == scope->pass->shaderProperty->material;
 		const bool material = MaterialProof(group.head, payload, *draw);
 		const bool exact = valid && Verify(*scope, payload, view, group.head.tile);
