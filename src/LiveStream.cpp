@@ -3,6 +3,7 @@
 #include "Globals.h"
 #include "LabShadow.h"
 #include "LiveStreamUtilityCode.h"
+#include "LiveStreamSnapshotPacket.h"
 #include "State.h"
 
 #include <array>
@@ -27,12 +28,15 @@ namespace LiveStream
 		constexpr UINT capacity = 16;
 		constexpr UINT matrixBytes = 64;
 		constexpr uint64_t positionOnly = 0xffull | (1ull << 44) | (1ull << 54);
-		enum class Mode : uint32_t { Off, Audit, Apply };
+		enum class Mode : uint32_t { Off, Audit, Apply, Snapshot, SnapshotCull };
+		constexpr bool UsesSnapshot(Mode m) { return m == Mode::Snapshot || m == Mode::SnapshotCull; }
+		constexpr bool Applies(Mode m) { return m == Mode::Apply || UsesSnapshot(m); }
 		enum Counter : size_t {
 			Seen, WrongPass, Geometry, LooseCandidates, LoosePairs, Shader, Pipeline, Constants,
 			Resources, Eligible, Groups, GroupMembers, NativeReplays, StreamDraws, SavedCalls,
 			Frames, DrawsOutside, ShaderVariant, ShaderCode, PipelineStages, PipelineStreamOutput,
-			PipelineOutput, PipelineDepthState, PipelineRasterState, PipelineInput, PipelineBoundIdentity, Count
+			PipelineOutput, PipelineDepthState, PipelineRasterState, PipelineInput, PipelineBoundIdentity,
+			SnapshotCopies, SnapshotDispatches, SnapshotPositionScans, SnapshotGroupFallbacks, SnapshotNoFollowing, Count
 		};
 		constexpr std::array names{
 			"seen", "outsideOpaqueUtility", "ineligibleGeometry", "looseCandidates", "looseAdjacentPairs",
@@ -40,7 +44,8 @@ namespace LiveStream
 			"eligible", "groupsOfTwoOrMore", "groupMembers", "nativeSingletonReplays", "indirectDraws",
 			"omittedDrawIndexed", "completedFrames", "outsideCascade", "shaderVariant", "shaderBytecode",
 			"pipelineStagesOrPredication", "pipelineStreamOutput", "pipelineOutput", "pipelineDepthState",
-			"pipelineRasterState", "pipelineInput", "pipelineBoundIdentity"
+			"pipelineRasterState", "pipelineInput", "pipelineBoundIdentity",
+			"snapshotCopies", "snapshotDispatches", "snapshotPositionScans", "snapshotGroupFallbacks", "snapshotNoFollowingGeometry"
 		};
 		static_assert(names.size() == Count);
 		std::array<std::atomic<uint64_t>, Count> counters{};
@@ -67,7 +72,8 @@ namespace LiveStream
 			ConstantsRange world, view;
 			D3D11_VIEWPORT viewport{};
 			D3D11_RECT scissor{};
-			UINT stride{}, scissorCount{}, stencil{}, count{}, first{}, cascade{}, descriptor{};
+			UINT stride{}, scissorCount{}, stencil{}, count{}, first{}, cascade{}, descriptor{}, vertexCount{};
+			bool boundsFormat{};
 			INT base{};
 			DXGI_FORMAT format{};
 			bool SamePacket(const DrawState& other) const noexcept
@@ -76,6 +82,7 @@ namespace LiveStream
 					base == other.base && stride == other.stride && format == other.format && layout == other.layout &&
 					vs == other.vs && depth == other.depth && test == other.test && stencil == other.stencil &&
 					raster == other.raster && cascade == other.cascade && descriptor == other.descriptor &&
+					vertexCount == other.vertexCount && boundsFormat == other.boundsFormat &&
 					scissorCount == other.scissorCount &&
 					!std::memcmp(&viewport, &other.viewport, sizeof(viewport)) &&
 					!std::memcmp(&scissor, &other.scissor, sizeof(scissor));
@@ -103,6 +110,9 @@ namespace LiveStream
 		};
 
 		ResourcesOwner gpu;
+		GpuCasterSnapshot::Stream snapshotStream;
+		ComPtr<ID3D11DeviceContext1> snapshotFailedContext;
+		std::array<std::array<UINT, 4>, GpuCasterSnapshot::capacity> snapshotRanges;
 		ID3D11DeviceContext* immediate{};
 		DrawState queued;
 		IndexedCall nativeCall{};
@@ -147,7 +157,7 @@ namespace LiveStream
 
 		bool Current(ID3D11DeviceContext* ctx) noexcept
 		{
-			return !internal && ctx == immediate && renderThread.load(std::memory_order_relaxed) == GetCurrentThreadId();
+			return renderThread.load(std::memory_order_relaxed) == GetCurrentThreadId() && !internal && ctx == immediate;
 		}
 
 		bool GetRange(ID3D11DeviceContext1* ctx, UINT slot, UINT required, ConstantsRange& out) noexcept
@@ -269,9 +279,22 @@ namespace LiveStream
 				Inc(Groups);
 				Inc(GroupMembers, groupSize);
 			}
-			if (mode == Mode::Apply) {
+			if (Applies(mode)) {
 				auto* c = gpu.context.Get();
 				internal = true;
+				bool snapshotReady = false;
+				if (UsesSnapshot(mode) && groupSize > 1) {
+					bool scanned = false;
+					snapshotReady = snapshotStream.Prepare(groupSize, queued.vertex.Get(), queued.stride,
+						queued.vertexCount, queued.count, queued.first, queued.base,
+						mode == Mode::SnapshotCull && queued.boundsFormat, &scanned);
+					if (snapshotReady)
+						Inc(SnapshotDispatches);
+					else
+						Inc(SnapshotGroupFallbacks);
+					if (scanned)
+						Inc(SnapshotPositionScans);
+				}
 				ComPtr<ID3DDeviceContextState> native;
 				c->SwapDeviceContextState(gpu.scratch.Get(), native.GetAddressOf());
 				auto* vertex = queued.vertex.Get();
@@ -285,7 +308,24 @@ namespace LiveStream
 				c->RSSetState(queued.raster.Get());
 				c->RSSetViewports(1, &queued.viewport);
 				c->RSSetScissorRects(queued.scissorCount, &queued.scissor);
-				if (groupSize == 1) {
+				if (UsesSnapshot(mode)) {
+					if (snapshotReady) {
+						snapshotStream.Draw(queued.descriptor == 0xc000);
+						Inc(StreamDraws);
+						Inc(SavedCalls, groupSize - 1);
+					} else {
+						c->VSSetShader(queued.vs.Get(), nullptr, 0);
+						for (UINT i = 0; i < groupSize; ++i) {
+							auto* world = snapshotStream.CapturedWorld(i);
+							auto* view = snapshotStream.CapturedView(i);
+							const auto& range = snapshotRanges[i];
+							c->VSSetConstantBuffers1(2, 1, &world, &range[0], &range[1]);
+							c->VSSetConstantBuffers1(12, 1, &view, &range[2], &range[3]);
+							nativeCall(ctx, queued.count, queued.first, queued.base);
+							Inc(NativeReplays);
+						}
+					}
+				} else if (groupSize == 1) {
 					c->VSSetShader(queued.vs.Get(), nullptr, 0);
 					auto* world = gpu.singletonWorld.Get();
 					auto* view = gpu.singletonView.Get();
@@ -482,6 +522,23 @@ namespace LiveStream
 			FlushPacket(ctx);
 			return false;
 		};
+		const auto mode = active.load(std::memory_order_relaxed);
+		const auto hasMatchingFollower = [&]() noexcept {
+			const auto* next = pass->passGroupNext;
+			if (!next || next == pass || next->shader != pass->shader || !next->geometry)
+				return false;
+			auto* nextShape = next->geometry->AsTriShape();
+			if (!nextShape || 3u * nextShape->GetTrishapeRuntimeData().triangleCount != count)
+				return false;
+			const auto& nextGeometry = nextShape->GetGeometryRuntimeData();
+			return nextGeometry.rendererData && !nextGeometry.skinInstance &&
+				nextGeometry.rendererData->vertexBuffer == geo.rendererData->vertexBuffer &&
+				nextGeometry.rendererData->indexBuffer == geo.rendererData->indexBuffer;
+		};
+		// Looking ahead is a workload gate only. It never authorizes or
+		// substitutes a future pass, and the next actual draw must still match.
+		if (UsesSnapshot(mode) && !groupSize && !hasMatchingFollower())
+			return reject(SnapshotNoFollowing);
 		const auto* vs = state->customVertexShader;
 		const auto descriptor = state->modifiedVertexDescriptor;
 		if (!vs || vs->id != descriptor || vs->vertexDesc != positionOnly ||
@@ -499,6 +556,10 @@ namespace LiveStream
 		draw.first = first;
 		draw.base = base;
 		draw.cascade = *cascade;
+		draw.vertexCount = shape->GetTrishapeRuntimeData().vertexCount;
+		using Vertex = RE::BSGraphics::Vertex;
+		draw.boundsFormat = shape->GetType().get() == RE::BSGeometry::Type::kTriShape &&
+			geo.vertexDesc.HasFlag(Vertex::VF_VERTEX) && geo.vertexDesc.HasFlag(Vertex::VF_FULLPREC);
 		const auto pipelineResult = ReadState(ctx, draw);
 		if (pipelineResult != Eligible) {
 			Inc(pipelineResult);
@@ -510,7 +571,6 @@ namespace LiveStream
 			Inc(PipelineBoundIdentity);
 			return reject(Pipeline);
 		}
-		const auto mode = active.load(std::memory_order_relaxed);
 		if (!gpu.context || gpu.context.Get() != ctx) {
 			if (mode == Mode::Audit) {
 				gpu = {};
@@ -519,15 +579,40 @@ namespace LiveStream
 				gpu.initializationFailed = true;
 			}
 		}
-		if (mode == Mode::Apply && gpu.context && !gpu.device)
+		if (Applies(mode) && gpu.context && !gpu.device)
 			gpu = {};
-		if (mode == Mode::Apply && !Init(ctx))
+		if (Applies(mode) && !Init(ctx))
 			return reject(Resources);
+		if (UsesSnapshot(mode) && !snapshotStream.Ready(ctx)) {
+			if (snapshotFailedContext.Get() == ctx)
+				return reject(Resources);
+			bool available = false;
+			try {
+				available = snapshotStream.Initialize(ctx, L"Data/Shaders/LiveStream/SnapshotPacket.hlsl");
+			} catch (...) {
+				available = false;
+			}
+			if (!available) {
+				snapshotFailedContext = gpu.context.Get();
+				return reject(Resources);
+			}
+		}
 		if (!GetRange(gpu.context.Get(), 2, 5, draw.world) || !GetRange(gpu.context.Get(), 12, 12, draw.view))
 			return reject(Constants);
-		if (groupSize && (groupSize == capacity || !queued.SamePacket(draw)))
+		const auto limit = UsesSnapshot(mode) ? GpuCasterSnapshot::capacity : capacity;
+		if (groupSize && (groupSize == limit || !queued.SamePacket(draw)))
 			FlushPacket(ctx);
-		if (mode == Mode::Apply) {
+		if (UsesSnapshot(mode)) {
+			if (!groupSize && !hasMatchingFollower())
+				return reject(SnapshotNoFollowing);
+			const auto range = [](const ConstantsRange& r) {
+				return GpuCasterSnapshot::Range{ r.buffer.Get(), r.offset, r.size, r.bytes };
+			};
+			if (!snapshotStream.Capture(groupSize, range(draw.world), range(draw.view)))
+				return reject(Resources);
+			snapshotRanges[groupSize] = { draw.world.offset, draw.world.size, draw.view.offset, draw.view.size };
+			Inc(SnapshotCopies, 2);
+		} else if (mode == Mode::Apply) {
 			if (!groupSize && !SnapshotNative(ctx, draw))
 				return reject(Resources);
 			if (groupSize == 1)
@@ -545,7 +630,7 @@ namespace LiveStream
 		}
 		++groupSize;
 		Inc(Eligible);
-		return mode == Mode::Apply;
+		return Applies(mode);
 	}
 
 	Json Control(const Json& args)
@@ -565,12 +650,14 @@ namespace LiveStream
 				return { { "error", "Expected integer frames and a mode string" } };
 			const auto frames = args.value("frames", 4);
 			const auto mode = args.value("mode", "audit");
-			if (frames < 1 || frames > 120 || (mode != "apply" && mode != "audit"))
-				return { { "error", "Use 1–120 frames and audit or apply" } };
+			if (frames < 1 || frames > 120 || (mode != "apply" && mode != "audit" &&
+					mode != "snapshot" && mode != "snapshot-cull"))
+				return { { "error", "Use 1–120 frames with audit, apply, snapshot or snapshot-cull" } };
 			for (auto& count : counters)
 				count.store(0, std::memory_order_relaxed);
 			remaining.store(frames, std::memory_order_relaxed);
-			request.store(mode == "apply" ? Mode::Apply : Mode::Audit, std::memory_order_release);
+			request.store(mode == "apply" ? Mode::Apply : mode == "snapshot" ? Mode::Snapshot :
+				mode == "snapshot-cull" ? Mode::SnapshotCull : Mode::Audit, std::memory_order_release);
 			return { { "state", "armed" }, { "mode", mode }, { "frames", frames } };
 		}
 		if (action == "cancel") {
@@ -581,7 +668,8 @@ namespace LiveStream
 			return { { "error", "Expected arm, status or cancel" } };
 		const auto mode = request.load(std::memory_order_acquire);
 		Json out = { { "state", mode != Mode::Off ? "armed or running" : Enabled() ? "finishing" : "idle" },
-			{ "mode", mode == Mode::Apply ? "apply" : mode == Mode::Audit ? "audit" : "off" },
+			{ "mode", mode == Mode::Apply ? "apply" : mode == Mode::Snapshot ? "snapshot" :
+				mode == Mode::SnapshotCull ? "snapshot-cull" : mode == Mode::Audit ? "audit" : "off" },
 			{ "framesRemaining", mode == Mode::Off ? 0u : remaining.load(std::memory_order_relaxed) } };
 		for (size_t i = 0; i < Count; ++i)
 			out[names[i]] = counters[i].load(std::memory_order_relaxed);
