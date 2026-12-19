@@ -104,6 +104,7 @@ namespace DrawSurvey
 		std::atomic<Phase> phase{ Phase::Off };
 		Context* immediate{};
 		const void* indexedVtable{};
+		std::atomic_bool waterInstalled{};
 		Capture cap;
 		uint32_t sequence{};
 		thread_local bool utilityCapture{};
@@ -575,6 +576,11 @@ namespace DrawSurvey
 		return phase.load(std::memory_order_acquire) != Phase::Off;
 	}
 
+	bool WaterInstalled() noexcept
+	{
+		return waterInstalled.load(std::memory_order_acquire);
+	}
+
 	bool EnabledAtStartup()
 	{
 		static const bool enabled = REL::Module::get().version() == SKSE::RUNTIME_SSE_1_5_97 &&
@@ -584,9 +590,21 @@ namespace DrawSurvey
 
 	void Install(Context* ctx)
 	{
-		if (!ctx || phase.load() != Phase::Off || !EnabledAtStartup() || !InstallIndexed(ctx))
+		if (!ctx || phase.load() != Phase::Off || WaterInstalled())
+			return;
+		const bool water = bool(std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\WaterBatch.enable)"));
+		if ((!EnabledAtStartup() && !water) || !InstallIndexed(ctx))
 			return;
 		immediate = ctx;
+		if (water) {
+			stl::detour_vfunc<27, HardwareQuery<true>>(ctx);
+			stl::detour_vfunc<28, HardwareQuery<false>>(ctx);
+			waterInstalled.store(true, std::memory_order_release);
+		}
+		if (!EnabledAtStartup()) {
+			logger::info("[Water Packets] DrawIndexed and query hooks installed without survey");
+			return;
+		}
 		LiveStream::InstallLayoutWitness(ctx);
 		stl::detour_vfunc<13, Draw>(ctx);
 		stl::detour_vfunc<20, IndexedInstances>(ctx);
@@ -597,10 +615,6 @@ namespace DrawSurvey
 		stl::detour_vfunc<41, Dispatch>(ctx);
 		stl::detour_vfunc<42, Indirect<8>>(ctx);
 		stl::detour_vfunc<53, DepthClear>(ctx);
-		if (std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\WaterBatch.enable)")) {
-			stl::detour_vfunc<27, HardwareQuery<true>>(ctx);
-			stl::detour_vfunc<28, HardwareQuery<false>>(ctx);
-		}
 		ShadowLab::HooksInstalled(ctx, true);
 		phase.store(Phase::Idle);
 		logger::info("[DrawSurvey] immediate context capture enabled");
@@ -777,10 +791,10 @@ namespace DrawSurvey
 	void BeginFrame()
 	{
 		trial = Trial::None;
-		if (Installed()) {
-			if (WaterBatch::Active()) {
-				trial = Trial::Water;
-			} else if (LiveStream::Enabled()) {
+		if (WaterInstalled() && WaterBatch::Active()) {
+			trial = Trial::Water;
+		} else if (Installed()) {
+			if (LiveStream::Enabled()) {
 				trial = Trial::Stream;
 				utilityCapture = true;
 			} else if (ShadowLab::Active()) {

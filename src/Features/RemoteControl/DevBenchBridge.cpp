@@ -937,8 +937,12 @@ namespace
 	json ArmDrawTrial(const json& args, json (*control)(const json&))
 	{
 		std::scoped_lock lock(drawArm);
-		if (!DrawSurvey::Installed())
+		if (control == &WaterBatch::Control) {
+			if (!DrawSurvey::WaterInstalled())
+				return { { "error", "SE 1.5.97 with WaterBatch.enable at startup is required" } };
+		} else if (!DrawSurvey::Installed()) {
 			return { { "error", "SE 1.5.97 with DrawSurvey.enable at startup is required" } };
+		}
 		if (DrawTrialBusy())
 			return { { "error", "Wait for the active D3D11 draw trial" } };
 		return control(args);
@@ -1335,7 +1339,7 @@ namespace DevBenchBridge
 			R"({"description":"Finite primary-view visibility tests. Span or compact submit indirect draws. In mode 8 verify checks hidden objects against actual draws with optional raster sample queries. Early omits their setup only with a same-frame GPU result. Sample reads one frame of indirect arguments. Profile adds LabLOD timers.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","audit","on","span","compact","verify","early","off"]},"frames":{"type":"integer","minimum":1,"maximum":2400},"sample":{"type":"boolean"},"profile":{"type":"boolean"},"raster":{"type":"boolean"}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.indirect", indirectDesc, &IndirectToolHandler, nullptr);
 		static constexpr const char* waterBatchDesc =
-			R"({"description":"SE Extended Horizon. Audit and verify projection, probe indirect args and one tile, then submit in place with a bounded group size.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["arm","status","cancel"]},"mode":{"type":"string","enum":["audit","zero","plain","arguments","single","mask","both"]},"limit":{"type":"integer","minimum":2,"maximum":512},"frames":{"type":"integer","minimum":1,"maximum":6000}},"required":["action"]}})";
+			R"({"description":"SE water test. Audit native constants before one-tile probes. Compare scratch outputs with proof-mask or proof-color for one frame. Early and combined also test redundant specular setup.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["arm","status","cancel"]},"mode":{"type":"string","enum":["audit","zero","early","plain","arguments","single","proof-mask","proof-color","mask","both","combined"]},"limit":{"type":"integer","minimum":2,"maximum":512},"frames":{"type":"integer","minimum":1,"maximum":6000}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.waterbatch", waterBatchDesc, &WaterBatchHandler, nullptr);
 		static constexpr const char* liveStreamDesc =
 			R"({"description":"Count eligible consecutive shadow casters without submitting GPU packets. Requires DrawSurvey.enable and LiveStream.enable on SE.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["arm","status","cancel"]},"mode":{"type":"string","enum":["audit"]},"frames":{"type":"integer","minimum":1,"maximum":6000}},"required":["action"]}})";

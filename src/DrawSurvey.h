@@ -9,6 +9,7 @@ namespace DrawSurvey
 	inline thread_local bool lightingTrial{};
 	bool EnabledAtStartup();
 	bool Installed() noexcept;
+	bool WaterInstalled() noexcept;
 	void Install(ID3D11DeviceContext* ctx);
 	bool InstallIndexed(ID3D11DeviceContext* ctx);
 	bool Busy() noexcept;
