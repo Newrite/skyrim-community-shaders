@@ -900,6 +900,24 @@ void UnifiedWater::BSWaterShader_SetupGeometry::thunk(RE::BSShader* waterShader,
 	func(waterShader, pass, renderFlags);
 }
 
+UnifiedWater::TileSource UnifiedWater::IdentifyGridTile(const RE::BSGeometry* geometry) const
+{
+	if (!geometry || !waterMesh || !gWaterLOD || !*gWaterLOD || !geometry->parent ||
+		geometry->parent->parent != *gWaterLOD || geometry->GetType() != RE::BSGeometry::Type::kTriShape)
+		return TileSource::Other;
+	const auto& candidate = geometry->GetGeometryRuntimeData();
+	const auto& model = waterMesh->GetGeometryRuntimeData();
+	const auto a = candidate.rendererData;
+	const auto b = model.rendererData;
+	if (!a || !b || !a->vertexBuffer || !a->indexBuffer)
+		return TileSource::UnderRoot;
+	if (a == b)
+		return TileSource::SharedMesh;
+	return a->vertexBuffer == b->vertexBuffer && a->indexBuffer == b->indexBuffer &&
+		std::memcmp(&candidate.vertexDesc, &model.vertexDesc, sizeof(candidate.vertexDesc)) == 0 ?
+		TileSource::SharedBuffers : TileSource::UnderRoot;
+}
+
 bool UnifiedWater::DescribeWaterTile(const RE::BSGeometry* geometry, WaterTileInputs& out) const
 {
 	if (!geometry || !flowmap || !IsExteriorWorldspaceActive())

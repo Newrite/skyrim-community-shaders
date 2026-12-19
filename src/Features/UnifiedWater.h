@@ -134,6 +134,10 @@ struct UnifiedWater : OverlayFeature
 	bool DescribeWaterTile(const RE::BSGeometry*, WaterTileInputs&) const;
 	void PublishWaterTile(RE::BSRenderPass*) const;
 
+	// Non-owning observation of the currently published grid only.
+	enum class TileSource : uint8_t { Other, UnderRoot, SharedBuffers, SharedMesh };
+	TileSource IdentifyGridTile(const RE::BSGeometry*) const;
+
 private:
 	RE::NiPointer<RE::BSTriShape> waterMesh;
 	Flowmap* flowmap = nullptr;

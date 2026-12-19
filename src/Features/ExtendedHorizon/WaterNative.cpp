@@ -1,6 +1,7 @@
 #include "WaterNative.h"
 
 #include "Features/ExtendedHorizon.h"
+#include "Features/UnifiedWater.h"
 #include "Globals.h"
 #include "State.h"
 
@@ -30,12 +31,27 @@ namespace WaterNative
 			bool invalid{};
 		};
 		thread_local Thread thread;
+		thread_local bool grid{};
+
+		bool Admitted(const RE::BSGeometry* geometry, bool count = false)
+		{
+			if (!grid)
+				return globals::features::extendedHorizon.OwnsSkirtTile(geometry);
+			const auto source = globals::features::unifiedWater.IdentifyGridTile(geometry);
+			using Origin = UnifiedWater::TileSource;
+			if (count) {
+				thread.stats.underRoot += source != Origin::Other;
+				thread.stats.sharedBuffers += source == Origin::SharedBuffers;
+				thread.stats.sharedMesh += source == Origin::SharedMesh;
+			}
+			return source == Origin::SharedMesh || source == Origin::SharedBuffers;
+		}
 
 		bool Eligible(RE::BSRenderPass* pass, uint32_t technique, bool alpha)
 		{
 			if (technique != MaskTechnique && technique != ColorTechnique && technique != FlowTechnique)
 				return false;
-			if (!pass || !pass->geometry || !globals::features::extendedHorizon.OwnsSkirtTile(pass->geometry))
+			if (!pass || !pass->geometry || !Admitted(pass->geometry, true))
 				return false;
 			auto& stats = thread.stats;
 			++stats.visits;
@@ -125,8 +141,9 @@ namespace WaterNative
 		}
 	}
 
-	void Configure(WaterPackets::Mode next, bool specularOnly)
+	void Configure(WaterPackets::Mode next, bool specularOnly, bool gridAudit)
 	{
+		grid = gridAudit && next == WaterPackets::Mode::Observe;
 		onlySpecular.store(specularOnly, std::memory_order_relaxed);
 		mode.store(next, std::memory_order_release);
 	}
@@ -146,7 +163,7 @@ namespace WaterNative
 		thread.reserved = false;
 		thread.specular = technique == 0x5C003073 && pass && pass->passEnum == technique && !alpha && pass->geometry &&
 			pass->shader && pass->shader->shaderType == RE::BSShader::Type::Water &&
-			globals::features::extendedHorizon.OwnsSkirtTile(pass->geometry);
+			Admitted(pass->geometry);
 		if (thread.specular) {
 			thread.scope = { ++thread.serial, WaterPackets::Phase::Color, pass, pass->passGroupNext,
 				technique, flags, globals::state->frameCount };
@@ -207,7 +224,7 @@ namespace WaterNative
 	{
 		if (!first || !next || !next->geometry || !first->geometry || first->shader != next->shader ||
 			first->passEnum != technique || next->passEnum != technique ||
-			!globals::features::extendedHorizon.OwnsSkirtTile(next->geometry))
+			!Admitted(next->geometry))
 			return false;
 		// The additive water pass carries seven native lights even when
 		// its actual CS pixel shader emits constant zero. Only that pass

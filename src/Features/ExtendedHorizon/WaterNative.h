@@ -39,6 +39,7 @@ namespace WaterNative
 	struct Counters
 	{
 		uint64_t visits{};
+		uint64_t underRoot{}, sharedBuffers{}, sharedMesh{};
 		uint64_t shaderMismatch{}, lights{}, invalidProperty{}, alphaProperty{}, skin{}, wrongShape{}, wrongSize{};
 		uint64_t vertexInvalid{}, pixelInvalid{}, wrongResource{}, wrongStorage{}, invalidOffset{};
 		uint32_t exampleWidth{}, exampleFlags{};
@@ -56,7 +57,7 @@ namespace WaterNative
 
 	// Apply and Observe both keep the engine's setup / restore and list walks.
 	// Mode changes are requested by the integration at frame boundaries.
-	void Configure(WaterPackets::Mode mode, bool specularOnly = false);
+	void Configure(WaterPackets::Mode mode, bool specularOnly = false, bool gridAudit = false);
 	const Counters& Stats();
 	void ClearCounters();
 

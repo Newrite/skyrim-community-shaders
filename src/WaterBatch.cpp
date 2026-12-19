@@ -33,7 +33,7 @@ namespace WaterBatch
 		using WaterNative::Scope;
 		using Json = nlohmann::json;
 		using Context = ID3D11DeviceContext;
-		enum class Run : uint32_t { Off, Audit, Plain, Args, Single, Mask, Both, Zero, Early, Combined, ProofMask, ProofColor, ProofZero };
+		enum class Run : uint32_t { Off, Audit, Plain, Args, Single, Mask, Both, Zero, Early, Combined, ProofMask, ProofColor, ProofZero, GridAudit };
 		std::atomic<Run> request{ Run::Off };
 		std::atomic_uint remaining{};
 		uint32_t limit{ 2 };
@@ -41,6 +41,7 @@ namespace WaterBatch
 		Json report{};
 		thread_local Run run{};
 		thread_local bool internal{};
+		thread_local bool gridAudit{};
 		thread_local Context* immediate{};
 		thread_local uint64_t epoch{};
 		thread_local uint32_t queries{};
@@ -92,7 +93,7 @@ namespace WaterBatch
 			ComPtr<ID3D11Device1> device;
 			ComPtr<ID3D11Buffer> plain;
 			WaterPackets::Backend packet;
-			std::array<Permutation, 3> programs;
+			std::array<Permutation, 6> programs;
 			bool ready{};
 			ComPtr<IUnknown> identity;
 			bool Init(Context* ctx)
@@ -141,7 +142,7 @@ namespace WaterBatch
 				if ((index == 0 && v != 0x5000u) || (index == 1 && v != 0x1Au && v != 0x41Au) ||
 					(index == 2 && v != 0x21Au && v != 0x61Au))
 					return nullptr;
-				auto& shader = programs[index];
+				auto& shader = programs[index + (gridAudit ? 3u : 0u)];
 				if (shader.originalVS.Get() != vs || shader.originalPS.Get() != ps || shader.vsID != v || shader.psID != p) {
 					shader = {};
 					shader.originalVS = vs;
@@ -708,6 +709,7 @@ namespace WaterBatch
 				{ "stopLink", stats.stopLink }, { "unqualified", stats.unqualified }, { "rejectedHead", stats.rejectedHead },
 				{ "skippedSetup", stats.skippedSetup }, { "brokenChain", stats.brokenChain }, { "limit", limit },
 				{ "zero", reasons }, { "zeroSkipped", stats.zeroSkipped }, { "queries", stats.querySkips },
+				{ "underRoot", w.underRoot }, { "sharedMesh", w.sharedMesh }, { "sharedBuffers", w.sharedBuffers },
 				{ "frames", stats.frames }, { "seen", w.visits }, { "eligible", w.eligible },
 				{ "shaderMismatch", w.shaderMismatch }, { "extraLights", w.lights }, { "invalidProperty", w.invalidProperty },
 				{ "alphaProperty", w.alphaProperty }, { "skin", w.skin }, { "wrongShape", w.wrongShape }, { "wrongSize", w.wrongSize },
@@ -753,13 +755,16 @@ namespace WaterBatch
 			gpu.packet.ClearCounters();
 		}
 		immediate = c;
+		gridAudit = next == Run::GridAudit;
+		if (gridAudit)
+			next = Run::Audit;
 		run = next;
 		auditDraws = run == Run::Audit;
 		tried = 0;
 		zeroSeen = zeroMatched = 0;
 		consumed = {};
 		const auto m = next == Run::Audit ? WaterPackets::Mode::Observe : WaterPackets::Mode::Apply;
-		WaterNative::Configure(m, next == Run::Zero || next == Run::Early || next == Run::ProofZero);
+		WaterNative::Configure(m, next == Run::Zero || next == Run::Early || next == Run::ProofZero, gridAudit);
 		gpu.packet.SetMode(m);
 	}
 
@@ -768,7 +773,7 @@ namespace WaterBatch
 		if (!Active() || c != immediate)
 			return;
 		Send();
-		if (run == Run::Audit)
+		if (run == Run::Audit && !gridAudit)
 			zeroCleanFrames = zeroSeen > 1 && zeroMatched == zeroSeen ? zeroCleanFrames + 1 : 0;
 		if (mirror.count) {
 			++stats.proof.failures;
@@ -1025,6 +1030,8 @@ namespace WaterBatch
 			Run selected{};
 			if (mode == "audit")
 				selected = Run::Audit;
+			else if (mode == "grid-audit")
+				selected = Run::GridAudit;
 			else if (mode == "zero")
 				selected = Run::Zero;
 			else if (mode == "early")
