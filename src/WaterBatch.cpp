@@ -1,5 +1,6 @@
 #include "WaterBatch.h"
 
+#include "Features/ExtendedHorizon/WaterGridProof.h"
 #include "Features/ExtendedHorizon/WaterNative.h"
 #include "Features/ExtendedHorizon/WaterOperands.h"
 #include "Features/ExtendedHorizon/WaterPayload.h"
@@ -33,7 +34,7 @@ namespace WaterBatch
 		using WaterNative::Scope;
 		using Json = nlohmann::json;
 		using Context = ID3D11DeviceContext;
-		enum class Run : uint32_t { Off, Audit, Plain, Args, Single, Mask, Both, Zero, Early, Combined, ProofMask, ProofColor, ProofZero, GridAudit, Direct, ProofDirectMask, ProofDirectColor, GridMask, GridColor, GridFlow };
+		enum class Run : uint32_t { Off, Audit, Plain, Args, Single, Mask, Both, Zero, Early, Combined, ProofMask, ProofColor, ProofZero, GridAudit, Direct, ProofDirectMask, ProofDirectColor, GridMask, GridColor, GridFlow, GridDirect };
 		std::atomic<Run> request{ Run::Off };
 		std::atomic_uint remaining{};
 		uint32_t limit{ 2 };
@@ -49,9 +50,26 @@ namespace WaterBatch
 		thread_local uint32_t queries{};
 		std::atomic_bool busy{}, cancelling{};
 
+		constexpr uint32_t capacity = 512;
+		std::array<WaterGridProof::Ledger<capacity>, 3> gridProofs;
+		std::array<WaterGridProof::Member, capacity> members;
+
+		uint32_t GridIndex(uint32_t technique)
+		{
+			return technique == 0x5C00006D ? 0u : (technique == 0x5C00038F ? 2u : 1u);
+		}
+
+		WaterGridProof::Member Key(const RE::BSRenderPass& pass)
+		{
+			return { reinterpret_cast<uintptr_t>(pass.geometry), reinterpret_cast<uintptr_t>(pass.shaderProperty),
+				reinterpret_cast<uintptr_t>(pass.shaderProperty->material),
+				reinterpret_cast<uintptr_t>(pass.geometry->GetGeometryRuntimeData().rendererData) };
+		}
+
 		struct Stats
 		{
 			WaterProof::Counts proof{};
+			uint64_t gridHits{}, gridMisses{}, gridChanged{}, gridPositive{};
 			std::array<uint64_t, 10> zero{};
 			uint64_t zeroSkipped{}, zeroEligible{}, zeroSetup{}, zeroHeads{}, querySkips{};
 			uint64_t sevenLights{}, shadowLights{}, flagBreaks{}, singletons{}, propertyBreaks{};
@@ -141,13 +159,15 @@ namespace WaterBatch
 			{
 				const auto* st = globals::state;
 				const auto v = st->modifiedVertexDescriptor, p = st->modifiedPixelDescriptor;
-				const uint32_t index = s.phase == Phase::Mask ? 0u : (s.technique == 0x5C00038F ? 2u : 1u);
+				const uint32_t index = GridIndex(s.technique);
 				// Do not carry cell independence over to an unfamiliar VS.
 				if ((index == 0 && v != 0x5000u) || (index == 1 && v != 0x1Au && v != 0x41Au) ||
 					(index == 2 && v != 0x21Au && v != 0x61Au))
 					return nullptr;
 				auto& shader = programs[index + (gridAudit ? 3u : 0u)];
 				if (shader.originalVS.Get() != vs || shader.originalPS.Get() != ps || shader.vsID != v || shader.psID != p) {
+					if (gridAudit)
+						gridProofs[index].Clear();
 					shader = {};
 					shader.originalVS = vs;
 					shader.originalPS = ps;
@@ -344,9 +364,8 @@ namespace WaterBatch
 				prepared = program;
 				return true;
 			}
-
 		};
-		constexpr uint32_t capacity = 512;
+
 		struct Group
 		{
 			std::array<Tile, capacity> tiles;
@@ -541,9 +560,9 @@ namespace WaterBatch
 				++stats.plain;
 				return true;
 			}
-			// A grid test only renders into private copies. It never uses the
-			// indirect argument buffer, accepts a live draw or consumes a pass.
-			if (!(gridAudit && Proof()) && (!program.plain || (run != Run::Args && !program.checked) ||
+			// Grid packets use only direct instancing. Each live group must
+			// match a positive private draw for this exact shader pair below.
+			if (!(gridAudit && (Proof() || run == Run::GridDirect)) && (!program.plain || (run != Run::Args && !program.checked) ||
 				(!probe && !program.single))) {
 				++stats.unqualified;
 				return false;
@@ -572,6 +591,19 @@ namespace WaterBatch
 				}
 				if (count < 2)
 					return false;
+				if (gridAudit) {
+					members[0] = Key(*scope.pass);
+					for (uint32_t i = 1; i < count; ++i)
+						members[i] = Key(*group.passes[i]);
+					if (run == Run::GridDirect) {
+						const auto& book = gridProofs[GridIndex(scope.technique)];
+						if (!book.Matches(scope.nativeFrame, scope.flags, std::span(members).first(count))) {
+							++stats.gridChanged;
+							return false;
+						}
+						++stats.gridHits;
+					}
+				}
 			}
 			if (limit == 2 || Proof())
 				tried |= bit;
@@ -586,7 +618,7 @@ namespace WaterBatch
 			const WaterPackets::DrawRange range{ 6, 0, 0 };
 			const bool ready = gpu.packet.Prepare(token, range, std::span(group.tiles).first(count),
 				std::span(group.selection).first(count), bit, true,
-				run == Run::Direct || run == Run::ProofDirectMask || run == Run::ProofDirectColor);
+				run == Run::Direct || run == Run::GridDirect || run == Run::ProofDirectMask || run == Run::ProofDirectColor);
 			bool replaced = false;
 			if (ready && run == Run::Args) {
 				program.checked = gpu.packet.CheckArguments(token, phase, range);
@@ -707,6 +739,9 @@ namespace WaterBatch
 			for (size_t i = 0; i < stats.zero.size(); ++i)
 				reasons[WaterZeroPass::Name(static_cast<WaterZeroPass::Verdict>(i))] = stats.zero[i];
 			return {
+				{ "gridHits", stats.gridHits }, { "gridMisses", stats.gridMisses },
+				{ "gridChanged", stats.gridChanged }, { "gridPositive", stats.gridPositive },
+				{ "gridProofs", { gridProofs[0].Count(), gridProofs[1].Count(), gridProofs[2].Count() } },
 				{ "gridCandidates", gridCandidates }, { "gridMinimum", gridMinimum }, { "gridIndex", gridIndex },
 				{ "sevenLights", stats.sevenLights }, { "shadowLights", stats.shadowLights },
 				{ "zeroEligible", stats.zeroEligible }, { "zeroSetup", stats.zeroSetup }, { "zeroHeads", stats.zeroHeads },
@@ -770,6 +805,9 @@ namespace WaterBatch
 			stats = {};
 			WaterNative::ClearCounters();
 			gpu.packet.ClearCounters();
+			if (next == Run::GridAudit)
+				for (auto& ledger : gridProofs)
+					ledger.Clear();
 		}
 		// Cancelling during Present must finalize the previous window even
 		// though there is no active draw between EndFrame and BeginFrame.
@@ -784,7 +822,7 @@ namespace WaterBatch
 		gridSkip = gridCandidates = 0;
 		gridTechnique = next == Run::GridMask ? 0x5C00006Du : next == Run::GridFlow ? 0x5C00038Fu :
 			next == Run::GridColor ? 0x5C00018Fu : 0u;
-		gridAudit = next == Run::GridAudit || gridTechnique != 0;
+		gridAudit = next == Run::GridAudit || next == Run::GridDirect || gridTechnique != 0;
 		if (next == Run::GridAudit)
 			next = Run::Audit;
 		else if (gridTechnique)
@@ -795,6 +833,8 @@ namespace WaterBatch
 		zeroSeen = zeroMatched = 0;
 		consumed = {};
 		const auto m = next == Run::Audit ? WaterPackets::Mode::Observe : WaterPackets::Mode::Apply;
+		// Native setup stays observational. The independent packet backend
+		// can issue a direct draw only after checking the whole proven group.
 		WaterNative::Configure(gridAudit ? WaterPackets::Mode::Observe : m, next == Run::Zero || next == Run::Early || next == Run::ProofZero, gridAudit);
 		gpu.packet.SetMode(m);
 	}
@@ -811,6 +851,9 @@ namespace WaterBatch
 			targetsForProof = {};
 			mirror = {};
 		}
+		if (gridAudit && (consumed.count || stats.proof.failures || stats.brokenChain))
+			for (auto& ledger : gridProofs)
+				ledger.Clear();
 		if (consumed.count) {
 			++stats.brokenChain;
 			request.store(Run::Off, std::memory_order_release);
@@ -960,10 +1003,28 @@ namespace WaterBatch
 			original(c, count, first, base);
 			if (!targetsForProof.Compare(c, stats.proof))
 				++stats.proof.failures;
+			if (gridTechnique) {
+				auto& ledger = gridProofs[GridIndex(mirror.technique)];
+				if (WaterGridProof::Positive(stats.proof)) {
+					if (ledger.Remember(mirror.frame, mirror.flags, std::span(members).first(mirror.count)))
+						++stats.gridPositive;
+				} else if (stats.proof.failures || stats.proof.written != stats.proof.tested ||
+				           std::ranges::any_of(stats.proof.different, [](auto n) { return n != 0; })) {
+					ledger.Clear();
+				}
+			}
 			targetsForProof = {};
 			mirror = {};
 			internal = false;
 			return true;
+		}
+		if (run == Run::GridDirect) {
+			const auto& ledger = gridProofs[GridIndex(scope->technique)];
+			const auto n = ledger.Length(scope->nativeFrame, scope->flags, reinterpret_cast<uintptr_t>(scope->pass->geometry));
+			if (!n || n > limit) {
+				++stats.gridMisses;
+				return false;
+			}
 		}
 		if (gridTechnique) {
 			if (!Proof() || scope->technique != gridTechnique)
@@ -1080,6 +1141,8 @@ namespace WaterBatch
 			Run selected{};
 			if (mode == "audit")
 				selected = Run::Audit;
+			else if (mode == "grid-direct")
+				selected = Run::GridDirect;
 			else if (mode == "grid-audit")
 				selected = Run::GridAudit;
 			else if (mode == "grid-mask" && count == 1)
