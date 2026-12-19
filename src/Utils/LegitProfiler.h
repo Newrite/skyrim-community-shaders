@@ -109,14 +109,11 @@ namespace ImGuiUtils
 
 			for (size_t taskIndex = 0; taskIndex < currFrame.tasks.size(); taskIndex++) {
 				auto& task = currFrame.tasks[taskIndex];
-				auto it = taskNameToStatsIndex.find(task.name);
-				if (it == taskNameToStatsIndex.end()) {
-					taskNameToStatsIndex[task.name] = taskStats.size();
-					TaskStats taskStat;
-					taskStat.maxTime = -1.0;
-					taskStats.push_back(taskStat);
-				}
-				currFrame.taskStatsIndex[taskIndex] = taskNameToStatsIndex[task.name];
+				const auto [it, inserted] = taskNameToStatsIndex.try_emplace(task.name, taskStats.size());
+				if (inserted)
+					taskStats.emplace_back();
+				currFrame.taskStatsIndex[taskIndex] = it->second;
+				taskStats[it->second].AddSample(sequence, task.endTime - task.startTime);
 			}
 			{
 				float recentMax = 0.0f;
@@ -133,7 +130,8 @@ namespace ImGuiUtils
 				}
 			}
 			currFrameIndex = (currFrameIndex + 1) % frames.size();
-			RebuildTaskStats(currFrameIndex, 300);
+			UpdateTaskPriorities();
+			++sequence;
 		}
 
 		/**
@@ -174,24 +172,14 @@ namespace ImGuiUtils
 			return (currFrameIndex - frameIndexOffset - 1 + 2 * frames.size()) % frames.size();
 		}
 
-		void RebuildTaskStats(size_t endFrame, size_t framesCount)
+		void UpdateTaskPriorities()
 		{
+			const auto history = std::min(frames.size(), size_t(300));
 			for (auto& taskStat : taskStats) {
-				taskStat.maxTime = -1.0f;
-				taskStat.priorityOrder = size_t(-1);
+				taskStat.Expire(sequence, history);
 				taskStat.onScreenIndex = size_t(-1);
 			}
 
-			for (size_t frameNumber = 0; frameNumber < framesCount; frameNumber++) {
-				size_t frameIndex = (endFrame - 1 - frameNumber + frames.size()) % frames.size();
-				auto& frame = frames[frameIndex];
-				for (size_t taskIndex = 0; taskIndex < frame.tasks.size(); taskIndex++) {
-					auto& task = frame.tasks[taskIndex];
-					auto& stats = taskStats[frame.taskStatsIndex[taskIndex]];
-					stats.maxTime = std::max(stats.maxTime, task.endTime - task.startTime);
-				}
-			}
-			std::vector<size_t> statPriorities;
 			statPriorities.resize(taskStats.size());
 			for (size_t statIndex = 0; statIndex < taskStats.size(); statIndex++)
 				statPriorities[statIndex] = statIndex;
@@ -318,11 +306,41 @@ namespace ImGuiUtils
 
 		struct TaskStats
 		{
-			double maxTime;
-			size_t priorityOrder;
-			size_t onScreenIndex;
+			struct Peak
+			{
+				uint64_t frame;
+				double duration;
+			};
+
+			// A later sample at least as large outlives every smaller peak.
+			// Store at most one candidate per frame, even for disjoint tasks.
+			void AddSample(uint64_t frame, double duration)
+			{
+				if (!(duration > -1.0))
+					return;
+				if (!peaks.empty() && peaks.back().frame == frame && peaks.back().duration >= duration)
+					return;
+				while (!peaks.empty() && peaks.back().duration <= duration)
+					peaks.pop_back();
+				peaks.push_back({ frame, duration });
+			}
+
+			void Expire(uint64_t frame, size_t history)
+			{
+				// Called every frame, including frames where the task was absent.
+				if (!peaks.empty() && frame - peaks.front().frame >= history)
+					peaks.erase(peaks.begin());
+				maxTime = peaks.empty() ? -1.0 : peaks.front().duration;
+			}
+
+			std::vector<Peak> peaks;
+			double maxTime = -1.0;
+			size_t priorityOrder = size_t(-1);
+			size_t onScreenIndex = size_t(-1);
 		};
 
+		uint64_t sequence = 0;
+		std::vector<size_t> statPriorities;
 		std::vector<TaskStats> taskStats;
 		std::map<std::string, size_t> taskNameToStatsIndex;
 		std::vector<FrameData> frames;
