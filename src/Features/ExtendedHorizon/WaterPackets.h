@@ -50,6 +50,7 @@ namespace WaterPackets
 		uint64_t resourcesUnavailable{};
 		uint64_t mappingFailure{};
 		uint64_t staleOrDuplicateDraw{};
+		uint64_t busyCompute{}, badDevice{}, badReadback{}, verifiedArgs{};
 		uint64_t dispatches{};
 		std::array<uint64_t, 2> draws{};
 		std::array<uint64_t, 2> represented{};
@@ -76,6 +77,8 @@ namespace WaterPackets
 		// commit, in the same position in the target phase. The shader pair
 		// changes only per-tile payload reads. All other graphics state is native.
 		bool Draw(uint64_t token, Phase, ID3D11VertexShader*, ID3D11PixelShader*);
+		// Synchronous one-shot diagnostic. Never use in a timing window.
+		bool CheckArguments(uint64_t token, Phase phase, DrawRange expected);
 		void Invalidate();
 
 	private:
@@ -88,7 +91,7 @@ namespace WaterPackets
 		};
 		ComPtr<ID3D11DeviceContext1> context_;
 		ComPtr<ID3D11ComputeShader> compute_;
-		ComPtr<ID3DDeviceContextState> scratch_;
+		ComPtr<ID3D11Device> device_;
 		Stream tiles_, membership_, order_, arguments_;
 		std::array<ComPtr<ID3D11ShaderResourceView>, 2> phaseOrder_;
 		ComPtr<ID3D11Buffer> parameters_;

@@ -8,7 +8,7 @@ namespace WaterPackets
 {
 	namespace
 	{
-		constexpr uint32_t MinInstances = 2;
+		constexpr uint32_t MinInstances = 1;
 		constexpr uint32_t ArgumentBytes = 5 * sizeof(uint32_t);
 		struct alignas(16) Parameters
 		{
@@ -25,7 +25,7 @@ namespace WaterPackets
 		if (!input || input->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE || !compute)
 			return false;
 		ComPtr<ID3D11DeviceContext1> context;
-		if (FAILED(input->QueryInterface(IID_PPV_ARGS(context.GetAddressOf()))))
+		if (FAILED(input->QueryInterface(IID_PPV_ARGS(context.GetAddressOf()))) || context.Get() != input)
 			return false;
 		ComPtr<ID3D11Device> base;
 		input->GetDevice(base.GetAddressOf());
@@ -38,15 +38,9 @@ namespace WaterPackets
 		if (shaderDevice.Get() != base.Get())
 			return false;
 
-		ComPtr<ID3DDeviceContextState> scratch;
 		ComPtr<ID3D11Buffer> parameters;
 		Stream tiles, membership, order, arguments;
 		std::array<ComPtr<ID3D11ShaderResourceView>, 2> phaseOrder;
-		constexpr auto level = D3D_FEATURE_LEVEL_11_0;
-		if (FAILED(device->CreateDeviceContextState(0, &level, 1, D3D11_SDK_VERSION,
-				__uuidof(ID3D11Device), nullptr, scratch.GetAddressOf())))
-			return false;
-
 		auto structured = [&](Stream& result, uint32_t size, uint32_t stride, bool output) {
 			D3D11_BUFFER_DESC desc{};
 			desc.ByteWidth = size * stride;
@@ -102,7 +96,7 @@ namespace WaterPackets
 		Invalidate();
 		context_ = std::move(context);
 		compute_ = compute;
-		scratch_ = std::move(scratch);
+		device_ = std::move(base);
 		tiles_ = std::move(tiles);
 		membership_ = std::move(membership);
 		order_ = std::move(order);
@@ -167,7 +161,7 @@ namespace WaterPackets
 			++stats_.modeFallback;
 			return false;
 		}
-		if (!scratch_) {
+		if (!device_ || !context_) {
 			++stats_.resourcesUnavailable;
 			return false;
 		}
@@ -189,10 +183,33 @@ namespace WaterPackets
 			return false;
 		}
 
-		// Isolate compute resources, UAV aliases, predicates and any native UAV
-		// counters. This is one switch pair per packet, outside per-tile setup.
-		ComPtr<ID3DDeviceContextState> native;
-		context_->SwapDeviceContextState(scratch_.Get(), native.GetAddressOf());
+		// Keep the graphics pipeline live. These UAVs are private, and both
+		// destination slots must be idle. Reject predication and linkage.
+		if (FAILED(device_->GetDeviceRemovedReason())) {
+			++stats_.badDevice;
+			return false;
+		}
+		ComPtr<ID3D11Predicate> predicate;
+		BOOL predicated{};
+		context_->GetPredication(predicate.GetAddressOf(), &predicated);
+		ComPtr<ID3D11UnorderedAccessView> u0, u1;
+		context_->CSGetUnorderedAccessViews(0, 1, u0.GetAddressOf());
+		context_->CSGetUnorderedAccessViews(1, 1, u1.GetAddressOf());
+		if (u0 || u1 || predicate) {
+			++stats_.busyCompute;
+			return false;
+		}
+		ComPtr<ID3D11ComputeShader> oldShader;
+		ComPtr<ID3D11Buffer> oldCB;
+		ComPtr<ID3D11ShaderResourceView> oldSRV;
+		UINT interfaces{}, first{}, length{};
+		context_->CSGetShader(oldShader.GetAddressOf(), nullptr, &interfaces);
+		if (interfaces) {
+			++stats_.busyCompute;
+			return false;
+		}
+		context_->CSGetConstantBuffers1(0, 1, oldCB.GetAddressOf(), &first, &length);
+		context_->CSGetShaderResources(0, 1, oldSRV.GetAddressOf());
 		auto* argsCB = parameters_.Get();
 		ID3D11UnorderedAccessView* outputs[]{ order_.uav.Get(), arguments_.uav.Get() };
 		auto* selection = membership_.srv.Get();
@@ -201,13 +218,54 @@ namespace WaterPackets
 		context_->CSSetShaderResources(0, 1, &selection);
 		context_->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
 		context_->Dispatch(1, 1, 1);
-		context_->ClearState();
-		context_->SwapDeviceContextState(native.Get(), nullptr);
+		ID3D11UnorderedAccessView* clear[2]{};
+		context_->CSSetUnorderedAccessViews(0, 2, clear, nullptr);
+		context_->CSSetShaderResources(0, 1, oldSRV.GetAddressOf());
+		if (oldCB && (first || length != D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT))
+			context_->CSSetConstantBuffers1(0, 1, oldCB.GetAddressOf(), &first, &length);
+		else
+			context_->CSSetConstantBuffers(0, 1, oldCB.GetAddressOf());
+		context_->CSSetShader(oldShader.Get(), nullptr, 0);
 		++stats_.dispatches;
 		token_ = token;
 		counts_ = count;
 		pending_ = phaseMask;
 		return true;
+	}
+
+	bool Backend::CheckArguments(uint64_t token, Phase phase, DrawRange expected)
+	{
+		const auto index = static_cast<uint32_t>(phase);
+		if (!device_ || index >= 2 || !token || token != token_ || !(pending_ & (1u << index)))
+			return false;
+		D3D11_BUFFER_DESC desc{};
+		desc.ByteWidth = 2 * ArgumentBytes;
+		desc.Usage = D3D11_USAGE_STAGING;
+		desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		ComPtr<ID3D11Buffer> read;
+		D3D11_MAPPED_SUBRESOURCE mapped{};
+		if (FAILED(device_->CreateBuffer(&desc, nullptr, read.GetAddressOf()))) {
+			++stats_.badReadback;
+			Invalidate();
+			return false;
+		}
+		context_->CopyResource(read.Get(), arguments_.buffer.Get());
+		if (FAILED(context_->Map(read.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+			++stats_.badReadback;
+			Invalidate();
+			return false;
+		}
+		const std::array<uint32_t, 5> reference{ expected.indexCount, counts_[index], expected.startIndex,
+			std::bit_cast<uint32_t>(expected.baseVertex), 0 };
+		const bool valid = std::memcmp(static_cast<uint32_t*>(mapped.pData) + index * 5, reference.data(), ArgumentBytes) == 0;
+		context_->Unmap(read.Get(), 0);
+		if (valid)
+			++stats_.verifiedArgs;
+		else {
+			++stats_.badReadback;
+			Invalidate();
+		}
+		return valid;
 	}
 
 	bool Backend::Draw(uint64_t token, Phase phase, ID3D11VertexShader* vs, ID3D11PixelShader* ps)
