@@ -2,7 +2,6 @@
 
 #include "Features/ExtendedHorizon/WaterNative.h"
 #include "Features/ExtendedHorizon/WaterOperands.h"
-#include "ShaderCache.h"
 #include "Features/ExtendedHorizon/WaterPayload.h"
 #include "Features/ExtendedHorizon/WaterZeroPass.h"
 #include "Features/ExtendedHorizon/WaterTargetProof.h"
@@ -74,6 +73,7 @@ namespace WaterBatch
 			uint64_t cleanRuns{};
 			uint64_t pixelReads{ WaterPackets::AllMaterialWords };
 		};
+		constexpr GUID MaterialMaskKey{ 0xdd9696b4, 0x4ab7, 0x4b82, { 0x92, 0xed, 0xb9, 0x15, 0x04, 0x53, 0x95, 0x08 } };
 		uint64_t ReadMask(ID3DBlob* blob)
 		{
 			ComPtr<ID3DBlob> code;
@@ -155,13 +155,10 @@ namespace WaterBatch
 						SUCCEEDED(device->CreateVertexShader(a->GetBufferPointer(), a->GetBufferSize(), nullptr, shader.vs.GetAddressOf())) &&
 						SUCCEEDED(device->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, shader.ps.GetAddressOf()))) {
 						if (s.phase == Phase::Color) {
-							auto native = SIE::ShaderCache::Instance().GetCompletedShader(SIE::ShaderClass::Pixel, *s.pass->shader, p);
-							ComPtr<ID3D11PixelShader> expected;
-							// The driver interns identical bytecode. Refuse to narrow
-							// the mask if the cache cannot reproduce the live object.
-							if (native && SUCCEEDED(device->CreatePixelShader(native->GetBufferPointer(), native->GetBufferSize(),
-									nullptr, expected.GetAddressOf())) && expected.Get() == ps)
-								shader.pixelReads = ReadMask(native.get()) | ReadMask(b.get());
+							uint64_t reads{};
+							UINT bytes = sizeof(reads);
+							if (SUCCEEDED(ps->GetPrivateData(MaterialMaskKey, &bytes, &reads)) && bytes == sizeof(reads) && reads)
+								shader.pixelReads = reads | ReadMask(b.get());
 							else
 								++stats.missingProgram;
 						}
@@ -632,6 +629,14 @@ namespace WaterBatch
 				{ "lastVS", stats.exampleVS }, { "lastPS", stats.examplePS }, { "stride", stats.exampleStride },
 				{ "flags", stats.exampleFlags }
 			};
+		}
+	}
+
+	void RecordPixelReads(ID3D11PixelShader* ps, ID3D10Blob* blob)
+	{
+		if (ps && blob) {
+			const auto words = ReadMask(blob);
+			ps->SetPrivateData(MaterialMaskKey, sizeof(words), &words);
 		}
 	}
 

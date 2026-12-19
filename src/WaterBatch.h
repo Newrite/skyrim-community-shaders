@@ -4,6 +4,8 @@
 #include <nlohmann/json_fwd.hpp>
 
 struct ID3D11DeviceContext;
+struct ID3D11PixelShader;
+struct ID3D10Blob;
 struct ID3D11DeviceChild;
 
 namespace RE
@@ -14,6 +16,7 @@ namespace RE
 namespace WaterBatch
 {
 	using IndexedCall = void (*)(ID3D11DeviceContext*, uint32_t, uint32_t, int32_t);
+	void RecordPixelReads(ID3D11PixelShader*, ID3D10Blob*);
 	bool Busy() noexcept;
 	bool Active() noexcept;
 	bool ConsumedPass(RE::BSRenderPass*, uint32_t, bool, uint32_t);

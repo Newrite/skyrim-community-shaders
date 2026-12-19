@@ -1,4 +1,5 @@
 #include "Features/ExtendedHorizon/WaterZeroPass.h"
+#include "WaterBatch.h"
 #include "ShaderCache.h"
 #include "Globals.h"
 #include "ShaderFileWatcher.h"
@@ -3168,6 +3169,9 @@ namespace SIE
 					newShader->shader->Release();
 				}
 			} else {
+				if (shader.shaderType == RE::BSShader::Type::Water &&
+					(descriptor == 0x1A || descriptor == 0x41A || descriptor == 0x21A || descriptor == 0x61A))
+					WaterBatch::RecordPixelReads(REX::W32::AsReal(newShader->shader), shaderBlob.get());
 				if (shader.shaderType == RE::BSShader::Type::Water && descriptor == 0x3002) {
 					WaterZeroPass::CertifyPixelShader(REX::W32::AsReal(newShader->shader),
 						{ static_cast<const std::byte*>(shaderBlob->GetBufferPointer()), shaderBlob->GetBufferSize() });
