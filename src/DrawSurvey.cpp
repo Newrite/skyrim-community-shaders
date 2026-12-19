@@ -5,6 +5,7 @@
 #include "LabPreSubmit.h"
 #include "LabTriangleOrder.h"
 #include "LabInstances.h"
+#include "LiveStream.h"
 #include "ShadowLab.h"
 
 #include "EngineFixes/WaterReflectionCubemapFix.h"
@@ -107,7 +108,7 @@ namespace DrawSurvey
 		thread_local std::vector<UtilityTag> utilityTags;
 		// Latched on the immediate thread after Present. Leave deferred contexts
 		// alone, including callers sharing the installed D3D vtable.
-		enum class Trial : uint8_t { None, Indirect, Instances, Shadows };
+		enum class Trial : uint8_t { None, Indirect, Instances, Shadows, Stream };
 		thread_local Trial trial = Trial::None;
 
 		bool ShadowDraw(Context* ctx, uint32_t kind, uint32_t n, uint32_t instances, uint32_t first,
@@ -155,6 +156,7 @@ namespace DrawSurvey
 			switch (trial) {
 			case Trial::Indirect: LabIndirect::CancelTag(); break;
 			case Trial::Instances: LabInstances::Barrier(ctx); break;
+			case Trial::Stream: LiveStream::Flush(ctx); break;
 			case Trial::Shadows: ShadowDraw(ctx, kind, n, instances, first, base, nullptr); break;
 			default: break;
 			}
@@ -348,6 +350,17 @@ namespace DrawSurvey
 		{
 			static void WINAPI thunk(Context* ctx, UINT n, UINT first, INT base)
 			{
+				if (trial == Trial::Stream && ctx == immediate) {
+					const auto cascade = LabShadow::CurrentCascade();
+					const auto* shader = globals::state->currentShader;
+					const auto* pass = cascade && !utilityTags.empty() && utilityTags.back().cascade == *cascade &&
+						shader && shader->shaderType.get() == RE::BSShader::Type::Utility ?
+						utilityTags.back().pass : nullptr;
+					if (LiveStream::TryIndexed(ctx, pass, n, first, base, [](Context* c, uint32_t count, uint32_t begin, int32_t offset) {
+							Indexed::func(c, count, begin, offset);
+						}))
+						return;
+				}
 				Record(ctx, 0, n, 1, first, base);
 				if (phase.load(std::memory_order_relaxed) == Phase::Drawing && ctx == immediate &&
 					cap.probe && ProbeBlock(ctx, n, first, base)) {
@@ -438,6 +451,16 @@ namespace DrawSurvey
 				Record(ctx, 6);
 				NonIndexed(ctx, 6);
 				func(ctx);
+			}
+			static inline REL::Relocation<decltype(thunk)> func;
+		};
+		struct DepthClear
+		{
+			static void WINAPI thunk(Context* ctx, ID3D11DepthStencilView* view, UINT flags, FLOAT depth, UINT8 stencil)
+			{
+				if (trial == Trial::Stream && ctx == immediate)
+					LiveStream::Flush(ctx);
+				func(ctx, view, flags, depth, stencil);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
@@ -543,6 +566,7 @@ namespace DrawSurvey
 		stl::detour_vfunc<40, Indirect<5>>(ctx);
 		stl::detour_vfunc<41, Dispatch>(ctx);
 		stl::detour_vfunc<42, Indirect<8>>(ctx);
+		stl::detour_vfunc<53, DepthClear>(ctx);
 		ShadowLab::HooksInstalled(ctx, true);
 		phase.store(Phase::Idle);
 		logger::info("[DrawSurvey] immediate context capture enabled");
@@ -629,7 +653,7 @@ namespace DrawSurvey
 		if (!utilityCapture)
 			return;
 		if (const auto cascade = LabShadow::CurrentCascade())
-			utilityTags.push_back({ pass, *cascade, MakeTag(pass, false, true) });
+			utilityTags.push_back({ pass, *cascade, trial == Trial::Stream ? TagInfo{} : MakeTag(pass, false, true) });
 	}
 
 	void EndUtilityTag(const RE::BSRenderPass* pass)
@@ -720,7 +744,10 @@ namespace DrawSurvey
 	{
 		trial = Trial::None;
 		if (Installed()) {
-			if (ShadowLab::Active()) {
+			if (LiveStream::Enabled()) {
+				trial = Trial::Stream;
+				utilityCapture = true;
+			} else if (ShadowLab::Active()) {
 				trial = Trial::Shadows;
 				utilityCapture = true;
 			} else if (LabIndirect::ObserveDraws()) {
@@ -741,7 +768,7 @@ namespace DrawSurvey
 		}
 		immediate->Begin(cap.pipeline.get());
 		cap.start = std::chrono::steady_clock::now();
-		utilityCapture = cap.details || trial == Trial::Shadows;
+		utilityCapture = cap.details || trial == Trial::Shadows || trial == Trial::Stream;
 		detailed.store(cap.details || cap.probe != 0);
 		phase.store(Phase::Drawing);
 	}

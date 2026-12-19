@@ -1,4 +1,6 @@
 #include "LabShadow.h"
+#include "LiveStream.h"
+#include "Globals.h"
 
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -235,6 +237,8 @@ namespace LabShadow
 
 	Scope::~Scope()
 	{
+		if (LiveStream::Enabled())
+			LiveStream::Flush(globals::d3d::context);
 		if (sampleIndex >= 0) {
 			currentFrame->scopes[sampleIndex].cpuMs = std::chrono::duration<double, std::milli>(Clock::now() - cpuStart).count();
 			if (currentSlot)

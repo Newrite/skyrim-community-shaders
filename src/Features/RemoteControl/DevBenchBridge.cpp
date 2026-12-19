@@ -28,6 +28,7 @@
 #	include "LabShadow.h"
 #	include "LabIndirect.h"
 #	include "LabInstances.h"
+#	include "LiveStream.h"
 #	include "ShadowLab.h"
 #	include "LabTransforms.h"
 #	include "Features/GrassOptimizations.h"
@@ -849,7 +850,7 @@ namespace
 	bool DrawTrialBusy()
 	{
 		return DrawSurvey::Busy() || LabDepth::OcclusionBusy() || LabIndirect::Busy() ||
-		       LabInstances::Busy() || ShadowLab::Busy() || LabGpuReplay::Busy();
+		       LabInstances::Busy() || LiveStream::Busy() || ShadowLab::Busy() || LabGpuReplay::Busy();
 	}
 
 	void GpuReplayToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
@@ -938,6 +939,15 @@ namespace
 			    action == "verify" || action == "early")
 				return ArmDrawTrial(args, &LabIndirect::Control);
 			return LabIndirect::Control(args);
+		}, a_argsJson, a_sink, a_write);
+	}
+
+	void LiveStreamToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.livestream", [](const json& args) -> json {
+			if (args.value("action", "status") == "arm")
+				return ArmDrawTrial(args, &LiveStream::Control);
+			return LiveStream::Control(args);
 		}, a_argsJson, a_sink, a_write);
 	}
 
@@ -1297,6 +1307,9 @@ namespace DevBenchBridge
 		static constexpr const char* indirectDesc =
 			R"({"description":"Finite primary-view visibility tests. Span or compact submit indirect draws. In mode 8 verify checks hidden objects against actual draws with optional raster sample queries. Early omits their setup only with a same-frame GPU result. Sample reads one frame of indirect arguments. Profile adds LabLOD timers.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","audit","on","span","compact","verify","early","off"]},"frames":{"type":"integer","minimum":1,"maximum":2400},"sample":{"type":"boolean"},"profile":{"type":"boolean"},"raster":{"type":"boolean"}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.indirect", indirectDesc, &IndirectToolHandler, nullptr);
+		static constexpr const char* liveStreamDesc =
+			R"({"description":"Audit or submit contiguous directional shadow casters with GPU instance buffers. Requires DrawSurvey.enable and LiveStream.enable on SE.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["arm","status","cancel"]},"mode":{"type":"string","enum":["audit","apply"]},"frames":{"type":"integer","minimum":1,"maximum":120}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.livestream", liveStreamDesc, &LiveStreamToolHandler, nullptr);
 		static constexpr const char* instancesDesc =
 			R"({"description":"Inspect actual opaque instance compatibility. Request at most 8192 draws in total.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["arm","status","cancel","packets"]},"frames":{"type":"integer","minimum":1,"maximum":8},"firstCandidate":{"type":"integer","minimum":0,"maximum":65535},"maxDraws":{"type":"integer","minimum":64,"maximum":2048},"selection":{"type":"string","enum":["pilot","opaque","all"]},"maxInstances":{"type":"integer","minimum":2,"maximum":64},"id":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":16},"instances":{"type":"boolean"}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.instances", instancesDesc, &InstancesToolHandler, nullptr);
