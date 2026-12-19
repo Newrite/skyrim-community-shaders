@@ -140,6 +140,7 @@ struct GrassCullBuffers
 	std::array<winrt::com_ptr<ID3D11ShaderResourceView>, kTierCount> compactedSRVs;
 
 	uint32_t capacity = 0;  // Records per tier.
+	uint32_t decodeLimit = 0;  // Optional 48-byte tail slots visible in the full mesh SRV.
 	uint32_t underutilizedFrames = 0;
 };
 

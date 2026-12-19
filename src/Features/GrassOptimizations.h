@@ -214,7 +214,7 @@ private:
 	STATIC_ASSERT_ALIGNAS_16(CullBucketCB);
 	// Draw metadata offsets must match GrassBucket in RunGrass.hlsl.
 	static_assert(sizeof(CullBucketCB) == 96 && offsetof(CullBucketCB, groupCount) == 0 && offsetof(CullBucketCB, groupBase) == 12 && offsetof(CullBucketCB, complexThreshold) == 56 &&
-				  offsetof(CullBucketCB, outputOffset) == 20 && offsetof(CullBucketCB, argsOffset) == 24 && offsetof(CullBucketCB, occlusionRadius) == 28 &&
+				  offsetof(CullBucketCB, tierStride) == 16 && offsetof(CullBucketCB, outputOffset) == 20 && offsetof(CullBucketCB, argsOffset) == 24 && offsetof(CullBucketCB, occlusionRadius) == 28 &&
 				  offsetof(CullBucketCB, midLODMeshCost) == 60 && offsetof(CullBucketCB, farLODMeshCost) == 76 &&
 				  offsetof(CullBucketCB, canopyHeights) == 80 && offsetof(CullBucketCB, alphaTestRef) == 92);
 
@@ -238,7 +238,7 @@ private:
 		uint32_t bucketCount;
 		uint32_t groupCount;
 		uint32_t dispatchWidth;
-		uint32_t pad;
+		uint32_t decodeLimit;
 	};
 	STATIC_ASSERT_ALIGNAS_16(CullDispatchCB);
 
@@ -410,7 +410,8 @@ private:
 	bool UploadSliceTable(ID3D11DeviceContext* ctx);
 
 	/** @brief Culls every visible bucket from the shared pools in one dispatch. Returns false if its inputs cannot be created. */
-	bool DispatchCull(ID3D11DeviceContext* ctx, uint32_t& submittedGroups);
+	bool DispatchCull(ID3D11DeviceContext* ctx, uint32_t& submittedGroups, uint32_t decodeLimit);
+	json ControlDecodeTrial(const json& args, std::string_view command);
 	void ClearSharedTrialShaders();
 	json ControlSharedTrial(const json& args, std::string_view command);
 

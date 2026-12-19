@@ -111,6 +111,7 @@ cbuffer GrassBucket : register(b13)
 {
 	uint GrassBucketGroupCount : packoffset(c0.x);
 	uint GrassGroupBase : packoffset(c0.w);
+	uint GrassTierStride : packoffset(c1.x);
 	uint GrassOutputOffset : packoffset(c1.y);
 	float GrassComplexThreshold : packoffset(c3.z);
 	float3 GrassCanopyHeights : packoffset(c5);
@@ -258,8 +259,22 @@ VS_OUTPUT main(VS_INPUT input, uint instanceID : SV_InstanceID)
 
 	VS_OUTPUT vsout = (VS_OUTPUT)0;
 
-	const uint4 record = InstanceRecords.Load4((GrassOutputOffset + instanceID) * GrassInstance::RecordStride);
-	GrassInstance::Decode(GrassInstances.Load4(record.x * GrassInstance::Stride), input.InstanceData1, input.InstanceData2, input.InstanceData3, input.InstanceData4);
+	const uint slot = GrassOutputOffset + instanceID;
+	const uint4 record = InstanceRecords.Load4(slot * GrassInstance::RecordStride);
+	// A byte-addressable source with stride 16 can never consume bit 31.
+	[branch] if (record.x & 0x80000000u)
+	{
+		const uint src = 3u * GrassTierStride * GrassInstance::RecordStride + slot * 48;
+		input.InstanceData2 = asfloat(InstanceRecords.Load4(src));
+		input.InstanceData3 = asfloat(InstanceRecords.Load4(src + 16));
+		const uint4 last = InstanceRecords.Load4(src + 32);
+		input.InstanceData4 = float4(asfloat(last.xy), 0.0, 0.0);
+		input.InstanceData1 = float4(f16tof32(last.z), f16tof32(last.z >> 16), f16tof32(last.w), (float)(last.w >> 16) / 65535.0);
+	}
+	else
+	{
+		GrassInstance::Decode(GrassInstances.Load4(record.x * GrassInstance::Stride), input.InstanceData1, input.InstanceData2, input.InstanceData3, input.InstanceData4);
+	}
 
 	uint groupIndex, flags;
 	float fade;

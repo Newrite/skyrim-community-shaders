@@ -286,6 +286,8 @@ json GrassOptimizations::Control(const json& args)
 	if (!args.is_object() || (args.contains("action") && !args["action"].is_string()))
 		return { { "ok", false }, { "error", "Expected an action string" } };
 	const auto action = args.value("action", "status");
+	if (action == "decode-set" || action == "decode-status" || action == "decode-cancel" || action == "decode-probe")
+		return ControlDecodeTrial(args, std::string_view(action).substr(7));
 	if (action == "shared-prepare" || action == "shared-set" || action == "shared-status" || action == "shared-cancel")
 		return ControlSharedTrial(args, std::string_view(action).substr(7));
 	const auto now = steady_clock::now();

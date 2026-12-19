@@ -98,7 +98,7 @@ cbuffer DispatchParams : register(b1)
 	uint BucketCount;
 	uint DispatchGroupCount;
 	uint DispatchRowWidth;
-	uint _dispatchPad;
+	uint DecodeLimit;
 };
 
 // All threads in a group share one bucket.
@@ -210,14 +210,19 @@ bool OccludedSphere(float3 centerDV, float radius)
 	return true;
 }
 
-uint CullInstance(uint idx, GrassInstance::CullGroup group, out float2 wind, out float fade, out uint flags)
+uint CullInstance(uint idx, GrassInstance::CullGroup group, out float2 wind, out float fade, out uint flags,
+	out uint4 row0, out uint4 row1, out uint4 row2)
 {
 	wind = 0.0;
 	fade = 0.0;
 	flags = 0;
 
 	float4 data1, data2, data3, data4;
-	GrassInstance::Decode(Instances.Load4(idx * GrassInstance::Stride), data1, data2, data3, data4);
+	const uint4 packedInstance = Instances.Load4(idx * GrassInstance::Stride);
+	GrassInstance::Decode(packedInstance, data1, data2, data3, data4);
+	row0 = asuint(data2);
+	row1 = asuint(data3);
+	row2 = uint4(asuint(data4.xy), packedInstance.xy);
 
 	const float3 world = data1.xyz + group.Origin;
 
@@ -459,8 +464,9 @@ uint2 ResolveGroup(uint3 groupId)
 
 #endif
 
+	uint4 row0 = 0, row1 = 0, row2 = 0;
 	if (activeGroup && threadIdx < group.Count)
-		tier = CullInstance(group.SourceStart + threadIdx, group, wind, fade, flags);
+		tier = CullInstance(group.SourceStart + threadIdx, group, wind, fade, flags, row0, row1, row2);
 
 	uint localSlot = 0;
 	if (tier != TierCulled)
@@ -481,7 +487,17 @@ uint2 ResolveGroup(uint3 groupId)
 
 	const uint slot = Bucket.OutputOffset + tier * Bucket.TierStride + GroupTierBase[tier] + localSlot;
 	// Instance indices are absolute, while group indices are relative to the bucket.
-	const uint sourceIndex = group.SourceStart + threadIdx;
+	uint sourceIndex = group.SourceStart + threadIdx;
+	// Tier zero only. The bounded tail starts beyond all compact record slices.
+	// Each writer owns the same unique slot returned by the existing compactor.
+	[branch] if (tier == 0 && slot < DecodeLimit)
+	{
+		const uint dst = TierCount * Bucket.TierStride * GrassInstance::RecordStride + slot * 48;
+		Compacted.Store4(dst, row0);
+		Compacted.Store4(dst + 16, row1);
+		Compacted.Store4(dst + 32, row2);
+		sourceIndex |= 0x80000000u;
+	}
 	const uint4 record = uint4(sourceIndex, GrassInstance::PackRecord(groupIndex, fade, flags), asuint(wind));
 	Compacted.Store4(slot * GrassInstance::RecordStride, record);
 }
