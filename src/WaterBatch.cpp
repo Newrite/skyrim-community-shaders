@@ -51,6 +51,7 @@ namespace WaterBatch
 			WaterProof::Counts proof{};
 			std::array<uint64_t, 10> zero{};
 			uint64_t zeroSkipped{}, zeroEligible{}, zeroSetup{}, zeroHeads{}, querySkips{};
+			uint64_t sevenLights{}, shadowLights{};
 			uint64_t frames{}, scopes{}, badRange{}, shader{}, signature{}, state{}, binding{}, occupied{}, compile{};
 			uint64_t mask{}, color{}, flow{}, breaks{}, runs{}, grouped{}, longest{}, replayed{}, replayPackets{};
 			uint64_t predictions{}, exact{}, badView{}, failedBuild{}, badWorld{}, badPrevious{}, badClip{}, badTexture{}, badUV{}, badCell{};
@@ -638,6 +639,7 @@ namespace WaterBatch
 			for (size_t i = 0; i < stats.zero.size(); ++i)
 				reasons[WaterZeroPass::Name(static_cast<WaterZeroPass::Verdict>(i))] = stats.zero[i];
 			return {
+				{ "sevenLights", stats.sevenLights }, { "shadowLights", stats.shadowLights },
 				{ "zeroEligible", stats.zeroEligible }, { "zeroSetup", stats.zeroSetup }, { "zeroHeads", stats.zeroHeads },
 				{ "proof", { { "width", stats.proof.width }, { "height", stats.proof.height }, { "layers", stats.proof.layers },
 					{ "format", stats.proof.format }, { "written", stats.proof.written }, { "tested", stats.proof.tested },
@@ -803,6 +805,8 @@ namespace WaterBatch
 			}
 			if (run == Run::Audit) {
 				++zeroSeen;
+				stats.sevenLights += spec->pass->numLights == 7;
+				stats.shadowLights += spec->pass->numShadowLights != 0;
 				if (verdict == WaterZeroPass::Verdict::Identity && WaterNative::Compatible(spec->pass, spec->pass, spec->technique)) {
 					++zeroMatched;
 					++stats.zeroEligible;

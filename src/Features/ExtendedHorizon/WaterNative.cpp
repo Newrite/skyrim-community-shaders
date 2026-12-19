@@ -206,9 +206,19 @@ namespace WaterNative
 	bool Compatible(const RE::BSRenderPass* first, const RE::BSRenderPass* next, uint32_t technique)
 	{
 		if (!first || !next || !next->geometry || !first->geometry || first->shader != next->shader ||
-			first->passEnum != technique || next->passEnum != technique || next->numLights || next->numShadowLights ||
+			first->passEnum != technique || next->passEnum != technique ||
 			!globals::features::extendedHorizon.OwnsSkirtTile(next->geometry))
 			return false;
+		// The additive water pass carries seven native lights even when
+		// its actual CS pixel shader emits constant zero. Only that pass
+		// may carry lights. Inspect still has to certify the bound state.
+		if (technique == 0x5C003073) {
+			if (next->numLights != 7 || first->numLights != 7 ||
+				next->numShadowLights != first->numShadowLights)
+				return false;
+		} else if (next->numLights || next->numShadowLights) {
+			return false;
+		}
 		const auto& a = first->geometry->GetGeometryRuntimeData();
 		const auto& b = next->geometry->GetGeometryRuntimeData();
 		if (next->geometry->GetAppCulled() || next->geometry->GetType() != RE::BSGeometry::Type::kTriShape ||
