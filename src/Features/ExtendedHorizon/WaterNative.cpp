@@ -148,6 +148,11 @@ namespace WaterNative
 		thread.specular = technique == 0x5C003073 && pass && pass->passEnum == technique && !alpha && pass->geometry &&
 			pass->shader && pass->shader->shaderType == RE::BSShader::Type::Water &&
 			globals::features::extendedHorizon.OwnsSkirtTile(pass->geometry);
+		if (thread.specular) {
+			thread.scope = { ++thread.serial, WaterPackets::Phase::Color, pass, pass->passGroupNext,
+				technique, flags, globals::state->frameCount };
+			return;
+		}
 		if (!Eligible(pass, technique, alpha))
 			return;
 		thread.reserved = true;
@@ -225,7 +230,7 @@ namespace WaterNative
 		const auto* right = static_cast<const RE::BSWaterShaderProperty*>(two);
 		// Only the flow permutation consumes the cell-specific c13. Its
 		// coordinates belong to each property even for shared materials.
-		if (technique != MaskTechnique && technique != ColorTechnique && technique != FlowTechnique)
+		if (technique != MaskTechnique && technique != ColorTechnique && technique != FlowTechnique && technique != 0x5C003073)
 			return false;
 		// Predict derives all four c13 values for each individual flow tile.
 		// The property can still contain coordinates from a preceding frame.
@@ -295,9 +300,9 @@ namespace WaterNative
 		++thread.stats.badUpload;
 	}
 
-	bool Specular()
+	const Scope* Specular()
 	{
-		return thread.depth == 1 && thread.specular;
+		return thread.depth == 1 && thread.specular ? &thread.scope : nullptr;
 	}
 
 	const Scope* Current(Payload& output)

@@ -80,5 +80,5 @@ namespace WaterNative
 	// The integration checks the bound shaders, b2 resources and draw state in
 	// the actual context before consuming the returned rows.
 	const Scope* Current(Payload&);
-	bool Specular();
+	const Scope* Specular();
 }

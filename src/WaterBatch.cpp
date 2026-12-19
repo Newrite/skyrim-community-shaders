@@ -33,7 +33,7 @@ namespace WaterBatch
 		using WaterNative::Scope;
 		using Json = nlohmann::json;
 		using Context = ID3D11DeviceContext;
-		enum class Run : uint32_t { Off, Audit, Plain, Args, Single, Mask, Both, Zero, ProofMask, ProofColor };
+		enum class Run : uint32_t { Off, Audit, Plain, Args, Single, Mask, Both, Zero, Early, Combined, ProofMask, ProofColor };
 		std::atomic<Run> request{ Run::Off };
 		std::atomic_uint remaining{};
 		uint32_t limit{ 2 };
@@ -50,7 +50,7 @@ namespace WaterBatch
 		{
 			WaterProof::Counts proof{};
 			std::array<uint64_t, 10> zero{};
-			uint64_t zeroSkipped{}, querySkips{};
+			uint64_t zeroSkipped{}, zeroEligible{}, zeroSetup{}, zeroHeads{}, querySkips{};
 			uint64_t frames{}, scopes{}, badRange{}, shader{}, signature{}, state{}, binding{}, occupied{}, compile{};
 			uint64_t mask{}, color{}, flow{}, breaks{}, runs{}, grouped{}, longest{}, replayed{}, replayPackets{};
 			uint64_t predictions{}, exact{}, badView{}, failedBuild{}, badWorld{}, badPrevious{}, badClip{}, badTexture{}, badUV{}, badCell{};
@@ -361,6 +361,7 @@ namespace WaterBatch
 			uint32_t i{}, count{}, flags{}, technique{}, frame{};
 		};
 		thread_local Consumed consumed;
+		thread_local uint32_t zeroCleanFrames{}, zeroSeen{}, zeroMatched{};
 		thread_local Consumed mirror;
 		WaterProof::Targets targetsForProof;
 
@@ -606,6 +607,34 @@ namespace WaterBatch
 			return true;
 		}
 
+		// Elide setup only inside a verified contiguous specular-only run.
+		// Keep the first pass in place to establish and inspect the pipeline.
+		bool EarlyZero(const Scope& scope)
+		{
+			if (limit == 2 && stats.zeroHeads >= stats.frames + 1)
+				return false;
+			if (zeroCleanFrames < 2 || !WaterNative::Compatible(scope.pass, scope.pass, scope.technique)) {
+				++stats.unqualified;
+				return false;
+			}
+			WaterPackets::View view{};
+			if (!CaptureView(view)) {
+				++stats.badView;
+				return false;
+			}
+			uint32_t n = 1;
+			for (auto* p = scope.next; p && n < limit; p = p->passGroupNext) {
+				if (!WaterNative::Compatible(scope.pass, p, scope.technique))
+					break;
+				group.passes[n++] = p;
+			}
+			if (n > 1)
+				consumed = { 1, n, scope.flags, scope.technique, scope.nativeFrame };
+			++stats.zeroHeads;
+			++stats.zeroSkipped;
+			return true;
+		}
+
 		Json Result()
 		{
 			const auto& w = WaterNative::Stats();
@@ -614,6 +643,7 @@ namespace WaterBatch
 			for (size_t i = 0; i < stats.zero.size(); ++i)
 				reasons[WaterZeroPass::Name(static_cast<WaterZeroPass::Verdict>(i))] = stats.zero[i];
 			return {
+				{ "zeroEligible", stats.zeroEligible }, { "zeroSetup", stats.zeroSetup }, { "zeroHeads", stats.zeroHeads },
 				{ "proof", { { "width", stats.proof.width }, { "height", stats.proof.height }, { "layers", stats.proof.layers },
 					{ "format", stats.proof.format }, { "written", stats.proof.written }, { "tested", stats.proof.tested },
 					{ "different", stats.proof.different }, { "failures", stats.proof.failures }, { "compared", stats.proof.compared } } },
@@ -675,9 +705,10 @@ namespace WaterBatch
 		immediate = c;
 		run = next;
 		tried = 0;
+		zeroSeen = zeroMatched = 0;
 		consumed = {};
 		const auto m = next == Run::Audit ? WaterPackets::Mode::Observe : WaterPackets::Mode::Apply;
-		WaterNative::Configure(m, next == Run::Zero);
+		WaterNative::Configure(m, next == Run::Zero || next == Run::Early);
 		gpu.packet.SetMode(m);
 	}
 
@@ -686,6 +717,8 @@ namespace WaterBatch
 		if (!Active() || c != immediate)
 			return;
 		Send();
+		if (run == Run::Audit)
+			zeroCleanFrames = zeroSeen > 1 && zeroMatched == zeroSeen ? zeroCleanFrames + 1 : 0;
 		if (mirror.count) {
 			++stats.proof.failures;
 			targetsForProof = {};
@@ -739,7 +772,12 @@ namespace WaterBatch
 		// Preserve the SE dispatcher's pass+1E -> geometry+108 assignment.
 		pass->geometry->GetLODMode() = std::bit_cast<uint8_t>(pass->LODMode);
 		globals::features::unifiedWater.PublishWaterTile(pass);
-		++stats.skippedSetup;
+		if (technique == 0x5C003073) {
+			++stats.zeroSetup;
+			++stats.zeroSkipped;
+		} else {
+			++stats.skippedSetup;
+		}
 		if (++consumed.i == consumed.count)
 			consumed = {};
 		return true;
@@ -749,9 +787,9 @@ namespace WaterBatch
 	{
 		if (!Active() || c != immediate || internal)
 			return false;
-		if (WaterNative::Specular()) {
+		if (const auto* spec = WaterNative::Specular()) {
 			Send();
-			if (run != Run::Audit && run != Run::Zero)
+			if (run != Run::Audit && run != Run::Zero && run != Run::Early && run != Run::Combined)
 				return false;
 			const auto* st = globals::state;
 			const bool mainWorld = st->inWorld && !st->IsFullScreenMenuOpen() && globals::game::shadowState &&
@@ -766,13 +804,22 @@ namespace WaterBatch
 					unsigned(b.DestBlend), unsigned(b.BlendOp), unsigned(b.SrcBlendAlpha), unsigned(b.DestBlendAlpha),
 					unsigned(b.BlendOpAlpha), unsigned(w.depthStencil.DepthWriteMask), w.depthStencil.StencilWriteMask);
 			}
+			if (run == Run::Audit) {
+				++zeroSeen;
+				if (verdict == WaterZeroPass::Verdict::Identity && WaterNative::Compatible(spec->pass, spec->pass, spec->technique)) {
+					++zeroMatched;
+					++stats.zeroEligible;
+				}
+			}
+			if ((run == Run::Early || run == Run::Combined) && verdict == WaterZeroPass::Verdict::Identity)
+				return EarlyZero(*spec);
 			if (run == Run::Zero && verdict == WaterZeroPass::Verdict::Identity) {
 				++stats.zeroSkipped;
 				return true;
 			}
 			return false;
 		}
-		if (run == Run::Zero)
+		if (run == Run::Zero || run == Run::Early)
 			return false;
 		if (queries) {
 			++stats.querySkips;
@@ -918,6 +965,10 @@ namespace WaterBatch
 				selected = Run::Audit;
 			else if (mode == "zero")
 				selected = Run::Zero;
+			else if (mode == "early")
+				selected = Run::Early;
+			else if (mode == "combined")
+				selected = Run::Combined;
 			else if (mode == "plain")
 				selected = Run::Plain;
 			else if (mode == "arguments")
