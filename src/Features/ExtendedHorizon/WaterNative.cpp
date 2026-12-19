@@ -227,9 +227,8 @@ namespace WaterNative
 		// coordinates belong to each property even for shared materials.
 		if (technique != MaskTechnique && technique != ColorTechnique && technique != FlowTechnique)
 			return false;
-		if (technique == FlowTechnique && (left->cellX != right->cellX || left->cellY != right->cellY ||
-			left->flowX != right->flowX || left->flowY != right->flowY))
-			return false;
+		// Predict derives all four c13 values for each individual flow tile.
+		// The property can still contain coordinates from a preceding frame.
 		if (left->waterFlags != right->waterFlags ||
 			std::memcmp(&left->plane, &right->plane, sizeof(left->plane)) != 0)
 			return false;

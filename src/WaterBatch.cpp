@@ -402,8 +402,26 @@ namespace WaterBatch
 			WaterPackets::Transform transform{};
 			static_assert(sizeof(transform) == sizeof(RE::NiTransform));
 			std::memcpy(&transform, &pass->geometry->world, sizeof(transform));
-			tile.cellTexCoord = head.cellTexCoord;
-			return WaterPackets::BuildTile(tile, transform, view, head.objectUV);
+			auto uv = head.objectUV;
+			if (pass->passEnum == 0x5C00038F) {
+				const auto* prop = static_cast<const RE::BSWaterShaderProperty*>(pass->shaderProperty);
+				const auto flags = std::bit_cast<uint32_t>(prop->waterFlags);
+				UnifiedWater::WaterTileInputs data{};
+				if ((flags & 0x8100u) != 0x8000u ||
+					!globals::features::unifiedWater.DescribeWaterTile(pass->geometry, data) ||
+					data.width <= 0 || data.height <= 0)
+					return false;
+				// SE 12F6C2F and 12F6F2F use zero-extended EAX. The
+				// fourth component negates the integer before conversion.
+				uv[0] = static_cast<float>(static_cast<uint32_t>(data.width));
+				uv[1] = static_cast<float>(data.height);
+				uv[2] = 1.0f - data.inverseScale;
+				const auto row = static_cast<uint32_t>(data.width) - static_cast<uint32_t>(data.flowY) - 1u;
+				const auto invertedY = std::bit_cast<int32_t>(0u - static_cast<uint32_t>(data.cellY));
+				tile.cellTexCoord = { static_cast<float>(data.flowX), static_cast<float>(row),
+					static_cast<float>(data.cellX), static_cast<float>(invertedY) };
+			}
+			return WaterPackets::BuildTile(tile, transform, view, uv);
 		}
 
 		template <class T>
