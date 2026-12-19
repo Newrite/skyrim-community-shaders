@@ -33,10 +33,12 @@ namespace WaterBatch
 		using WaterNative::Scope;
 		using Json = nlohmann::json;
 		using Context = ID3D11DeviceContext;
-		enum class Run : uint32_t { Off, Audit, Plain, Args, Single, Mask, Both, Zero, Early, Combined, ProofMask, ProofColor, ProofZero, GridAudit, Direct, ProofDirectMask, ProofDirectColor };
+		enum class Run : uint32_t { Off, Audit, Plain, Args, Single, Mask, Both, Zero, Early, Combined, ProofMask, ProofColor, ProofZero, GridAudit, Direct, ProofDirectMask, ProofDirectColor, GridMask, GridColor, GridFlow };
 		std::atomic<Run> request{ Run::Off };
 		std::atomic_uint remaining{};
 		uint32_t limit{ 2 };
+		uint32_t gridMinimum{ 64 }, gridIndex{};
+		thread_local uint32_t gridSkip{}, gridTechnique{}, gridCandidates{};
 		std::mutex reportMutex;
 		Json report{};
 		thread_local Run run{};
@@ -539,8 +541,10 @@ namespace WaterBatch
 				++stats.plain;
 				return true;
 			}
-			if (!program.plain || (run != Run::Args && !program.checked) ||
-				(!probe && !program.single)) {
+			// A grid test only renders into private copies. It never uses the
+			// indirect argument buffer, accepts a live draw or consumes a pass.
+			if (!(gridAudit && Proof()) && (!program.plain || (run != Run::Args && !program.checked) ||
+				(!probe && !program.single))) {
 				++stats.unqualified;
 				return false;
 			}
@@ -561,6 +565,10 @@ namespace WaterBatch
 						break;
 					}
 					group.passes[count++] = next;
+				}
+				if (gridAudit && Proof() && (count < gridMinimum || gridCandidates++ != gridIndex)) {
+					gridSkip = count - 1;
+					return false;
 				}
 				if (count < 2)
 					return false;
@@ -699,6 +707,7 @@ namespace WaterBatch
 			for (size_t i = 0; i < stats.zero.size(); ++i)
 				reasons[WaterZeroPass::Name(static_cast<WaterZeroPass::Verdict>(i))] = stats.zero[i];
 			return {
+				{ "gridCandidates", gridCandidates }, { "gridMinimum", gridMinimum }, { "gridIndex", gridIndex },
 				{ "sevenLights", stats.sevenLights }, { "shadowLights", stats.shadowLights },
 				{ "zeroEligible", stats.zeroEligible }, { "zeroSetup", stats.zeroSetup }, { "zeroHeads", stats.zeroHeads },
 				{ "proof", { { "width", stats.proof.width }, { "height", stats.proof.height }, { "layers", stats.proof.layers },
@@ -772,16 +781,21 @@ namespace WaterBatch
 			return;
 		}
 		immediate = c;
-		gridAudit = next == Run::GridAudit;
-		if (gridAudit)
+		gridSkip = gridCandidates = 0;
+		gridTechnique = next == Run::GridMask ? 0x5C00006Du : next == Run::GridFlow ? 0x5C00038Fu :
+			next == Run::GridColor ? 0x5C00018Fu : 0u;
+		gridAudit = next == Run::GridAudit || gridTechnique != 0;
+		if (next == Run::GridAudit)
 			next = Run::Audit;
+		else if (gridTechnique)
+			next = next == Run::GridMask ? Run::ProofDirectMask : Run::ProofDirectColor;
 		run = next;
 		auditDraws = run == Run::Audit;
 		tried = 0;
 		zeroSeen = zeroMatched = 0;
 		consumed = {};
 		const auto m = next == Run::Audit ? WaterPackets::Mode::Observe : WaterPackets::Mode::Apply;
-		WaterNative::Configure(m, next == Run::Zero || next == Run::Early || next == Run::ProofZero, gridAudit);
+		WaterNative::Configure(gridAudit ? WaterPackets::Mode::Observe : m, next == Run::Zero || next == Run::Early || next == Run::ProofZero, gridAudit);
 		gpu.packet.SetMode(m);
 	}
 
@@ -951,6 +965,14 @@ namespace WaterBatch
 			internal = false;
 			return true;
 		}
+		if (gridTechnique) {
+			if (!Proof() || scope->technique != gridTechnique)
+				return false;
+			if (gridSkip) {
+				--gridSkip;
+				return false;
+			}
+		}
 		if (Proof() && (run == Run::ProofMask || run == Run::ProofDirectMask) != (scope->phase == Phase::Mask))
 			return false;
 		if ((run == Run::Mask && scope->phase != Phase::Mask) || (tried & WaterPackets::PhaseBit(scope->phase)))
@@ -1060,6 +1082,12 @@ namespace WaterBatch
 				selected = Run::Audit;
 			else if (mode == "grid-audit")
 				selected = Run::GridAudit;
+			else if (mode == "grid-mask" && count == 1)
+				selected = Run::GridMask;
+			else if (mode == "grid-color" && count == 1)
+				selected = Run::GridColor;
+			else if (mode == "grid-flow" && count == 1)
+				selected = Run::GridFlow;
 			else if (mode == "zero")
 				selected = Run::Zero;
 			else if (mode == "early")
@@ -1094,6 +1122,12 @@ namespace WaterBatch
 			if (maximum < 2 || maximum > static_cast<int>(capacity) || count < 1 || count > 6000 ||
 				((selected == Run::Args || selected == Run::Plain || selected == Run::Single) && count > 8))
 				return { { "error", "Invalid packet limit or probe duration" } };
+			const auto minimum = args.value("minimum", 64);
+			const auto index = args.value("index", 0);
+			if (minimum < 2 || minimum > static_cast<int>(capacity) || index < 0 || index > 255)
+				return { { "error", "Invalid grid proof range" } };
+			gridMinimum = static_cast<uint32_t>(minimum);
+			gridIndex = static_cast<uint32_t>(index);
 			limit = static_cast<uint32_t>(maximum);
 			report = Json::object();
 			cancelling.store(false, std::memory_order_relaxed);
