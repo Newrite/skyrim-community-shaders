@@ -739,14 +739,12 @@ namespace LiveStream
 			const auto mode = args.value("mode", "audit");
 			if (mode != "audit")
 				return { { "error", "Indirect submissions quarantined after a device reset" } };
-			if (frames < 1 || frames > 6000 || (mode != "apply" && mode != "audit" &&
-					mode != "snapshot" && mode != "snapshot-cull"))
-				return { { "error", "Use 1–6000 frames with audit, apply, snapshot or snapshot-cull" } };
+			if (frames < 1 || frames > 6000)
+				return { { "error", "Use 1 to 6000 frames with audit" } };
 			for (auto& count : counters)
 				count.store(0, std::memory_order_relaxed);
 			remaining.store(frames, std::memory_order_relaxed);
-			request.store(mode == "apply" ? Mode::Apply : mode == "snapshot" ? Mode::Snapshot :
-				mode == "snapshot-cull" ? Mode::SnapshotCull : Mode::Audit, std::memory_order_release);
+			request.store(Mode::Audit, std::memory_order_release);
 			return { { "state", "armed" }, { "mode", mode }, { "frames", frames } };
 		}
 		if (action == "cancel") {

@@ -591,7 +591,7 @@ namespace WaterBatch
 				return { { "error", "Use 1 to 6000 frames with audit or zero" } };
 			report = Json::object();
 			remaining.store(count, std::memory_order_relaxed);
-			request.store(mode == "audit" ? Run::Audit : mode == "mask" ? Run::Mask : mode == "zero" ? Run::Zero : Run::Both, std::memory_order_release);
+			request.store(mode == "zero" ? Run::Zero : Run::Audit, std::memory_order_release);
 			return { { "state", "armed" }, { "mode", mode }, { "frames", count } };
 		}
 		if (action == "cancel") {
