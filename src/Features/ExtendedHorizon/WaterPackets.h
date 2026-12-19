@@ -9,8 +9,10 @@
 namespace WaterPackets
 {
 	inline constexpr uint32_t Capacity = 4096;
-	inline constexpr uint32_t MatrixRegister = 117;
-	inline constexpr uint32_t OrderRegister = 118;
+	// Keep in sync with Common/WaterPackets.hlsli. LandscapeSeams owns t117 and t118.
+	inline constexpr uint32_t MatrixRegister = 107;
+	inline constexpr uint32_t OrderRegister = 108;
+	static_assert(OrderRegister == MatrixRegister + 1);
 
 	// Copy the native b2 rows in register order. Projection stores the rows
 	// used by mul(transpose(TextureProj), position) in the native pixel shader.

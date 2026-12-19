@@ -296,7 +296,8 @@ namespace WaterBatch
 					(phase == Phase::Color && (pixel.cb.ptr[2] != tile.psGeometry || pixel.offsets[2]))) {
 					++stats.binding; return false;
 				}
-				if (vertex.srv.ptr[117] || vertex.srv.ptr[118] || pixel.srv.ptr[117]) {
+				if (vertex.srv.ptr[WaterPackets::MatrixRegister] || vertex.srv.ptr[WaterPackets::OrderRegister] ||
+					pixel.srv.ptr[WaterPackets::MatrixRegister]) {
 					++stats.occupied; return false;
 				}
 				auto* program = gpu.Find(scope, vs.Get(), ps.Get());

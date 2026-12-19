@@ -10,9 +10,9 @@ struct WaterPacketTile
 	float4 ObjectUV;
 	float4 CellTexCoord;
 };
-StructuredBuffer<WaterPacketTile> WaterPacketTiles : register(t117);
+StructuredBuffer<WaterPacketTile> WaterPacketTiles : register(t107);
 #if defined(VSHADER)
-StructuredBuffer<uint> WaterPacketOrder : register(t118);
+StructuredBuffer<uint> WaterPacketOrder : register(t108);
 #endif
 
 #endif
