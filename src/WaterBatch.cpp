@@ -5,6 +5,7 @@
 #include "ShaderCache.h"
 #include "Features/ExtendedHorizon/WaterPayload.h"
 #include "Features/ExtendedHorizon/WaterZeroPass.h"
+#include "Features/ExtendedHorizon/WaterTargetProof.h"
 #include "Globals.h"
 #include "State.h"
 
@@ -32,7 +33,7 @@ namespace WaterBatch
 		using WaterNative::Scope;
 		using Json = nlohmann::json;
 		using Context = ID3D11DeviceContext;
-		enum class Run : uint32_t { Off, Audit, Plain, Args, Single, Mask, Both, Zero };
+		enum class Run : uint32_t { Off, Audit, Plain, Args, Single, Mask, Both, Zero, ProofMask, ProofColor };
 		std::atomic<Run> request{ Run::Off };
 		std::atomic_uint remaining{};
 		uint32_t limit{ 2 };
@@ -47,6 +48,7 @@ namespace WaterBatch
 
 		struct Stats
 		{
+			WaterProof::Counts proof{};
 			std::array<uint64_t, 10> zero{};
 			uint64_t zeroSkipped{}, querySkips{};
 			uint64_t frames{}, scopes{}, badRange{}, shader{}, signature{}, state{}, binding{}, occupied{}, compile{};
@@ -361,6 +363,13 @@ namespace WaterBatch
 			uint32_t i{}, count{}, flags{}, technique{}, frame{};
 		};
 		thread_local Consumed consumed;
+		thread_local Consumed mirror;
+		WaterProof::Targets targetsForProof;
+
+		bool Proof()
+		{
+			return run == Run::ProofMask || run == Run::ProofColor;
+		}
 		thread_local uint32_t tried{};
 
 		bool CaptureView(WaterPackets::View& view)
@@ -494,7 +503,7 @@ namespace WaterBatch
 			const bool probe = run == Run::Plain || run == Run::Args || run == Run::Single;
 			// Limit two is a smoke test. Submit at most one pair per phase
 			// before allowing a full list of Dispatch calls.
-			if (probe || limit == 2)
+			if (probe || limit == 2 || Proof())
 				tried |= bit;
 			if (program.cleanRuns < 2) {
 				++stats.unqualified;
@@ -534,6 +543,11 @@ namespace WaterBatch
 				if (count < 2)
 					return false;
 			}
+			if (Proof() && !targetsForProof.Init(gpu.device.Get(), immediate, draw.targets.ptr, draw.depth.Get(), stats.proof)) {
+				++stats.proof.failures;
+				targetsForProof = {};
+				return false;
+			}
 			std::fill_n(group.selection.begin(), count, bit);
 			internal = true;
 			const auto token = ++epoch;
@@ -544,12 +558,27 @@ namespace WaterBatch
 			if (ready && run == Run::Args) {
 				program.checked = gpu.packet.CheckArguments(token, phase, range);
 			} else if (ready) {
+				if (Proof())
+					targetsForProof.Bind(immediate);
 				replaced = gpu.packet.Draw(token, phase, program.vs.Get(), program.ps.Get());
+				if (Proof())
+					targetsForProof.Restore(immediate, draw.targets.ptr, draw.depth.Get());
 				if (run == Run::Single)
 					program.single = replaced;
 			}
 			gpu.packet.Invalidate();
 			internal = false;
+			if (Proof()) {
+				if (replaced) {
+					mirror = { 1, count, scope.flags, scope.technique, scope.nativeFrame };
+					stats.longest = count;
+				} else {
+					++stats.proof.failures;
+					targetsForProof = {};
+				}
+				// The original head must run after the diagnostic draw.
+				return false;
+			}
 			if (!replaced)
 				return false;
 			stats.longest = std::max<uint64_t>(stats.longest, count);
@@ -569,6 +598,9 @@ namespace WaterBatch
 			for (size_t i = 0; i < stats.zero.size(); ++i)
 				reasons[WaterZeroPass::Name(static_cast<WaterZeroPass::Verdict>(i))] = stats.zero[i];
 			return {
+				{ "proof", { { "width", stats.proof.width }, { "height", stats.proof.height }, { "layers", stats.proof.layers },
+					{ "format", stats.proof.format }, { "written", stats.proof.written }, { "tested", stats.proof.tested },
+					{ "different", stats.proof.different }, { "failures", stats.proof.failures }, { "compared", stats.proof.compared } } },
 				{ "predictions", stats.predictions }, { "exact", stats.exact }, { "badView", stats.badView },
 				{ "failedBuild", stats.failedBuild }, { "badWorld", stats.badWorld }, { "badPrevious", stats.badPrevious },
 				{ "badClip", stats.badClip }, { "badTexture", stats.badTexture }, { "badUV", stats.badUV }, { "badCell", stats.badCell },
@@ -630,6 +662,11 @@ namespace WaterBatch
 		if (!Active() || c != immediate)
 			return;
 		Send();
+		if (mirror.count) {
+			++stats.proof.failures;
+			targetsForProof = {};
+			mirror = {};
+		}
 		if (consumed.count) {
 			++stats.brokenChain;
 			request.store(Run::Off, std::memory_order_release);
@@ -742,6 +779,29 @@ namespace WaterBatch
 			Send();
 			return false;
 		}
+		if (mirror.count) {
+			if (mirror.i >= mirror.count || group.passes[mirror.i] != scope->pass || mirror.flags != scope->flags ||
+				mirror.technique != scope->technique || mirror.frame != scope->nativeFrame) {
+				++stats.proof.failures;
+				mirror = {};
+				targetsForProof = {};
+				return false;
+			}
+			if (++mirror.i != mirror.count)
+				return false;
+			// Compare after the last live draw, before another pass can
+			// modify the targets. No replay of a previous setup is needed.
+			internal = true;
+			original(c, count, first, base);
+			if (!targetsForProof.Compare(c, stats.proof))
+				++stats.proof.failures;
+			targetsForProof = {};
+			mirror = {};
+			internal = false;
+			return true;
+		}
+		if (Proof() && (run == Run::ProofMask) != (scope->phase == Phase::Mask))
+			return false;
 		if ((run == Run::Mask && scope->phase != Phase::Mask) || (tried & WaterPackets::PhaseBit(scope->phase)))
 			return false;
 		gpu.packet.SetMode(run == Run::Audit ? WaterPackets::Mode::Observe : WaterPackets::Mode::Apply);
@@ -843,6 +903,10 @@ namespace WaterBatch
 				selected = Run::Mask;
 			else if (mode == "both")
 				selected = Run::Both;
+			else if (mode == "proof-mask" && count == 1)
+				selected = Run::ProofMask;
+			else if (mode == "proof-color" && count == 1)
+				selected = Run::ProofColor;
 			else
 				return { { "error", "Unknown water mode" } };
 			const auto maximum = args.value("limit", 2);
