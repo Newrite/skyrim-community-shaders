@@ -125,6 +125,15 @@ struct UnifiedWater : OverlayFeature
 	/** @brief Installs engine hooks for water mesh replacement and worldspace handling. */
 	virtual void PostPostLoad() override;
 
+	// Also used when an immediate Water packet represents a native pass.
+	struct WaterTileInputs
+	{
+		int32_t width{}, height{}, cellX{}, cellY{}, flowX{}, flowY{};
+		float inverseScale{};
+	};
+	bool DescribeWaterTile(const RE::BSGeometry*, WaterTileInputs&) const;
+	void PublishWaterTile(RE::BSRenderPass*) const;
+
 private:
 	RE::NiPointer<RE::BSTriShape> waterMesh;
 	Flowmap* flowmap = nullptr;

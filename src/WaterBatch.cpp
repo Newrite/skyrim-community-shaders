@@ -5,6 +5,7 @@
 #include "Features/ExtendedHorizon/WaterPayload.h"
 #include "Features/ExtendedHorizon/WaterZeroPass.h"
 #include "Features/ExtendedHorizon/WaterTargetProof.h"
+#include "Features/UnifiedWater.h"
 #include "Globals.h"
 #include "State.h"
 
@@ -719,6 +720,7 @@ namespace WaterBatch
 		}
 		// Preserve the SE dispatcher's pass+1E -> geometry+108 assignment.
 		pass->geometry->GetLODMode() = std::bit_cast<uint8_t>(pass->LODMode);
+		globals::features::unifiedWater.PublishWaterTile(pass);
 		++stats.skippedSetup;
 		if (++consumed.i == consumed.count)
 			consumed = {};

@@ -896,30 +896,39 @@ void UnifiedWater::BSWaterShader_SetupGeometry::thunk(RE::BSShader* waterShader,
 {
 	if (DrawSurvey::detailed.load(std::memory_order_relaxed))
 		DrawSurvey::Tag(pass);
-	auto& singleton = globals::features::unifiedWater;
-
-	if (singleton.IsExteriorWorldspaceActive() && singleton.flowmap && pass && pass->geometry) {
-		// ObjectUV.xyz below, xy contains width and height, z contains mesh scale
-		// Previously flowmap size was in x, yz contained flowmap offset for water displacement mesh
-		*singleton.gFlowMapSize = singleton.flowmap->GetWidth();                                            // ObjectUV.x
-		singleton.gDisplacementMeshFlowCellOffset->x = static_cast<float>(singleton.flowmap->GetHeight());  // ObjectUV.y
-		singleton.gDisplacementMeshFlowCellOffset->y = 1.0f - pass->geometry->local.scale;                  // ObjectUV.z (counters 1 - x in SetupGeometry)
-
-		if (const auto waterShaderProp = GetWaterShaderProperty(pass->geometry)) {
-			int32_t x, y;
-			Util::WorldToCell(pass->geometry->world.translate, x, y);
-			// CellTexCoordOffset.xyzw below - applies to non-displacement water only
-			// xy is world cell flowmap based (0,0 is corner of flow map), zw is world cell
-			// Funky maths here to counter what's being done in SetupGeometry
-			// Previously these values were relative to the 5x5 flow grid centered on the player
-			waterShaderProp->flowX = x + singleton.flowmap->GetOffsetX();                                                                   // CellTexCoordOffset.x
-			waterShaderProp->flowY = y + singleton.flowmap->GetOffsetY() + singleton.flowmap->GetWidth() - singleton.flowmap->GetHeight();  // CellTexCoordOffset.y
-			waterShaderProp->cellX = x;                                                                                                     // CellTexCoordOffset.z
-			waterShaderProp->cellY = y;                                                                                                     // CellTexCoordOffset.w
-		}
-	}
-
+	globals::features::unifiedWater.PublishWaterTile(pass);
 	func(waterShader, pass, renderFlags);
+}
+
+bool UnifiedWater::DescribeWaterTile(const RE::BSGeometry* geometry, WaterTileInputs& out) const
+{
+	if (!geometry || !flowmap || !IsExteriorWorldspaceActive())
+		return false;
+	out.width = flowmap->GetWidth();
+	out.height = flowmap->GetHeight();
+	out.inverseScale = 1.0f - geometry->local.scale;
+	Util::WorldToCell(geometry->world.translate, out.cellX, out.cellY);
+	// The engine flips the second flow axis using width. Subtract the
+	// height here so the native expression yields the intended row.
+	out.flowX = out.cellX + flowmap->GetOffsetX();
+	out.flowY = out.cellY + flowmap->GetOffsetY() + out.width - out.height;
+	return true;
+}
+
+void UnifiedWater::PublishWaterTile(RE::BSRenderPass* pass) const
+{
+	WaterTileInputs tile{};
+	if (!pass || !DescribeWaterTile(pass->geometry, tile))
+		return;
+	*gFlowMapSize = tile.width;
+	gDisplacementMeshFlowCellOffset->x = static_cast<float>(tile.height);
+	gDisplacementMeshFlowCellOffset->y = tile.inverseScale;
+	if (const auto prop = GetWaterShaderProperty(pass->geometry)) {
+		prop->flowX = tile.flowX;
+		prop->flowY = tile.flowY;
+		prop->cellX = tile.cellX;
+		prop->cellY = tile.cellY;
+	}
 }
 
 void UnifiedWater::TESWaterSystem_UpdateDisplacementMeshPosition::thunk(RE::TESWaterSystem* waterSystem)
