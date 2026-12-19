@@ -239,7 +239,8 @@ namespace WaterNative
 		const auto& a = first->geometry->GetGeometryRuntimeData();
 		const auto& b = next->geometry->GetGeometryRuntimeData();
 		if (next->geometry->GetAppCulled() || next->geometry->GetType() != RE::BSGeometry::Type::kTriShape ||
-			next->geometry->GetFlags02() != first->geometry->GetFlags02() || b.skinInstance ||
+			(grid ? (next->geometry->GetFlags02() & 8) != 0 :
+				next->geometry->GetFlags02() != first->geometry->GetFlags02()) || b.skinInstance ||
 			a.alphaProperty.get() != b.alphaProperty.get() || !b.rendererData || !a.rendererData ||
 			a.rendererData->vertexBuffer != b.rendererData->vertexBuffer ||
 			a.rendererData->indexBuffer != b.rendererData->indexBuffer ||

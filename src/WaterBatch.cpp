@@ -52,7 +52,9 @@ namespace WaterBatch
 			WaterProof::Counts proof{};
 			std::array<uint64_t, 10> zero{};
 			uint64_t zeroSkipped{}, zeroEligible{}, zeroSetup{}, zeroHeads{}, querySkips{};
-			uint64_t sevenLights{}, shadowLights{}, flagBreaks{}, singletons{};
+			uint64_t sevenLights{}, shadowLights{}, flagBreaks{}, singletons{}, propertyBreaks{};
+			std::array<uint64_t, 8> changedFlags{};
+			std::array<std::array<uint32_t, 513>, 3> sizes{};
 			uint64_t frames{}, scopes{}, badRange{}, shader{}, signature{}, state{}, binding{}, occupied{}, compile{};
 			uint64_t mask{}, color{}, flow{}, breaks{}, runs{}, grouped{}, longest{}, replayed{}, replayPackets{};
 			uint64_t predictions{}, exact{}, badView{}, failedBuild{}, badWorld{}, badPrevious{}, badClip{}, badTexture{}, badUV{}, badCell{};
@@ -495,6 +497,10 @@ namespace WaterBatch
 			stats.longest = std::max<uint64_t>(stats.longest, group.size);
 			if (group.size == 1)
 				++stats.singletons;
+			if (group.certified && group.variant) {
+				const auto variant = static_cast<size_t>(group.variant - gpu.programs.data()) % 3;
+				++stats.sizes[variant][group.size];
+			}
 			if (group.size >= 2) {
 				++stats.runs;
 				stats.grouped += group.size;
@@ -724,7 +730,8 @@ namespace WaterBatch
 				{ "drawRange", stats.badRange }, { "shader", stats.shader }, { "boundShader", stats.signature },
 				{ "stateMismatch", stats.state }, { "binding", stats.binding }, { "occupied", stats.occupied },
 				{ "notCompiled", stats.compile }, { "breaks", stats.breaks }, { "runs", stats.runs },
-				{ "flagBreaks", stats.flagBreaks }, { "singletons", stats.singletons },
+				{ "flagBreaks", stats.flagBreaks }, { "changedFlags", stats.changedFlags },
+				{ "propertyBreaks", stats.propertyBreaks }, { "certifiedSizes", stats.sizes }, { "singletons", stats.singletons },
 				{ "grouped", stats.grouped }, { "longest", stats.longest }, { "replayed", stats.replayed },
 				{ "directDraws", p.directDraws }, { "dispatches", p.dispatches }, { "draws", p.draws }, { "represented", p.represented },
 				{ "resourceFailures", p.mappingFailure + p.resourcesUnavailable + p.invalidSelection + p.unsupported + p.badDevice + p.badReadback },
@@ -966,9 +973,19 @@ namespace WaterBatch
 		}
 		// Use the same geometry boundary as the submit path. A flag
 		// transition splits the linked list even if D3D state matches.
-		if (group.size && group.origin->geometry->GetFlags02() != scope->pass->geometry->GetFlags02()) {
-			++stats.flagBreaks;
-			Send();
+		if (group.size) {
+			const auto flags = group.origin->geometry->GetFlags02() ^ scope->pass->geometry->GetFlags02();
+			for (size_t bit = 0; bit < stats.changedFlags.size(); ++bit)
+				stats.changedFlags[bit] += (flags >> bit) & 1;
+			// For grid observations measure only the tested dispatch bit
+			// at 13084EF. Keep the live skirt's strict equality gate.
+			if (gridAudit ? (flags & 8) != 0 : flags != 0) {
+				++stats.flagBreaks;
+				Send();
+			} else if (gridAudit && !WaterNative::Compatible(group.origin, scope->pass, scope->technique)) {
+				++stats.propertyBreaks;
+				Send();
+			}
 		}
 		if (group.size == 0) {
 			group.head = payload;
