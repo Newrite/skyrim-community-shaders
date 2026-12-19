@@ -23,8 +23,11 @@ namespace WaterNative
 	struct Payload
 	{
 		WaterPackets::Tile tile{};
-		std::array<std::byte, 512> vsRaw{}, psRaw{};
-		uint32_t vsBytes{}, psBytes{};
+		std::array<std::byte, 96> vertexMaterial{};
+		std::array<std::byte, 224> pixelMaterial{};
+		uint32_t vertexBytes{}, pixelBytes{};
+		ID3D11Buffer* materialVS{};
+		ID3D11Buffer* materialPS{};
 		std::array<float, 4> reflectionPlane{};
 		std::array<float, 2> projectionData{};
 		ID3D11Buffer* vsGeometry{};
@@ -70,6 +73,8 @@ namespace WaterNative
 	// Called with the actual resource on the two native b2 Unmap edges, before
 	// Unmap invalidates the game's mapped pointer. It never keeps that pointer.
 	void CaptureGeometry(bool pixel, ID3D11Resource*);
+	void CaptureMaterial(bool pixel, ID3D11Resource*);
+	bool Compatible(const RE::BSRenderPass*, const RE::BSRenderPass*, uint32_t technique);
 
 	// Synchronous D3D Draw hook. Return false for any partial or stale witness.
 	// The integration checks the bound shaders, b2 resources and draw state in

@@ -1,5 +1,6 @@
 #include "LightLimitFix.h"
 #include "ExtendedHorizon/WaterNative.h"
+#include "WaterBatch.h"
 #include "LabPreSubmit.h"
 #include "CSEditor/EditorWindow.h"
 #include "Effects11.h"
@@ -1203,6 +1204,8 @@ void LightLimitFix::Hooks::BSBatchRenderer_RenderPassImmediately<N>::thunk(RE::B
 	if (!globals::features::lightLimitFix.CheckParticleLights(a_pass, a_technique))
 		return;
 	if constexpr (N == 2) {
+		if (WaterBatch::Active() && WaterBatch::ConsumedPass(a_pass, a_technique, a_alphaTest, a_renderFlags))
+			return;
 		const WaterNative::NativePass water(a_pass, a_technique, a_alphaTest, a_renderFlags);
 		if (LabIndirect::preSubmitActive && LabIndirect::IsObjectTechnique(a_technique)) {
 			if (LabIndirect::BeforeSetup(a_pass, a_technique))

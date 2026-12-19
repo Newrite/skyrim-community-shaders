@@ -557,6 +557,16 @@ namespace
 				WriteRGB(Group::PerMaterial, 2, ll.SRGBToWorking({ deep.red, deep.green, deep.blue }) * lighting);
 				WriteRGB(Group::PerMaterial, 3, ll.SRGBToWorking({ reflection.red, reflection.green, reflection.blue }) * lighting);
 			}
+			WaterNative::CaptureMaterial(true, buffer);
+			context->Unmap(buffer, subresource);
+		}
+	};
+
+	struct WaterVertexMaterialUpload
+	{
+		static void thunk(ID3D11DeviceContext* context, ID3D11Resource* buffer, UINT subresource)
+		{
+			WaterNative::CaptureMaterial(false, buffer);
 			context->Unmap(buffer, subresource);
 		}
 	};
@@ -774,6 +784,12 @@ void LinearLighting::Load()
 	SKSE::GetTrampoline().write_call<6>(waterGeometryAddress, reinterpret_cast<uintptr_t>(WaterGeometryUpload::thunk));
 	if (REL::Module::get().version() == SKSE::RUNTIME_SSE_1_5_97 &&
 		std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\WaterBatch.enable)")) {
+		const auto vertexMaterial = REL::Module::get().base() + 0x12F69B1;
+		if (std::memcmp(reinterpret_cast<const void*>(vertexMaterial), unmapCall.data(), unmapCall.size()) == 0 &&
+			SKSE::GetTrampoline().free_size() >= 32) {
+			SKSE::GetTrampoline().write_call<6>(vertexMaterial, reinterpret_cast<uintptr_t>(WaterVertexMaterialUpload::thunk));
+			logger::info("[Water Packets] Installed exact Water b1 capture");
+		}
 		const auto waterVertexGeometryAddress = REL::Module::get().base() + 0x12F6F87;
 		if (std::memcmp(reinterpret_cast<const void*>(waterVertexGeometryAddress), waterUnmapCall.data(), waterUnmapCall.size()) == 0 &&
 			SKSE::GetTrampoline().free_size() >= 16) {

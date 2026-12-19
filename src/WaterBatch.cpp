@@ -1,6 +1,7 @@
 #include "WaterBatch.h"
 
 #include "Features/ExtendedHorizon/WaterNative.h"
+#include "Features/ExtendedHorizon/WaterPayload.h"
 #include "Features/ExtendedHorizon/WaterZeroPass.h"
 #include "Globals.h"
 #include "State.h"
@@ -29,9 +30,10 @@ namespace WaterBatch
 		using WaterNative::Scope;
 		using Json = nlohmann::json;
 		using Context = ID3D11DeviceContext;
-		enum class Run : uint32_t { Off, Audit, Mask, Both, Zero };
+		enum class Run : uint32_t { Off, Audit, Plain, Args, Single, Mask, Both, Zero };
 		std::atomic<Run> request{ Run::Off };
 		std::atomic_uint remaining{};
+		uint32_t limit{ 2 };
 		std::mutex reportMutex;
 		Json report{};
 		thread_local Run run{};
@@ -47,6 +49,10 @@ namespace WaterBatch
 			uint64_t zeroSkipped{}, querySkips{};
 			uint64_t frames{}, scopes{}, badRange{}, shader{}, signature{}, state{}, binding{}, occupied{}, compile{};
 			uint64_t mask{}, color{}, flow{}, breaks{}, runs{}, grouped{}, longest{}, replayed{}, replayPackets{};
+			uint64_t predictions{}, exact{}, badView{}, failedBuild{}, badWorld{}, badPrevious{}, badClip{}, badTexture{}, badUV{}, badCell{};
+			uint64_t compatible{}, sameMaterial{}, vertexMaterial{}, pixelMaterial{}, changedVS{}, changedPS{}, certified{};
+			uint64_t stopLink{}, plain{}, unqualified{}, rejectedHead{}, skippedSetup{}, brokenChain{};
+			uint32_t vertexWidth{}, pixelWidth{};
 			uint32_t exampleVS{}, examplePS{}, exampleStride{}, exampleFlags{};
 		};
 		Stats stats{};
@@ -57,14 +63,14 @@ namespace WaterBatch
 			ComPtr<ID3D11VertexShader> originalVS;
 			ComPtr<ID3D11PixelShader> originalPS;
 			uint32_t vsID{}, psID{};
-			bool attempted{};
+			bool attempted{}, plain{}, checked{}, single{};
+			uint64_t cleanRuns{};
 		};
 		struct DeviceState
 		{
 			ComPtr<ID3D11DeviceContext1> context;
 			ComPtr<ID3D11Device1> device;
-			ComPtr<ID3DDeviceContextState> scratch;
-			ComPtr<ID3D11Buffer> vsReplay, psReplay;
+			ComPtr<ID3D11Buffer> plain;
 			WaterPackets::Backend packet;
 			std::array<Permutation, 3> programs;
 			bool ready{};
@@ -85,15 +91,12 @@ namespace WaterBatch
 				ctx->GetDevice(owner.GetAddressOf());
 				if (FAILED(owner.As(&device)) || owner->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0)
 					return false;
-				const auto level = D3D_FEATURE_LEVEL_11_0;
-				if (FAILED(device->CreateDeviceContextState(0, &level, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device),
-						nullptr, scratch.GetAddressOf())))
-					return false;
-				D3D11_BUFFER_DESC cb{};
-				cb.ByteWidth = 512;
-				cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-				if (FAILED(device->CreateBuffer(&cb, nullptr, vsReplay.GetAddressOf())) ||
-					FAILED(device->CreateBuffer(&cb, nullptr, psReplay.GetAddressOf())))
+				const std::array<UINT, 5> reference{ 6, 1, 0, 0, 0 };
+				D3D11_BUFFER_DESC args{};
+				args.ByteWidth = sizeof(reference);
+				args.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+				D3D11_SUBRESOURCE_DATA data{ reference.data() };
+				if (FAILED(device->CreateBuffer(&args, &data, plain.GetAddressOf())))
 					return false;
 				ComPtr<ID3DBlob> bytecode, errors;
 				ComPtr<ID3D11ComputeShader> compute;
@@ -177,9 +180,8 @@ namespace WaterBatch
 			}
 		};
 
-		// The native code still selects each tile and runs every setup and
-		// restore. Retain the bindings so a following incompatible draw can
-		// never become the representative of an already accepted group.
+		// Audit compares native bindings at consecutive draws. Submission
+		// inspects only the current head and keeps its pipeline in place.
 		struct Draw
 		{
 			ComPtr<ID3D11Buffer> vb, ib;
@@ -202,16 +204,14 @@ namespace WaterBatch
 			const RE::BSRenderPass* next{};
 			std::array<float, 4> plane{};
 			std::array<float, 2> projection{};
-			ComPtr<ID3D11VertexShader> packetVS;
-			ComPtr<ID3D11PixelShader> packetPS;
-			IndexedCall native{};
+			Permutation* prepared{};
 
 			void Clear()
 			{
 				vb.Reset(); ib.Reset(); layout.Reset(); vs.Reset(); ps.Reset();
 				raster.Reset(); test.Reset(); blend.Reset(); depth.Reset();
 				targets.Clear(); vertex.Clear(); pixel.Clear();
-				packetVS.Reset(); packetPS.Reset();
+				prepared = nullptr;
 			}
 			bool Same(const Draw& b, const Scope& scope) const noexcept
 			{
@@ -304,102 +304,216 @@ namespace WaterBatch
 				if (!program) {
 					++stats.compile; return false;
 				}
-				packetVS = program->vs;
-				packetPS = program->ps;
+				prepared = program;
 				return true;
 			}
 
-			void Bind(ID3D11DeviceContext1* c) const
-			{
-				auto* buffer = vb.Get();
-				c->IASetVertexBuffers(0, 1, &buffer, &stride, &offset);
-				c->IASetIndexBuffer(ib.Get(), format, ibOffset);
-				c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-				c->IASetInputLayout(layout.Get());
-				c->VSSetShader(vs.Get(), nullptr, 0);
-				c->PSSetShader(ps.Get(), nullptr, 0);
-				c->RSSetState(raster.Get());
-				c->RSSetViewports(1, &viewport);
-				c->RSSetScissorRects(scissors, &scissor);
-				c->OMSetRenderTargets(targets.size, targets.ptr.data(), depth.Get());
-				c->OMSetDepthStencilState(test.Get(), stencil);
-				c->OMSetBlendState(blend.Get(), factors.data(), mask);
-				c->VSSetConstantBuffers1(0, vertex.cb.size, vertex.cb.ptr.data(), vertex.offsets.data(), vertex.lengths.data());
-				c->PSSetConstantBuffers1(0, pixel.cb.size, pixel.cb.ptr.data(), pixel.offsets.data(), pixel.lengths.data());
-				c->VSSetShaderResources(0, vertex.srv.size, vertex.srv.ptr.data());
-				c->PSSetShaderResources(0, pixel.srv.size, pixel.srv.ptr.data());
-				c->VSSetSamplers(0, vertex.samplers.size, vertex.samplers.ptr.data());
-				c->PSSetSamplers(0, pixel.samplers.size, pixel.samplers.ptr.data());
-			}
 		};
-		constexpr size_t capacity = 512;
+		constexpr uint32_t capacity = 512;
 		struct Group
 		{
 			std::array<Tile, capacity> tiles;
 			std::array<uint32_t, capacity> selection;
-			std::array<Payload, capacity> native;
+			std::array<RE::BSRenderPass*, capacity> passes;
 			uint32_t size{};
 			Draw a, b;
 			Draw* first = &a;
 			Draw* spare = &b;
+			const RE::BSRenderPass* origin{};
+			Permutation* variant{};
+			Payload head{};
+			bool certified{};
 		};
 		Group group{};
-		bool Submits(Phase phase) noexcept
+		struct Consumed
 		{
-			return run == Run::Both || (run == Run::Mask && phase == Phase::Mask);
+			uint32_t i{}, count{}, flags{}, technique{}, frame{};
+		};
+		thread_local Consumed consumed;
+		thread_local uint32_t tried{};
+
+		bool CaptureView(WaterPackets::View& view)
+		{
+			// Pinned to the SE 1.5.97 sequence in BSWATER::SetupGeometry
+			// and to the unconditional +30h link advance after the N=2 hook.
+			static const auto base = REL::Module::get().base();
+			static const bool verified = [] {
+				if (REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97)
+					return false;
+				const auto equal = [](uintptr_t rva, std::initializer_list<uint8_t> bytes) {
+					return std::memcmp(reinterpret_cast<const void*>(base + rva), bytes.begin(), bytes.size()) == 0;
+				};
+				return equal(0x13082D3, { 0x48, 0x8B, 0x5B, 0x30, 0x48, 0x85, 0xDB, 0x75, 0xE4 }) &&
+					equal(0x12F6BC5, { 0xE8, 0x36, 0x56, 0x05, 0x00 }) &&
+					equal(0x134C200, { 0xFF, 0x25, 0xC2, 0xDE, 0x1B, 0x00 }) &&
+					equal(0x134C1E2, { 0xFF, 0x25, 0xE8, 0xDE, 0x1B, 0x00 });
+			}();
+			if (!verified)
+				return false;
+			const auto rva = *reinterpret_cast<const uint8_t*>(base + 0x1E103A0) ? 0x30282E0 : 0x3028360;
+			std::memcpy(&view.selectedNativeViewProjection, reinterpret_cast<const void*>(base + rva), sizeof(WaterPackets::Matrix));
+			std::memcpy(view.origin.data(), reinterpret_cast<const void*>(base + 0x302820C), sizeof(view.origin));
+			std::memcpy(view.previousOrigin.data(), reinterpret_cast<const void*>(base + 0x3028218), sizeof(view.previousOrigin));
+			view.multiplyTranspose = reinterpret_cast<WaterPackets::MatrixProduct>(base + 0x134C200);
+			view.multiply = reinterpret_cast<WaterPackets::MatrixProduct>(base + 0x134C1E2);
+			return true;
 		}
+
+		bool Predict(Tile& tile, const RE::BSRenderPass* pass, const WaterPackets::View& view, const Tile& head)
+		{
+			WaterPackets::Transform transform{};
+			static_assert(sizeof(transform) == sizeof(RE::NiTransform));
+			std::memcpy(&transform, &pass->geometry->world, sizeof(transform));
+			tile.cellTexCoord = head.cellTexCoord;
+			return WaterPackets::BuildTile(tile, transform, view, head.objectUV);
+		}
+
+		template <class T>
+		bool Exact(const T& a, const T& b)
+		{
+			return std::memcmp(&a, &b, sizeof(a)) == 0;
+		}
+
+		bool Verify(const Scope& scope, const Payload& tile, const WaterPackets::View& view, const Tile& head)
+		{
+			Tile calc{};
+			++stats.predictions;
+			if (!Predict(calc, scope.pass, view, head)) {
+				++stats.failedBuild;
+				return false;
+			}
+			const bool mask = scope.phase == Phase::Mask;
+			const bool world = Exact(calc.world, tile.tile.world);
+			const bool previous = !mask || Exact(calc.previousWorld, tile.tile.previousWorld);
+			const bool clip = Exact(calc.worldViewProjection, tile.tile.worldViewProjection);
+			const bool texture = mask || Exact(calc.textureProjection, tile.tile.textureProjection);
+			const bool uv = mask || (scope.technique == 0x5C00038F ? Exact(calc.objectUV, tile.tile.objectUV) :
+				Exact(calc.objectUV[0], tile.tile.objectUV[0]));
+			const bool cell = scope.technique != 0x5C00038F || Exact(calc.cellTexCoord, tile.tile.cellTexCoord);
+			stats.badWorld += !world;
+			stats.badPrevious += !previous;
+			stats.badClip += !clip;
+			stats.badTexture += !texture;
+			stats.badUV += !uv;
+			stats.badCell += !cell;
+			const bool same = world && previous && clip && texture && uv && cell;
+			stats.exact += same;
+			return same;
+		}
+
+		bool MaterialProof(const Payload& a, const Payload& b, const Draw& draw)
+		{
+			const bool vertex = b.materialVS && b.materialVS == draw.vertex.cb.ptr[1] && !draw.vertex.offsets[1] &&
+				b.vertexBytes == b.vertexMaterial.size();
+			const bool pixel = b.materialPS && b.materialPS == draw.pixel.cb.ptr[1] && !draw.pixel.offsets[1] &&
+				b.pixelBytes == b.pixelMaterial.size();
+			stats.vertexMaterial += vertex;
+			stats.pixelMaterial += pixel;
+			stats.vertexWidth = b.vertexBytes;
+			stats.pixelWidth = b.pixelBytes;
+			const bool sameVS = vertex && Exact(a.vertexMaterial, b.vertexMaterial);
+			const bool samePS = pixel && Exact(a.pixelMaterial, b.pixelMaterial);
+			stats.changedVS += vertex && !sameVS;
+			stats.changedPS += pixel && !samePS;
+			return draw.phase == Phase::Mask || (sameVS && samePS);
+		}
+
+		// Audit holds only measurements. It never queues or reconstructs a
+		// pending graphics operation. The original DrawIndexed always runs.
 		void Send()
 		{
-			const auto size = group.size;
-			if (!size || internal)
+			if (!group.size || internal)
 				return;
-			group.size = 0;
-			const auto& draw = *group.first;
-			stats.longest = std::max<uint64_t>(stats.longest, size);
-			if (size >= 2) {
+			stats.longest = std::max<uint64_t>(stats.longest, group.size);
+			if (group.size >= 2) {
 				++stats.runs;
-				stats.grouped += size;
-			}
-			if (Submits(draw.phase)) {
-				internal = true;
-				auto* c = gpu.context.Get();
-				auto token = ++epoch;
-				const bool prepared = size > 1 && gpu.packet.Prepare(token, { 6, 0, 0 },
-					std::span(group.tiles).first(size), std::span(group.selection).first(size),
-					WaterPackets::PhaseBit(draw.phase), true);
-				ComPtr<ID3DDeviceContextState> native;
-				c->SwapDeviceContextState(gpu.scratch.Get(), native.GetAddressOf());
-				draw.Bind(c);
-				// Restore both reflected per-geometry blocks even if the native
-				// resources have been discarded by a later setup. The packet
-				// shaders still consume the invariant PS plane and projection.
-				const auto restore = [&](const Payload& p) {
-					auto* buffer = gpu.vsReplay.Get();
-					c->UpdateSubresource(buffer, 0, nullptr, p.vsRaw.data(), 0, 0);
-					c->VSSetConstantBuffers(2, 1, &buffer);
-					if (draw.phase == Phase::Color) {
-						buffer = gpu.psReplay.Get();
-						c->UpdateSubresource(buffer, 0, nullptr, p.psRaw.data(), 0, 0);
-						c->PSSetConstantBuffers(2, 1, &buffer);
-					}
-				};
-				restore(group.native.front());
-				if (!prepared || !gpu.packet.Draw(token, draw.phase, draw.packetVS.Get(), draw.packetPS.Get())) {
-					++stats.replayPackets;
-					for (uint32_t i = 0; i < size; ++i) {
-						if (i)
-							restore(group.native[i]);
-						draw.native(c, 6, 0, 0);
-						++stats.replayed;
-					}
+				stats.grouped += group.size;
+				if (group.certified && group.variant) {
+					++group.variant->cleanRuns;
+					++stats.certified;
+				} else if (group.variant) {
+					group.variant->cleanRuns = 0;
 				}
-				c->ClearState();
-				c->SwapDeviceContextState(native.Get(), nullptr);
-				gpu.packet.Invalidate();
-				internal = false;
 			}
+			group.size = 0;
+			group.variant = nullptr;
 			group.first->Clear();
 		}
+
+		bool Replace(const Scope& scope, const Payload& payload, Draw& draw, Permutation& program)
+		{
+			const auto phase = scope.phase;
+			const uint32_t bit = WaterPackets::PhaseBit(phase);
+			if ((run == Run::Mask && phase != Phase::Mask) || (tried & bit))
+				return false;
+			const bool probe = run == Run::Plain || run == Run::Args || run == Run::Single;
+			if (probe)
+				tried |= bit;
+			if (program.cleanRuns < 2) {
+				++stats.unqualified;
+				return false;
+			}
+			if (run == Run::Plain) {
+				internal = true;
+				immediate->DrawIndexedInstancedIndirect(gpu.plain.Get(), 0);
+				internal = false;
+				program.plain = true;
+				++stats.plain;
+				return true;
+			}
+			if (!program.plain || (run != Run::Args && !program.checked) ||
+				(!probe && !program.single)) {
+				++stats.unqualified;
+				return false;
+			}
+			group.tiles[0] = payload.tile;
+			uint32_t count = 1;
+			if (!probe) {
+				WaterPackets::View view{};
+				if (!CaptureView(view) || !Verify(scope, payload, view, payload.tile) ||
+					!MaterialProof(payload, payload, draw)) {
+					++stats.rejectedHead;
+					return false;
+				}
+				auto* next = scope.pass->passGroupNext;
+				for (; next && count < limit; next = next->passGroupNext) {
+					if (!WaterNative::Compatible(scope.pass, next, scope.technique) ||
+						!Predict(group.tiles[count], next, view, payload.tile)) {
+						++stats.stopLink;
+						break;
+					}
+					group.passes[count++] = next;
+				}
+				if (count < 2)
+					return false;
+			}
+			std::fill_n(group.selection.begin(), count, bit);
+			internal = true;
+			const auto token = ++epoch;
+			const WaterPackets::DrawRange range{ 6, 0, 0 };
+			const bool ready = gpu.packet.Prepare(token, range, std::span(group.tiles).first(count),
+				std::span(group.selection).first(count), bit, true);
+			bool replaced = false;
+			if (ready && run == Run::Args) {
+				program.checked = gpu.packet.CheckArguments(token, phase, range);
+			} else if (ready) {
+				replaced = gpu.packet.Draw(token, phase, program.vs.Get(), program.ps.Get());
+				if (run == Run::Single)
+					program.single = replaced;
+			}
+			gpu.packet.Invalidate();
+			internal = false;
+			if (!replaced)
+				return false;
+			stats.longest = std::max<uint64_t>(stats.longest, count);
+			if (count > 1) {
+				consumed = { 1, count, scope.flags, scope.technique, scope.nativeFrame };
+				++stats.runs;
+				stats.grouped += count;
+			}
+			return true;
+		}
+
 		Json Result()
 		{
 			const auto& w = WaterNative::Stats();
@@ -408,6 +522,15 @@ namespace WaterBatch
 			for (size_t i = 0; i < stats.zero.size(); ++i)
 				reasons[WaterZeroPass::Name(static_cast<WaterZeroPass::Verdict>(i))] = stats.zero[i];
 			return {
+				{ "predictions", stats.predictions }, { "exact", stats.exact }, { "badView", stats.badView },
+				{ "failedBuild", stats.failedBuild }, { "badWorld", stats.badWorld }, { "badPrevious", stats.badPrevious },
+				{ "badClip", stats.badClip }, { "badTexture", stats.badTexture }, { "badUV", stats.badUV }, { "badCell", stats.badCell },
+				{ "compatible", stats.compatible }, { "sameMaterial", stats.sameMaterial }, { "vertexMaterial", stats.vertexMaterial },
+				{ "pixelMaterial", stats.pixelMaterial }, { "changedVS", stats.changedVS }, { "changedPS", stats.changedPS },
+				{ "vertexWidth", stats.vertexWidth }, { "pixelWidth", stats.pixelWidth }, { "certified", stats.certified },
+				{ "plain", stats.plain }, { "verifiedArgs", p.verifiedArgs }, { "busyCompute", p.busyCompute },
+				{ "stopLink", stats.stopLink }, { "unqualified", stats.unqualified }, { "rejectedHead", stats.rejectedHead },
+				{ "skippedSetup", stats.skippedSetup }, { "brokenChain", stats.brokenChain }, { "limit", limit },
 				{ "zero", reasons }, { "zeroSkipped", stats.zeroSkipped }, { "queries", stats.querySkips },
 				{ "frames", stats.frames }, { "seen", w.visits }, { "eligible", w.eligible },
 				{ "shaderMismatch", w.shaderMismatch }, { "extraLights", w.lights }, { "invalidProperty", w.invalidProperty },
@@ -424,7 +547,7 @@ namespace WaterBatch
 				{ "notCompiled", stats.compile }, { "breaks", stats.breaks }, { "runs", stats.runs },
 				{ "grouped", stats.grouped }, { "longest", stats.longest }, { "replayed", stats.replayed },
 				{ "dispatches", p.dispatches }, { "draws", p.draws }, { "represented", p.represented },
-				{ "resourceFailures", p.mappingFailure + p.resourcesUnavailable + p.invalidSelection + p.unsupported },
+				{ "resourceFailures", p.mappingFailure + p.resourcesUnavailable + p.invalidSelection + p.unsupported + p.badDevice + p.badReadback },
 				{ "lastVS", stats.exampleVS }, { "lastPS", stats.examplePS }, { "stride", stats.exampleStride },
 				{ "flags", stats.exampleFlags }
 			};
@@ -446,6 +569,8 @@ namespace WaterBatch
 		}
 		immediate = c;
 		run = next;
+		tried = 0;
+		consumed = {};
 		const auto m = next == Run::Audit ? WaterPackets::Mode::Observe : WaterPackets::Mode::Apply;
 		WaterNative::Configure(m, next == Run::Zero);
 		gpu.packet.SetMode(m);
@@ -456,6 +581,11 @@ namespace WaterBatch
 		if (!Active() || c != immediate)
 			return;
 		Send();
+		if (consumed.count) {
+			++stats.brokenChain;
+			request.store(Run::Off, std::memory_order_release);
+			consumed = {};
+		}
 		WaterNative::Configure(WaterPackets::Mode::Off);
 		++stats.frames;
 		const bool done = request.load(std::memory_order_acquire) == Run::Off || remaining.fetch_sub(1) <= 1;
@@ -482,6 +612,26 @@ namespace WaterBatch
 	{
 		if (Active() && c == immediate && !internal)
 			Send();
+	}
+
+	bool ConsumedPass(RE::BSRenderPass* pass, uint32_t technique, bool alpha, uint32_t flags)
+	{
+		if (!consumed.count)
+			return false;
+		if (consumed.i >= consumed.count || group.passes[consumed.i] != pass ||
+			technique != consumed.technique || flags != consumed.flags || alpha ||
+			globals::state->frameCount != consumed.frame || !pass || !pass->geometry) {
+			++stats.brokenChain;
+			consumed = {};
+			request.store(Run::Off, std::memory_order_release);
+			return false;
+		}
+		// Preserve the SE dispatcher's pass+1E -> geometry+108 assignment.
+		pass->geometry->GetLODMode() = std::bit_cast<uint8_t>(pass->LODMode);
+		++stats.skippedSetup;
+		if (++consumed.i == consumed.count)
+			consumed = {};
+		return true;
 	}
 
 	bool Indexed(Context* c, uint32_t count, uint32_t first, int32_t base, IndexedCall original)
@@ -550,11 +700,30 @@ namespace WaterBatch
 			Send();
 			return false;
 		}
-		draw->native = original;
+		if (run != Run::Audit) {
+			const auto result = Replace(*scope, payload, *draw, *draw->prepared);
+			draw->Clear();
+			return result;
+		}
 		if (group.size && (group.size >= capacity || !group.first->Same(*draw, *scope))) {
 			++stats.breaks;
 			Send();
 		}
+		if (group.size == 0) {
+			group.head = payload;
+			group.origin = scope->pass;
+			group.variant = draw->prepared;
+			group.certified = true;
+		}
+		WaterPackets::View view{};
+		const bool valid = CaptureView(view);
+		stats.badView += !valid;
+		const bool compatible = WaterNative::Compatible(group.origin, scope->pass, scope->technique);
+		stats.compatible += compatible;
+		stats.sameMaterial += group.origin->shaderProperty->material == scope->pass->shaderProperty->material;
+		const bool material = MaterialProof(group.head, payload, *draw);
+		const bool exact = valid && Verify(*scope, payload, view, group.head.tile);
+		group.certified &= exact && compatible && material && group.variant == draw->prepared;
 		if (group.size == 0) {
 			std::swap(group.first, group.spare);
 		} else {
@@ -566,13 +735,10 @@ namespace WaterBatch
 		case 0x5C00018F: ++stats.color; break;
 		case 0x5C00038F: ++stats.flow; break;
 		}
-		const auto i = group.size++;
-		group.selection[i] = WaterPackets::PhaseBit(scope->phase);
-		group.tiles[i] = payload.tile;
-		group.native[i] = payload;
+		++group.size;
 		if (!scope->next || group.size == capacity)
 			Send();
-		return Submits(scope->phase);
+		return false;
 	}
 
 	Json Control(const Json& args)
@@ -586,13 +752,31 @@ namespace WaterBatch
 				return { { "error", "Busy or WaterBatch.enable missing" } };
 			const auto count = args.value("frames", 4);
 			const auto mode = args.value("mode", "audit");
-			if (mode != "audit" && mode != "zero")
-				return { { "error", "Indirect submissions quarantined after a device reset" } };
-			if (count < 1 || count > 6000)
-				return { { "error", "Use 1 to 6000 frames with audit or zero" } };
+			Run selected{};
+			if (mode == "audit")
+				selected = Run::Audit;
+			else if (mode == "zero")
+				selected = Run::Zero;
+			else if (mode == "plain")
+				selected = Run::Plain;
+			else if (mode == "arguments")
+				selected = Run::Args;
+			else if (mode == "single")
+				selected = Run::Single;
+			else if (mode == "mask")
+				selected = Run::Mask;
+			else if (mode == "both")
+				selected = Run::Both;
+			else
+				return { { "error", "Unknown water mode" } };
+			const auto maximum = args.value("limit", 2);
+			if (maximum < 2 || maximum > static_cast<int>(capacity) || count < 1 || count > 6000 ||
+				((selected == Run::Args || selected == Run::Plain || selected == Run::Single) && count > 8))
+				return { { "error", "Invalid packet limit or probe duration" } };
+			limit = static_cast<uint32_t>(maximum);
 			report = Json::object();
 			remaining.store(count, std::memory_order_relaxed);
-			request.store(mode == "zero" ? Run::Zero : Run::Audit, std::memory_order_release);
+			request.store(selected, std::memory_order_release);
 			return { { "state", "armed" }, { "mode", mode }, { "frames", count } };
 		}
 		if (action == "cancel") {

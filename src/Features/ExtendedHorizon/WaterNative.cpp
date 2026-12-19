@@ -122,11 +122,6 @@ namespace WaterNative
 				++thread.stats.invalidOffset;
 				return nullptr;
 			}
-			auto& capture = thread.payload;
-			const bool vertex = std::is_same_v<Shader, RE::BSGraphics::VertexShader>;
-			auto& bytes = vertex ? capture.vsBytes : capture.psBytes;
-			bytes = desc.ByteWidth;
-			std::memcpy((vertex ? capture.vsRaw : capture.psRaw).data(), group.data, bytes);
 			return buffer;
 		}
 	}
@@ -170,6 +165,80 @@ namespace WaterNative
 			(thread.scope.phase == WaterPackets::Phase::Color && !thread.pixel)))
 			++thread.stats.incompleteScopes;
 		thread.reserved = false;
+	}
+
+	// The wrapper can replace the material while SetupGeometry is in flight.
+	// Capture the last write at Unmap. Never reuse mapped memory after this edge.
+	void CaptureMaterial(bool pixel, ID3D11Resource* supplied)
+	{
+		if (!thread.reserved || thread.depth != 1 || thread.invalid || !supplied)
+			return;
+		auto& p = thread.payload;
+		const auto read = [&](auto* shader, auto& dst, auto& amount, auto& resource) {
+			amount = 0;
+			resource = nullptr;
+			if (!shader)
+				return;
+			const auto& group = shader->constantBuffers[1];
+			auto* buffer = REX::W32::AsReal(group.buffer);
+			if (!buffer || buffer != supplied || !group.data)
+				return;
+			D3D11_BUFFER_DESC desc{};
+			buffer->GetDesc(&desc);
+			if (!(desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER) || desc.Usage != D3D11_USAGE_DYNAMIC)
+				return;
+			amount = std::min<UINT>(desc.ByteWidth, static_cast<UINT>(dst.size()));
+			std::memcpy(dst.data(), group.data, amount);
+			resource = buffer;
+		};
+		if (pixel) {
+			if (globals::game::currentPixelShader)
+				read(*globals::game::currentPixelShader, p.pixelMaterial, p.pixelBytes, p.materialPS);
+		} else if (globals::game::currentVertexShader) {
+			read(*globals::game::currentVertexShader, p.vertexMaterial, p.vertexBytes, p.materialVS);
+		}
+	}
+
+	bool Compatible(const RE::BSRenderPass* first, const RE::BSRenderPass* next, uint32_t technique)
+	{
+		if (!first || !next || !next->geometry || !first->geometry || first->shader != next->shader ||
+			first->passEnum != technique || next->passEnum != technique || next->numLights || next->numShadowLights ||
+			!globals::features::extendedHorizon.OwnsSkirtTile(next->geometry))
+			return false;
+		const auto& a = first->geometry->GetGeometryRuntimeData();
+		const auto& b = next->geometry->GetGeometryRuntimeData();
+		if (next->geometry->GetAppCulled() || next->geometry->GetType() != RE::BSGeometry::Type::kTriShape ||
+			next->geometry->GetFlags02() != first->geometry->GetFlags02() || b.skinInstance ||
+			a.alphaProperty.get() != b.alphaProperty.get() || !b.rendererData || !a.rendererData ||
+			a.rendererData->vertexBuffer != b.rendererData->vertexBuffer ||
+			a.rendererData->indexBuffer != b.rendererData->indexBuffer ||
+			std::memcmp(&a.vertexDesc, &b.vertexDesc, sizeof(a.vertexDesc)) != 0)
+			return false;
+		const auto& mesh = static_cast<const RE::BSTriShape*>(next->geometry)->GetTrishapeRuntimeData();
+		const auto* one = first->shaderProperty;
+		const auto* two = next->shaderProperty;
+		if (mesh.vertexCount != 4 || mesh.triangleCount != 2 || !one || !two || two != b.shaderProperty.get() ||
+			two->GetRTTI() != globals::rtti::BSWaterShaderPropertyRTTI.get() ||
+			!one->material || !two->material || one->flags != two->flags)
+			return false;
+		const auto* left = static_cast<const RE::BSWaterShaderProperty*>(one);
+		const auto* right = static_cast<const RE::BSWaterShaderProperty*>(two);
+		if (left->waterFlags != right->waterFlags || left->cellX != right->cellX || left->cellY != right->cellY ||
+			left->flowX != right->flowX || left->flowY != right->flowY ||
+			std::memcmp(&left->plane, &right->plane, sizeof(left->plane)) != 0)
+			return false;
+		if (one->material == two->material)
+			return true;
+		// Different clone allocations may hold the same material. Retain the
+		// full Water payload, including textures, and exclude refcount and CRC.
+		if (one->material->GetType() != RE::BSShaderMaterial::Type::kWater ||
+			two->material->GetType() != RE::BSShaderMaterial::Type::kWater)
+			return false;
+		const auto* x = reinterpret_cast<const std::byte*>(one->material);
+		const auto* y = reinterpret_cast<const std::byte*>(two->material);
+		return std::memcmp(x, y, sizeof(void*)) == 0 &&
+			std::memcmp(x + 0xC, y + 0xC, 0x20) == 0 &&
+			std::memcmp(x + 0x30, y + 0x30, sizeof(RE::BSWaterShaderMaterial) - 0x30) == 0;
 	}
 
 	void CaptureGeometry(bool pixel, ID3D11Resource* supplied)
