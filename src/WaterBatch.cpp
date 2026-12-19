@@ -33,7 +33,7 @@ namespace WaterBatch
 		using WaterNative::Scope;
 		using Json = nlohmann::json;
 		using Context = ID3D11DeviceContext;
-		enum class Run : uint32_t { Off, Audit, Plain, Args, Single, Mask, Both, Zero, Early, Combined, ProofMask, ProofColor };
+		enum class Run : uint32_t { Off, Audit, Plain, Args, Single, Mask, Both, Zero, Early, Combined, ProofMask, ProofColor, ProofZero };
 		std::atomic<Run> request{ Run::Off };
 		std::atomic_uint remaining{};
 		uint32_t limit{ 2 };
@@ -603,6 +603,54 @@ namespace WaterBatch
 			return true;
 		}
 
+		// In this diagnostic the scratch buffer is the unchanged baseline.
+		// Let each original draw run once and inspect the whole additive run.
+		bool ProveZero(const Scope& scope, bool valid, uint32_t count, uint32_t first, int32_t base, IndexedCall original)
+		{
+			if (!mirror.count && tried)
+				return false;
+			auto reject = []() {
+				++stats.proof.failures;
+				targetsForProof = {};
+				mirror = {};
+				tried = 1;
+				return false;
+			};
+			if (!valid || !original || !WaterNative::Compatible(scope.pass, scope.pass, scope.technique))
+				return reject();
+			if (!mirror.count) {
+				tried = 1;
+				uint32_t n = 0;
+				for (const auto* p = scope.pass; p && n < limit; p = p->passGroupNext) {
+					if (!WaterNative::Compatible(scope.pass, p, scope.technique))
+						break;
+					group.passes[n++] = p;
+				}
+				ComPtr<ID3D11Device> owner;
+				immediate->GetDevice(owner.GetAddressOf());
+				Bindings<ID3D11RenderTargetView, 8> targets;
+				ComPtr<ID3D11DepthStencilView> depth;
+				immediate->OMGetRenderTargets(targets.size, targets.ptr.data(), depth.GetAddressOf());
+				if (n < 2 || !owner || !targetsForProof.Init(owner.Get(), immediate, targets.ptr, depth.Get(), stats.proof))
+					return reject();
+				mirror = { 0, n, scope.flags, scope.technique, scope.nativeFrame };
+				stats.longest = n;
+			}
+			if (mirror.i >= mirror.count || group.passes[mirror.i] != scope.pass || mirror.flags != scope.flags ||
+				mirror.technique != scope.technique || mirror.frame != scope.nativeFrame)
+				return reject();
+			if (++mirror.i != mirror.count)
+				return false;
+			internal = true;
+			original(immediate, count, first, base);
+			if (!targetsForProof.Compare(immediate, stats.proof))
+				++stats.proof.failures;
+			targetsForProof = {};
+			mirror = {};
+			internal = false;
+			return true;
+		}
+
 		// Elide setup only inside a verified contiguous specular-only run.
 		// Keep the first pass in place to establish and inspect the pipeline.
 		bool EarlyZero(const Scope& scope)
@@ -706,7 +754,7 @@ namespace WaterBatch
 		zeroSeen = zeroMatched = 0;
 		consumed = {};
 		const auto m = next == Run::Audit ? WaterPackets::Mode::Observe : WaterPackets::Mode::Apply;
-		WaterNative::Configure(m, next == Run::Zero || next == Run::Early);
+		WaterNative::Configure(m, next == Run::Zero || next == Run::Early || next == Run::ProofZero);
 		gpu.packet.SetMode(m);
 	}
 
@@ -788,7 +836,7 @@ namespace WaterBatch
 			return false;
 		if (const auto* spec = WaterNative::Specular()) {
 			Send();
-			if (run != Run::Audit && run != Run::Zero && run != Run::Early && run != Run::Combined)
+			if (run != Run::Audit && run != Run::Zero && run != Run::Early && run != Run::Combined && run != Run::ProofZero)
 				return false;
 			const auto* st = globals::state;
 			const bool mainWorld = st->inWorld && !st->IsFullScreenMenuOpen() && globals::game::shadowState &&
@@ -803,6 +851,8 @@ namespace WaterBatch
 					unsigned(b.DestBlend), unsigned(b.BlendOp), unsigned(b.SrcBlendAlpha), unsigned(b.DestBlendAlpha),
 					unsigned(b.BlendOpAlpha), unsigned(w.depthStencil.DepthWriteMask), w.depthStencil.StencilWriteMask);
 			}
+			if (run == Run::ProofZero)
+				return ProveZero(*spec, verdict == WaterZeroPass::Verdict::Identity, count, first, base, original);
 			if (run == Run::Audit) {
 				++zeroSeen;
 				stats.sevenLights += spec->pass->numLights == 7;
@@ -980,6 +1030,8 @@ namespace WaterBatch
 				selected = Run::Mask;
 			else if (mode == "both")
 				selected = Run::Both;
+			else if (mode == "proof-zero" && count == 1)
+				selected = Run::ProofZero;
 			else if (mode == "proof-mask" && count == 1)
 				selected = Run::ProofMask;
 			else if (mode == "proof-color" && count == 1)
