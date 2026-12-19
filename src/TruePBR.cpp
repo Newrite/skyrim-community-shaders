@@ -1039,6 +1039,14 @@ bool TruePBR::BSLightingShader_SetupMaterial(RE::BSLightingShader* shader, RE::B
 		auto graphicsState = globals::game::graphicsState;
 		auto smState = globals::game::smState;
 
+		// Validate before preparing mapped constant groups so the native fallback can map them itself.
+		if (lightingType == None || lightingType == TreeAnim) {
+			const auto* pbrMaterial = static_cast<const BSLightingShaderMaterialPBR*>(material);
+			CHECK_PBR_TEXTURE(diffuseTexture);
+			CHECK_PBR_TEXTURE(normalTexture);
+			CHECK_PBR_TEXTURE(rmaosTexture);
+		}
+
 		RE::BSGraphics::Renderer::PrepareVSConstantGroup(RE::BSGraphics::ConstantGroupLevel::PerMaterial);
 		RE::BSGraphics::Renderer::PreparePSConstantGroup(RE::BSGraphics::ConstantGroupLevel::PerMaterial);
 
@@ -1125,9 +1133,6 @@ bool TruePBR::BSLightingShader_SetupMaterial(RE::BSLightingShader* shader, RE::B
 			}
 		} else if (lightingType == None || lightingType == TreeAnim) {
 			auto* pbrMaterial = static_cast<const BSLightingShaderMaterialPBR*>(material);
-			CHECK_PBR_TEXTURE(diffuseTexture);
-			CHECK_PBR_TEXTURE(normalTexture);
-			CHECK_PBR_TEXTURE(rmaosTexture);
 			if (pbrMaterial->diffuseRenderTargetSourceIndex != -1) {
 				shadowState->SetPSTexture(0, renderer->GetRuntimeData().renderTargets[pbrMaterial->diffuseRenderTargetSourceIndex]);
 			} else {
