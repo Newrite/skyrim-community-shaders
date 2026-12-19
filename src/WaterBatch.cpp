@@ -446,7 +446,7 @@ namespace WaterBatch
 		immediate = c;
 		run = next;
 		const auto m = next == Run::Audit ? WaterPackets::Mode::Observe : WaterPackets::Mode::Apply;
-		WaterNative::Configure(m);
+		WaterNative::Configure(m, next == Run::Zero);
 		gpu.packet.SetMode(m);
 	}
 
@@ -585,10 +585,10 @@ namespace WaterBatch
 				return { { "error", "Busy or WaterBatch.enable missing" } };
 			const auto count = args.value("frames", 4);
 			const auto mode = args.value("mode", "audit");
-			if (mode != "audit")
+			if (mode != "audit" && mode != "zero")
 				return { { "error", "Indirect submissions quarantined after a device reset" } };
-			if (count < 1 || count > 6000 || (mode != "audit" && mode != "mask" && mode != "both" && mode != "zero"))
-				return { { "error", "Use 1 to 6000 frames, audit, mask, both or zero" } };
+			if (count < 1 || count > 6000)
+				return { { "error", "Use 1 to 6000 frames with audit or zero" } };
 			report = Json::object();
 			remaining.store(count, std::memory_order_relaxed);
 			request.store(mode == "audit" ? Run::Audit : mode == "mask" ? Run::Mask : mode == "zero" ? Run::Zero : Run::Both, std::memory_order_release);

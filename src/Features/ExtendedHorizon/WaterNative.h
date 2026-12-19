@@ -52,7 +52,7 @@ namespace WaterNative
 
 	// Apply and Observe both keep the engine's setup / restore and list walks.
 	// Mode changes are requested by the integration at frame boundaries.
-	void Configure(WaterPackets::Mode mode);
+	void Configure(WaterPackets::Mode mode, bool specularOnly = false);
 	const Counters& Stats();
 	void ClearCounters();
 

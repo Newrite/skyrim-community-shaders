@@ -15,6 +15,7 @@ namespace WaterNative
 		constexpr uint32_t ColorTechnique = 0x5C00018F;
 		constexpr uint32_t FlowTechnique = 0x5C00038F;
 		std::atomic<WaterPackets::Mode> mode = WaterPackets::Mode::Off;
+		std::atomic_bool onlySpecular{};
 
 		struct Thread
 		{
@@ -130,13 +131,18 @@ namespace WaterNative
 		}
 	}
 
-	void Configure(WaterPackets::Mode next) { mode.store(next, std::memory_order_relaxed); }
+	void Configure(WaterPackets::Mode next, bool specularOnly)
+	{
+		onlySpecular.store(specularOnly, std::memory_order_relaxed);
+		mode.store(next, std::memory_order_release);
+	}
 	const Counters& Stats() { return thread.stats; }
 	void ClearCounters() { thread.stats = {}; }
 
 	NativePass::NativePass(RE::BSRenderPass* pass, uint32_t technique, bool alpha, uint32_t flags)
 	{
-		if (mode.load(std::memory_order_relaxed) == WaterPackets::Mode::Off && thread.depth == 0)
+		if (thread.depth == 0 && (mode.load(std::memory_order_acquire) == WaterPackets::Mode::Off ||
+			(onlySpecular.load(std::memory_order_relaxed) && technique != 0x5C003073)))
 			return;
 		opened_ = true;
 		if (thread.depth++ != 0) {

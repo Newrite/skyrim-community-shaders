@@ -158,7 +158,18 @@ namespace WaterZeroPass
 			return Verdict::OtherStageOrStreamOutput;
 		ComPtr<ID3D11RenderTargetView> target;
 		ComPtr<ID3D11DepthStencilView> depth;
-		context->OMGetRenderTargets(1, target.GetAddressOf(), depth.GetAddressOf());
+		std::array<ID3D11RenderTargetView*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> targets{};
+		context->OMGetRenderTargets(static_cast<UINT>(targets.size()), targets.data(), depth.GetAddressOf());
+		target.Attach(targets[0]);
+		bool additional = false;
+		for (size_t i = 1; i < targets.size(); ++i) {
+			if (targets[i]) {
+				targets[i]->Release();
+				additional = true;
+			}
+		}
+		if (additional)
+			return Verdict::Target;
 		D3D11_RENDER_TARGET_VIEW_DESC targetDesc{};
 		if (!target)
 			return Verdict::Target;
