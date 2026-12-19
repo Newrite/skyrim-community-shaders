@@ -80,9 +80,6 @@ PS_OUTPUT main(PS_INPUT input)
 #	if defined(VSHADER)
 struct VS_INPUT
 {
-#		if defined(EXTENDED_HORIZON_INDIRECT)
-	uint Instance : SV_InstanceID;
-#		endif
 #		if defined(SPECULAR) || defined(UNDERWATER) || defined(STENCIL) || defined(SIMPLE)
 	float4 Position: POSITION0;
 #			if defined(NORMAL_TEXCOORD)
@@ -98,6 +95,10 @@ struct VS_INPUT
 #			if defined(VC)
 	float4 Color: COLOR0;
 #			endif
+#		endif
+	// Keep every native input register in place for the existing IA layout.
+#		if defined(EXTENDED_HORIZON_INDIRECT)
+	uint Instance : SV_InstanceID;
 #		endif
 };
 #	endif
