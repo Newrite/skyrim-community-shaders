@@ -55,9 +55,13 @@ public:
 		uint BoundingBoxCount;
 
 		float CameraHeightDelta;
-		float3 pad0;
+		uint32_t SkipCollisionReads;
+		float2 pad0;
 	};
 	STATIC_ASSERT_ALIGNAS_16(PerFrame);
+	static_assert(sizeof(PerFrame) == 48 && offsetof(PerFrame, SkipCollisionReads) == 36);
+
+	bool skipDisabledReads = false;
 
 	Settings settings;
 

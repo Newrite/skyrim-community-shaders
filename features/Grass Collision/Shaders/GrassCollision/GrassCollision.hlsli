@@ -12,6 +12,7 @@ namespace GrassCollision
 		uint BoundingBoxCount;
 
 		float CameraHeightDelta;
+		uint SkipCollisionReads;
 	}
 
 	const static uint TEXTURE_SIZE = 512;
@@ -144,6 +145,14 @@ namespace GrassCollision
 	{
 		float3 worldPosition = mul(World, float4(position.xyz, 1.0)).xyz;
 #endif
+		// With an empty texture the sampled height is 2048. The existing near sphere
+		// permits displacement only below that height, so both penetration amounts are zero.
+		[branch] if (SkipCollisionReads == 1) {
+			displacement = 0.0;
+			previousDisplacement = 0.0;
+			return;
+		}
+
 		float nearFactor = smoothstep(2048.0, 0.0, length(worldPosition));
 
 		if (input.Color.w > 0.0 && nearFactor > 0.0) {

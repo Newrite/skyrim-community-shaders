@@ -6,6 +6,8 @@
 #include "Utils/ActorUtils.h"
 #include "Utils/D3D.h"
 
+#include <fstream>
+
 #define I18N_KEY_PREFIX "feature.grass_collision."
 
 static constexpr uint MAX_BOUNDING_BOXES = 64;
@@ -154,6 +156,7 @@ void GrassCollision::Update()
 	static Util::FrameChecker frameChecker;
 	if (frameChecker.IsNewFrame()) {
 		PerFrame perFrameData{};
+		perFrameData.SkipCollisionReads = skipDisabledReads && !settings.EnableGrassCollision;
 
 		perFrameData.BoundingBoxCount = 0;
 
@@ -246,6 +249,8 @@ void GrassCollision::RestoreDefaultSettings()
 void GrassCollision::PostPostLoad()
 {
 	Hooks::Install();
+	skipDisabledReads = bool(std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\GrassCollisionEarlyOut.enable)"));
+	logger::info("[GRASS COLLISION] Runtime-disabled texture read skip {}", skipDisabledReads ? "enabled" : "off");
 }
 
 void GrassCollision::SetupResources()
