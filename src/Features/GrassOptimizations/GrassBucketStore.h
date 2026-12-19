@@ -107,6 +107,7 @@ public:
 	/** @brief Allocates shared cull output and assigns each visible bucket a range. */
 	bool PrepareCullOutputs(std::span<GrassBucket*> visible);
 	static bool CreateCullOutput(GrassCullBuffers& buffers, uint32_t capacity);
+	static std::unique_ptr<Buffer> CreateRawBuffer(uint64_t bytes, uint32_t bindings, uint32_t misc, const char* name);
 
 	/** @brief Shared indirect arguments for the current visible-bucket order. */
 	std::unique_ptr<Buffer> arguments;
@@ -197,8 +198,6 @@ private:
 	static void AdoptPoolGrowth(GrassPool& pool, std::shared_ptr<GrassPoolGrowth>& growth, uint32_t stride, ID3D11DeviceContext* ctx);
 
 	void RetireSlices(std::vector<std::unique_ptr<GrassInstanceSlice>>& slices);
-
-	static std::unique_ptr<Buffer> CreateRawBuffer(uint64_t bytes, uint32_t bindings, uint32_t misc, const char* name);
 
 	static std::unique_ptr<Buffer> CreateInstancePoolBuffer(uint32_t capacity);
 	static std::unique_ptr<Buffer> CreateGroupPoolBuffer(uint32_t capacity);

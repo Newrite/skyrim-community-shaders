@@ -497,6 +497,15 @@ groupshared uint DepthSlot[DepthBlockSize];
 groupshared uint DepthHistogram[DepthBinCount];
 groupshared uint DepthCount;
 
+#if defined(GRASS_WIDE_ORDER)
+RWByteAddressBuffer DepthBlocks : register(u3);
+
+uint DepthAddress(uint bucket, uint tier, uint block, uint bin)
+{
+	return (((block * BucketCount + bucket) * TierCount + tier) * DepthBinCount + bin) * 4;
+}
+#endif
+
 [numthreads(256, 1, 1)]
 void DepthOrder(uint3 id : SV_GroupID, uint threadIdx : SV_GroupIndex)
 {
@@ -511,6 +520,10 @@ void DepthOrder(uint3 id : SV_GroupID, uint threadIdx : SV_GroupIndex)
 		DepthHistogram[threadIdx] = 0;
 	GroupMemoryBarrierWithGroupSync();
 	const uint count = DepthCount;
+#if defined(GRASS_WIDE_COUNTS)
+	if (count <= DepthBlockSize)
+		return;
+#endif
 	if (first >= count)
 		return;
 
@@ -525,9 +538,34 @@ void DepthOrder(uint3 id : SV_GroupID, uint threadIdx : SV_GroupIndex)
 		const uint bin = min((uint)(saturate(depth / 12288.0) * DepthBinCount), DepthBinCount - 1);
 		uint slot;
 		InterlockedAdd(DepthHistogram[bin], 1, slot);
+#if !defined(GRASS_WIDE_COUNTS)
 		DepthSlot[j] = (bin << 16) | slot;
+#endif
 	}
 	GroupMemoryBarrierWithGroupSync();
+
+#if defined(GRASS_WIDE_COUNTS)
+	// First dispatch. Never depend on block execution order or previous data.
+	if (threadIdx < DepthBinCount)
+		DepthBlocks.Store(DepthAddress(id.x, id.y, id.z, threadIdx), DepthHistogram[threadIdx]);
+#else
+	uint earlier = 0;
+#if defined(GRASS_WIDE_ORDER)
+	// Second dispatch. Sum the histograms from all populated blocks in
+	// this tier only. Retain the previous block order within each bin.
+	const uint blocks = (count + DepthBlockSize - 1) / DepthBlockSize;
+	if (blocks > 1 && threadIdx < DepthBinCount) {
+		uint total = 0;
+		[loop] for (uint block = 0; block < blocks; ++block) {
+			const uint size = DepthBlocks.Load(DepthAddress(id.x, id.y, block, threadIdx));
+			if (block < id.z)
+				earlier += size;
+			total += size;
+		}
+		DepthHistogram[threadIdx] = total;
+	}
+	GroupMemoryBarrierWithGroupSync();
+#endif
 
 	// Never rely on wave size or on the order in which the thread groups run.
 	uint prefix = 0;
@@ -537,14 +575,20 @@ void DepthOrder(uint3 id : SV_GroupID, uint threadIdx : SV_GroupIndex)
 	}
 	GroupMemoryBarrierWithGroupSync();
 	if (threadIdx < DepthBinCount)
-		DepthHistogram[threadIdx] = prefix;
+		DepthHistogram[threadIdx] = prefix + earlier;
 	GroupMemoryBarrierWithGroupSync();
 
+#if defined(GRASS_WIDE_ORDER)
+	const uint outputBase = start - first;
+#else
+	const uint outputBase = start;
+#endif
 	[loop] for (uint k = threadIdx; k < n; k += DepthThreads) {
 		const uint slot = DepthSlot[k];
 		const uint dest = DepthHistogram[slot >> 16] + (slot & 0xFFFF);
 		const uint4 record = Compacted.Load4((start + k) * GrassInstance::RecordStride);
-		DepthRecords.Store4((start + dest) * GrassInstance::RecordStride, record);
+		DepthRecords.Store4((outputBase + dest) * GrassInstance::RecordStride, record);
 	}
+#endif
 }
 #endif

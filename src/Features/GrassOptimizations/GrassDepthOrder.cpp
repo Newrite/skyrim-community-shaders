@@ -21,12 +21,22 @@ namespace GrassDepthOrder
 			return enabled;
 		}
 
+		bool Wide()
+		{
+			static const bool wide = bool(std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\GrassDepthOrderWide.enable)"));
+			return wide;
+		}
+
 		GrassTrial trial;
 		std::mutex control;
 		std::atomic<bool> proof{}, failed{};
 		std::atomic<uint64_t> builds{}, frames{}, issued{}, skipped{}, busy{}, stale{}, invalid{}, checks{}, changed{}, written{}, positive{}, tiers{};
 		std::atomic<uint32_t> lastState{}, stencil{}, targetCount{};
-		winrt::com_ptr<ID3D11ComputeShader> shader;
+		winrt::com_ptr<ID3D11ComputeShader> shader, histogram;
+		std::unique_ptr<Buffer> scratch;
+		uint32_t allocated{};
+		std::atomic<uint32_t> blockCount{}, requested{};
+		std::atomic<uint64_t> wideDispatches{};
 		GrassCullBuffers ordered;
 		GrassTrial::Ticket active{};
 		uint32_t frame{}, nextDraw{}, ordinal{};
@@ -112,9 +122,12 @@ namespace GrassDepthOrder
 		auto result = trial.Control(args, command, available);
 		if (command == "set" && !result.contains("error")) {
 			proof = compare;
-			frames = issued = skipped = busy = stale = invalid = 0;
+			frames = issued = skipped = busy = stale = invalid = wideDispatches = 0;
+			blockCount = requested = 0;
 		}
 		result.update(nlohmann::json{
+			{ "wide", Wide() }, { "wideDispatches", wideDispatches.load() },
+			{ "blocks", blockCount.load() }, { "histogramBytes", requested.load() },
 			{ "proof", proof.load() }, { "failed", failed.load() }, { "builds", builds.load() },
 			{ "frames", frames.load() }, { "issued", issued.load() }, { "skipped", skipped.load() },
 			{ "busy", busy.load() }, { "stale", stale.load() }, { "invalid", invalid.load() },
@@ -131,6 +144,9 @@ namespace GrassDepthOrder
 		active = {};
 		prepared = false;
 		shader = nullptr;
+		histogram = nullptr;
+		scratch.reset();
+		allocated = 0;
 		ordered = {};
 		verified = {};
 		checks = changed = written = positive = tiers = 0;
@@ -169,16 +185,37 @@ namespace GrassDepthOrder
 			++invalid;
 			return;
 		}
-		ComPtr<ID3D11UnorderedAccessView> previous;
-		ctx->CSGetUnorderedAccessViews(2, 1, previous.GetAddressOf());
-		if (previous) {
+		// 64 instances per culling group, 4096 records per ordering block.
+		const uint32_t blocks = (maxGroups + 63) / 64;
+		const bool wide = Wide();
+		const uint64_t bytes = wide ? 64ull * sizeof(uint32_t) * buckets * kTierCount * blocks : 0;
+		if (wide && (blocks > 128 || bytes > (16u << 20))) {
+			++invalid;
+			return;
+		}
+		requested = static_cast<uint32_t>(bytes);
+		blockCount = blocks;
+		std::array<ID3D11UnorderedAccessView*, 2> views{};
+		const UINT slots = wide ? 2 : 1;
+		ctx->CSGetUnorderedAccessViews(2, slots, views.data());
+		if (views[0] || views[1]) {
+			for (auto* view : views)
+				if (view)
+					view->Release();
 			++busy;
 			return;
 		}
 		if (!shader) {
-			shader.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(
-				LR"(Data\Shaders\GrassOptimizations\GrassCullingCS.hlsl)", { { "GRASS_DEPTH_ORDER", "1" } }, "cs_5_0", "DepthOrder")));
-			if (!shader) {
+			constexpr auto path = LR"(Data\Shaders\GrassOptimizations\GrassCullingCS.hlsl)";
+			std::vector<std::pair<const char*, const char*>> defines{ { "GRASS_DEPTH_ORDER", "1" } };
+			if (wide)
+				defines.emplace_back("GRASS_WIDE_ORDER", "1");
+			shader.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(path, defines, "cs_5_0", "DepthOrder")));
+			if (wide) {
+				defines.emplace_back("GRASS_WIDE_COUNTS", "1");
+				histogram.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(path, defines, "cs_5_0", "DepthOrder")));
+			}
+			if (!shader || (wide && !histogram)) {
 				failed = true;
 				return;
 			}
@@ -191,13 +228,29 @@ namespace GrassDepthOrder
 				return;
 			}
 		}
-		auto* uav = ordered.records->uav.get();
-		ctx->CSSetUnorderedAccessViews(2, 1, &uav, nullptr);
+		if (bytes > allocated) {
+			try {
+				const auto capacity = std::bit_ceil(static_cast<uint32_t>(bytes));
+				scratch = GrassBucketStore::CreateRawBuffer(capacity, D3D11_BIND_UNORDERED_ACCESS, 0, "GrassOptimizations::DepthHistogram");
+				allocated = capacity;
+			} catch (...) {
+				failed = true;
+				return;
+			}
+		}
+		views[0] = ordered.records->uav.get();
+		if (wide)
+			views[1] = scratch->uav.get();
+		ctx->CSSetUnorderedAccessViews(2, slots, views.data(), nullptr);
+		if (wide && blocks > 1) {
+			ctx->CSSetShader(histogram.get(), nullptr, 0);
+			ctx->Dispatch(buckets, kTierCount, blocks);
+			++wideDispatches;
+		}
 		ctx->CSSetShader(shader.get(), nullptr, 0);
-		// Each source group covers up to 64 instances. Each output block has 4096 slots.
-		ctx->Dispatch(buckets, 3, (maxGroups + 63) / 64);
-		uav = nullptr;
-		ctx->CSSetUnorderedAccessViews(2, 1, &uav, nullptr);
+		ctx->Dispatch(buckets, kTierCount, blocks);
+		views.fill(nullptr);
+		ctx->CSSetUnorderedAccessViews(2, slots, views.data(), nullptr);
 		prepared = true;
 	}
 

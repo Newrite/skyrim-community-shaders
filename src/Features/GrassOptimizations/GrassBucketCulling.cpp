@@ -246,7 +246,9 @@ bool GrassOptimizations::DispatchCull(ID3D11DeviceContext* ctx, uint32_t& submit
 
 	// Contiguous dispatch ranges let the shader find each bucket by binary search.
 	CullDispatchCB params{ (uint32_t)cullEntries.size(), 0, 0, 0 };
+	uint32_t maxGroups{};
 	for (auto& entry : cullEntries) {
+		maxGroups = std::max(maxGroups, entry.cull.groupCount);
 		entry.dispatchStart = params.groupCount;
 		params.groupCount += entry.cull.groupCount;
 	}
@@ -270,9 +272,6 @@ bool GrassOptimizations::DispatchCull(ID3D11DeviceContext* ctx, uint32_t& submit
 	ctx->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
 	ctx->Dispatch(params.dispatchWidth, (params.groupCount + params.dispatchWidth - 1) / params.dispatchWidth, 1);
 	submittedGroups = params.groupCount;
-	uint32_t maxGroups{};
-	for (const auto& entry : cullEntries)
-		maxGroups = std::max(maxGroups, entry.cull.groupCount);
 	GrassDepthOrder::Dispatch(ctx, bucketStore.cullOutput, params.bucketCount, maxGroups);
 
 	return true;
