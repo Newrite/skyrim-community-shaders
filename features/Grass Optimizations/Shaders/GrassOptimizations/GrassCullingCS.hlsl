@@ -485,3 +485,66 @@ uint2 ResolveGroup(uint3 groupId)
 	const uint4 record = uint4(sourceIndex, GrassInstance::PackRecord(groupIndex, fade, flags), asuint(wind));
 	Compacted.Store4(slot * GrassInstance::RecordStride, record);
 }
+
+#if defined(GRASS_DEPTH_ORDER)
+// Optional entry point after GrassCullingCS. Dispatch (buckets, 3, blocks).
+// All inputs are read-only here, including the argument and compacted UAVs.
+RWByteAddressBuffer DepthRecords : register(u2);
+static const uint DepthBlockSize = 4096;
+static const uint DepthBinCount = 64;
+static const uint DepthThreads = 256;
+groupshared uint DepthSlot[DepthBlockSize];
+groupshared uint DepthHistogram[DepthBinCount];
+groupshared uint DepthCount;
+
+[numthreads(256, 1, 1)]
+void DepthOrder(uint3 id : SV_GroupID, uint threadIdx : SV_GroupIndex)
+{
+	if (id.x >= BucketCount || id.y >= TierCount)
+		return;
+
+	const CullBucket b = Buckets[id.x];
+	const uint first = id.z * DepthBlockSize;
+	if (threadIdx == 0)
+		DepthCount = Args.Load(b.ArgsOffset + id.y * ArgsStride + 4);
+	if (threadIdx < DepthBinCount)
+		DepthHistogram[threadIdx] = 0;
+	GroupMemoryBarrierWithGroupSync();
+	const uint count = DepthCount;
+	if (first >= count)
+		return;
+
+	const uint start = b.OutputOffset + id.y * b.TierStride + first;
+	const uint n = min(count - first, DepthBlockSize);
+	[loop] for (uint j = threadIdx; j < n; j += DepthThreads) {
+		const uint2 record = Compacted.Load2((start + j) * GrassInstance::RecordStride);
+		const float3 origin = Groups[b.GroupBase + (record.y & GrassInstance::RecordGroupMask)].Origin;
+		const uint2 raw = Instances.Load2(record.x * GrassInstance::Stride);
+		const float3 position = float3(f16tof32(raw.x), f16tof32(raw.x >> 16), f16tof32(raw.y)) + origin;
+		const float depth = dot(CameraViewProj[3].xyz, position - CameraPos.xyz) + CameraViewProj[3].w;
+		const uint bin = min((uint)(saturate(depth / 12288.0) * DepthBinCount), DepthBinCount - 1);
+		uint slot;
+		InterlockedAdd(DepthHistogram[bin], 1, slot);
+		DepthSlot[j] = (bin << 16) | slot;
+	}
+	GroupMemoryBarrierWithGroupSync();
+
+	// Never rely on wave size or on the order in which the thread groups run.
+	uint prefix = 0;
+	if (threadIdx < DepthBinCount) {
+		[loop] for (uint i = 0; i < threadIdx; ++i)
+			prefix += DepthHistogram[i];
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (threadIdx < DepthBinCount)
+		DepthHistogram[threadIdx] = prefix;
+	GroupMemoryBarrierWithGroupSync();
+
+	[loop] for (uint k = threadIdx; k < n; k += DepthThreads) {
+		const uint slot = DepthSlot[k];
+		const uint dest = DepthHistogram[slot >> 16] + (slot & 0xFFFF);
+		const uint4 record = Compacted.Load4((start + k) * GrassInstance::RecordStride);
+		DepthRecords.Store4((start + dest) * GrassInstance::RecordStride, record);
+	}
+}
+#endif

@@ -106,6 +106,7 @@ public:
 
 	/** @brief Allocates shared cull output and assigns each visible bucket a range. */
 	bool PrepareCullOutputs(std::span<GrassBucket*> visible);
+	static bool CreateCullOutput(GrassCullBuffers& buffers, uint32_t capacity);
 
 	/** @brief Shared indirect arguments for the current visible-bucket order. */
 	std::unique_ptr<Buffer> arguments;
@@ -201,8 +202,6 @@ private:
 
 	static std::unique_ptr<Buffer> CreateInstancePoolBuffer(uint32_t capacity);
 	static std::unique_ptr<Buffer> CreateGroupPoolBuffer(uint32_t capacity);
-
-	static bool CreateCullOutput(GrassCullBuffers& buffers, uint32_t capacity);
 
 	bool EnsureArgsCapacity(uint32_t count);
 

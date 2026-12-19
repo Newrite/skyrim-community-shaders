@@ -1,4 +1,5 @@
 #include "GrassOptimizations.h"
+#include "GrassOptimizations/GrassDepthOrder.h"
 #include "DrawSurvey.h"
 
 #include "Profiler.h"
@@ -286,6 +287,8 @@ json GrassOptimizations::Control(const json& args)
 	if (!args.is_object() || (args.contains("action") && !args["action"].is_string()))
 		return { { "ok", false }, { "error", "Expected an action string" } };
 	const auto action = args.value("action", "status");
+	if (action == "order-set" || action == "order-status" || action == "order-cancel")
+		return GrassDepthOrder::Control(args, std::string_view(action).substr(6), loaded);
 	if (action == "shared-prepare" || action == "shared-set" || action == "shared-status" || action == "shared-cancel")
 		return ControlSharedTrial(args, std::string_view(action).substr(7));
 	const auto now = steady_clock::now();
@@ -604,7 +607,8 @@ void GrassOptimizations::DrawBucket(GrassBucket& b)
 		auto offset = (b.cullSlot * kTierCount + tier) * kArgsStride;
 		if (DrawSurvey::detailed.load(std::memory_order_relaxed))
 			DrawSurvey::Grass(bucketStore.arguments->resource.get(), offset, tier, b.drawResources.diffuseTexture->name.c_str());
-		ctx->DrawIndexedInstancedIndirect(bucketStore.arguments->resource.get(), offset);
+		if (!GrassDepthOrder::Draw(ctx, bucketStore.cullOutput, tier, bucketStore.arguments->resource.get(), offset))
+			ctx->DrawIndexedInstancedIndirect(bucketStore.arguments->resource.get(), offset);
 	}
 }
 

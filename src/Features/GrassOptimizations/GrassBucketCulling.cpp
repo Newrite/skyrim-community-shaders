@@ -1,4 +1,5 @@
 #include "Features/GrassOptimizations.h"
+#include "GrassDepthOrder.h"
 #include "Features/GrassTrial.h"
 #include "Profiler.h"
 #include "State.h"
@@ -192,6 +193,7 @@ ID3D11ComputeShader* GrassOptimizations::GetAdaptiveCullCS()
 
 void GrassOptimizations::ClearSharedTrialShaders()
 {
+	GrassDepthOrder::Clear();
 	sharedTrial.Control(json::object(), "cancel", false);
 	plainTrialCullCS = nullptr;
 	plainTrialAdaptiveCullCS = nullptr;
@@ -268,6 +270,10 @@ bool GrassOptimizations::DispatchCull(ID3D11DeviceContext* ctx, uint32_t& submit
 	ctx->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
 	ctx->Dispatch(params.dispatchWidth, (params.groupCount + params.dispatchWidth - 1) / params.dispatchWidth, 1);
 	submittedGroups = params.groupCount;
+	uint32_t maxGroups{};
+	for (const auto& entry : cullEntries)
+		maxGroups = std::max(maxGroups, entry.cull.groupCount);
+	GrassDepthOrder::Dispatch(ctx, bucketStore.cullOutput, params.bucketCount, maxGroups);
 
 	return true;
 }
