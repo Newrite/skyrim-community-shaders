@@ -344,10 +344,63 @@ uint CullInstance(uint idx, GrassInstance::CullGroup group, out float2 wind, out
 	return tier;
 }
 
+#ifdef GRASS_SHARED_LOOKUP
+static const uint InvalidBucket = 0xffffffffu;
+groupshared uint2 SharedGroupLocation;
+
+uint2 ResolveGroup(uint3 groupId)
+{
+	const uint dispatchIdx = groupId.y * DispatchRowWidth + groupId.x;
+	bool activeGroup = dispatchIdx < DispatchGroupCount;
+	uint groupIdx = 0;
+	uint bucketIndex = InvalidBucket;
+	uint groupIndex = 0;
+
+	if (activeGroup) {
+		uint first = 0;
+		uint last = BucketCount - 1;
+		[loop] while (first < last)
+		{
+			const uint mid = (first + last + 1) >> 1;
+			if (Buckets[mid].DispatchStart <= dispatchIdx)
+				first = mid;
+			else
+				last = mid - 1;
+		}
+
+		bucketIndex = first;
+		Bucket = Buckets[first];
+		groupIdx = dispatchIdx - Bucket.DispatchStart;
+		activeGroup = groupIdx < Bucket.GroupCount;
+	}
+
+	if (activeGroup) {
+		uint lo = 0;
+		uint hi = Bucket.SliceCount - 1;
+		[loop] while (lo < hi)
+		{
+			const uint mid = (lo + hi + 1) >> 1;
+			if (SliceTable[Bucket.SliceTableOffset + mid].y <= groupIdx)
+				lo = mid;
+			else
+				hi = mid - 1;
+		}
+
+		const uint2 run = SliceTable[Bucket.SliceTableOffset + lo];
+		groupIndex = run.x + (groupIdx - run.y);
+	}
+	return uint2(activeGroup ? bucketIndex : InvalidBucket, groupIndex);
+}
+#endif
+
 [numthreads(64, 1, 1)] void main(uint3 groupId : SV_GroupID, uint threadIdx : SV_GroupIndex) {
 	if (threadIdx < TierCount)
 		GroupTierCount[threadIdx] = 0;
 
+#ifdef GRASS_SHARED_LOOKUP
+	if (threadIdx == 0)
+		SharedGroupLocation = ResolveGroup(groupId);
+#endif
 	GroupMemoryBarrierWithGroupSync();
 
 	uint tier = TierCulled;
@@ -357,6 +410,15 @@ uint CullInstance(uint idx, GrassInstance::CullGroup group, out float2 wind, out
 	uint flags = 0;
 
 	GrassInstance::CullGroup group = (GrassInstance::CullGroup)0;
+#ifdef GRASS_SHARED_LOOKUP
+	const uint2 location = SharedGroupLocation;
+	const bool activeGroup = location.x != InvalidBucket;
+	if (activeGroup) {
+		Bucket = Buckets[location.x];
+		groupIndex = location.y;
+		group = Groups[Bucket.GroupBase + groupIndex];
+	}
+#else
 	const uint dispatchIdx = groupId.y * DispatchRowWidth + groupId.x;
 	bool activeGroup = dispatchIdx < DispatchGroupCount;
 	uint groupIdx = 0;
@@ -394,6 +456,8 @@ uint CullInstance(uint idx, GrassInstance::CullGroup group, out float2 wind, out
 		groupIndex = run.x + (groupIdx - run.y);
 		group = Groups[Bucket.GroupBase + groupIndex];
 	}
+
+#endif
 
 	if (activeGroup && threadIdx < group.Count)
 		tier = CullInstance(group.SourceStart + threadIdx, group, wind, fade, flags);

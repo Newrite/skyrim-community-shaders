@@ -2,6 +2,8 @@
 #include "Profiler.h"
 #include "State.h"
 
+#include <fstream>
+
 void GrassOptimizations::CullGrass(const RE::NiCamera* camera, const CullView& view)
 {
 	auto* ctx = globals::d3d::context;
@@ -124,10 +126,34 @@ void GrassOptimizations::CullGrass(const RE::NiCamera* camera, const CullView& v
 	UploadCullState(ctx, params, static_cast<float>(screenHeight), view.perFrameProjection && !viewFrustum.bOrtho);
 }
 
+namespace
+{
+	ID3D11ComputeShader* CompileCull(bool adaptive)
+	{
+		static const bool share = [] {
+			const bool enabled = bool(std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\GrassSharedLookup.enable)"));
+			logger::info("[GRASS OPTIMIZATIONS] Per-group lookup {}", enabled ? "enabled" : "off");
+			return enabled;
+		}();
+		std::vector<std::pair<const char*, const char*>> defines;
+		if (adaptive)
+			defines.emplace_back("GRASS_ADAPTIVE_LOD", "1");
+		constexpr auto path = LR"(Data\Shaders\GrassOptimizations\GrassCullingCS.hlsl)";
+		if (share) {
+			defines.emplace_back("GRASS_SHARED_LOOKUP", "1");
+			if (auto* shared = Util::CompileShader(path, defines, "cs_5_0"))
+				return static_cast<ID3D11ComputeShader*>(shared);
+			logger::warn("[GRASS OPTIMIZATIONS] Per-group lookup failed to compile, using baseline");
+			defines.pop_back();
+		}
+		return static_cast<ID3D11ComputeShader*>(Util::CompileShader(path, defines, "cs_5_0"));
+	}
+}
+
 ID3D11ComputeShader* GrassOptimizations::GetCullCS()
 {
 	if (!cullCS && !cullCSFailed) {
-		cullCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\GrassOptimizations\\GrassCullingCS.hlsl", {}, "cs_5_0")));
+		cullCS.attach(CompileCull(false));
 		if (!cullCS) {
 			cullCSFailed = true;
 			logger::error("[GRASS OPTIMIZATIONS] cull CS load failed; optimized drawing disabled");
@@ -140,8 +166,7 @@ ID3D11ComputeShader* GrassOptimizations::GetCullCS()
 ID3D11ComputeShader* GrassOptimizations::GetAdaptiveCullCS()
 {
 	if (!adaptiveCullCS && !adaptiveCullCSFailed) {
-		adaptiveCullCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(
-			L"Data\\Shaders\\GrassOptimizations\\GrassCullingCS.hlsl", { { "GRASS_ADAPTIVE_LOD", "1" } }, "cs_5_0")));
+		adaptiveCullCS.attach(CompileCull(true));
 		adaptiveCullCSFailed = !adaptiveCullCS;
 		if (adaptiveCullCSFailed)
 			logger::warn("[GRASS OPTIMIZATIONS] adaptive cull shader unavailable; using configured LOD thresholds");
