@@ -72,6 +72,21 @@ namespace WaterPackets
 		}
 
 		D3D11_BUFFER_DESC desc{};
+		std::array<uint32_t, Capacity> identity{};
+		for (uint32_t i = 0; i < Capacity; ++i)
+			identity[i] = i;
+		D3D11_SUBRESOURCE_DATA init{ identity.data() };
+		desc.ByteWidth = sizeof(identity);
+		desc.Usage = D3D11_USAGE_IMMUTABLE;
+		desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+		desc.StructureByteStride = sizeof(uint32_t);
+		ComPtr<ID3D11Buffer> idBuffer;
+		ComPtr<ID3D11ShaderResourceView> idView;
+		if (FAILED(device->CreateBuffer(&desc, &init, idBuffer.GetAddressOf())) ||
+			FAILED(device->CreateShaderResourceView(idBuffer.Get(), nullptr, idView.GetAddressOf())))
+			return false;
+		desc = {};
 		desc.ByteWidth = 2 * ArgumentBytes;
 		desc.Usage = D3D11_USAGE_DEFAULT;
 		desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
@@ -101,6 +116,7 @@ namespace WaterPackets
 		membership_ = std::move(membership);
 		order_ = std::move(order);
 		phaseOrder_ = std::move(phaseOrder);
+		identity_ = std::move(idView);
 		arguments_ = std::move(arguments);
 		parameters_ = std::move(parameters);
 		return true;
@@ -117,11 +133,12 @@ namespace WaterPackets
 	{
 		pending_ = 0;
 		token_ = 0;
+		directRange_ = {};
 		counts_ = {};
 	}
 
 	bool Backend::Prepare(uint64_t token, DrawRange range, std::span<const Tile> tiles,
-		std::span<const uint32_t> membership, uint32_t phaseMask, bool certified)
+		std::span<const uint32_t> membership, uint32_t phaseMask, bool certified, bool direct)
 	{
 		Invalidate();
 		++stats_.inspected;
@@ -143,7 +160,7 @@ namespace WaterPackets
 		}
 		std::array<uint32_t, 2> count{};
 		for (uint32_t mask : membership) {
-			if (mask & ~phaseMask) {
+			if ((mask & ~phaseMask) || (direct && mask != phaseMask)) {
 				++stats_.invalidSelection;
 				return false;
 			}
@@ -177,8 +194,8 @@ namespace WaterPackets
 			return true;
 		};
 		if (!upload(tiles_.buffer.Get(), tiles.data(), tiles.size_bytes()) ||
-			!upload(membership_.buffer.Get(), membership.data(), membership.size_bytes()) ||
-			!upload(parameters_.Get(), &params, sizeof(params))) {
+			(!direct && (!upload(membership_.buffer.Get(), membership.data(), membership.size_bytes()) ||
+				!upload(parameters_.Get(), &params, sizeof(params))))) {
 			++stats_.mappingFailure;
 			return false;
 		}
@@ -198,6 +215,15 @@ namespace WaterPackets
 		if (u0 || u1 || predicate) {
 			++stats_.busyCompute;
 			return false;
+		}
+		// Dense control. Bind an immutable ordinal stream and pass the
+		// known instance count to IA without issuing a compute dispatch.
+		if (direct) {
+			token_ = token;
+			directRange_ = range;
+			counts_ = count;
+			pending_ = phaseMask;
+			return true;
 		}
 		ComPtr<ID3D11ComputeShader> oldShader;
 		ComPtr<ID3D11Buffer> oldCB;
@@ -236,7 +262,7 @@ namespace WaterPackets
 	bool Backend::CheckArguments(uint64_t token, Phase phase, DrawRange expected)
 	{
 		const auto index = static_cast<uint32_t>(phase);
-		if (!device_ || index >= 2 || !token || token != token_ || !(pending_ & (1u << index)))
+		if (directRange_.indexCount || !device_ || index >= 2 || !token || token != token_ || !(pending_ & (1u << index)))
 			return false;
 		D3D11_BUFFER_DESC desc{};
 		desc.ByteWidth = 2 * ArgumentBytes;
@@ -308,12 +334,17 @@ namespace WaterPackets
 		}
 
 		pending_ &= ~(1u << index);
-		ID3D11ShaderResourceView* inputs[]{ tiles_.srv.Get(), phaseOrder_[index].Get() };
+		ID3D11ShaderResourceView* inputs[]{ tiles_.srv.Get(), directRange_.indexCount ? identity_.Get() : phaseOrder_[index].Get() };
 		context_->VSSetShader(vs, nullptr, 0);
 		context_->PSSetShader(ps, nullptr, 0);
 		context_->VSSetShaderResources(MatrixRegister, 2, inputs);
 		context_->PSSetShaderResources(MatrixRegister, 1, inputs);
-		context_->DrawIndexedInstancedIndirect(arguments_.buffer.Get(), index * ArgumentBytes);
+		if (directRange_.indexCount) {
+			context_->DrawIndexedInstanced(directRange_.indexCount, counts_[index], directRange_.startIndex, directRange_.baseVertex, 0);
+			++stats_.directDraws;
+		} else {
+			context_->DrawIndexedInstancedIndirect(arguments_.buffer.Get(), index * ArgumentBytes);
+		}
 		ID3D11ShaderResourceView* clear[2]{};
 		context_->VSSetShaderResources(MatrixRegister, 2, clear);
 		context_->PSSetShaderResources(MatrixRegister, 1, clear);

@@ -51,7 +51,7 @@ namespace WaterPackets
 		uint64_t mappingFailure{};
 		uint64_t staleOrDuplicateDraw{};
 		uint64_t busyCompute{}, badDevice{}, badReadback{}, verifiedArgs{};
-		uint64_t dispatches{};
+		uint64_t dispatches{}, directDraws{};
 		std::array<uint64_t, 2> draws{};
 		std::array<uint64_t, 2> represented{};
 	};
@@ -71,7 +71,7 @@ namespace WaterPackets
 		// order, with bit 0 for mask and bit 1 for color. Sharing one Prepare
 		// requires that both per-phase subsequences preserve the supplied order.
 		bool Prepare(uint64_t token, DrawRange, std::span<const Tile>,
-			std::span<const uint32_t> membership, uint32_t phaseMask, bool certified);
+			std::span<const uint32_t> membership, uint32_t phaseMask, bool certified, bool direct = false);
 
 		// Called after one representative native geometry setup and pipeline
 		// commit, in the same position in the target phase. The shader pair
@@ -94,6 +94,8 @@ namespace WaterPackets
 		ComPtr<ID3D11Device> device_;
 		Stream tiles_, membership_, order_, arguments_;
 		std::array<ComPtr<ID3D11ShaderResourceView>, 2> phaseOrder_;
+		ComPtr<ID3D11ShaderResourceView> identity_;
+		DrawRange directRange_{};
 		ComPtr<ID3D11Buffer> parameters_;
 		std::array<uint32_t, 2> counts_{};
 		uint64_t token_{};

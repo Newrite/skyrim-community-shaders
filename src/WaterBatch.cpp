@@ -33,7 +33,7 @@ namespace WaterBatch
 		using WaterNative::Scope;
 		using Json = nlohmann::json;
 		using Context = ID3D11DeviceContext;
-		enum class Run : uint32_t { Off, Audit, Plain, Args, Single, Mask, Both, Zero, Early, Combined, ProofMask, ProofColor, ProofZero, GridAudit };
+		enum class Run : uint32_t { Off, Audit, Plain, Args, Single, Mask, Both, Zero, Early, Combined, ProofMask, ProofColor, ProofZero, GridAudit, Direct, ProofDirectMask, ProofDirectColor };
 		std::atomic<Run> request{ Run::Off };
 		std::atomic_uint remaining{};
 		uint32_t limit{ 2 };
@@ -364,7 +364,7 @@ namespace WaterBatch
 
 		bool Proof()
 		{
-			return run == Run::ProofMask || run == Run::ProofColor;
+			return run == Run::ProofMask || run == Run::ProofColor || run == Run::ProofDirectMask || run == Run::ProofDirectColor;
 		}
 		thread_local uint32_t tried{};
 
@@ -571,7 +571,8 @@ namespace WaterBatch
 			const auto token = ++epoch;
 			const WaterPackets::DrawRange range{ 6, 0, 0 };
 			const bool ready = gpu.packet.Prepare(token, range, std::span(group.tiles).first(count),
-				std::span(group.selection).first(count), bit, true);
+				std::span(group.selection).first(count), bit, true,
+				run == Run::Direct || run == Run::ProofDirectMask || run == Run::ProofDirectColor);
 			bool replaced = false;
 			if (ready && run == Run::Args) {
 				program.checked = gpu.packet.CheckArguments(token, phase, range);
@@ -725,7 +726,7 @@ namespace WaterBatch
 				{ "notCompiled", stats.compile }, { "breaks", stats.breaks }, { "runs", stats.runs },
 				{ "flagBreaks", stats.flagBreaks }, { "singletons", stats.singletons },
 				{ "grouped", stats.grouped }, { "longest", stats.longest }, { "replayed", stats.replayed },
-				{ "dispatches", p.dispatches }, { "draws", p.draws }, { "represented", p.represented },
+				{ "directDraws", p.directDraws }, { "dispatches", p.dispatches }, { "draws", p.draws }, { "represented", p.represented },
 				{ "resourceFailures", p.mappingFailure + p.resourcesUnavailable + p.invalidSelection + p.unsupported + p.badDevice + p.badReadback },
 				{ "lastVS", stats.exampleVS }, { "lastPS", stats.examplePS }, { "stride", stats.exampleStride },
 				{ "flags", stats.exampleFlags }
@@ -943,7 +944,7 @@ namespace WaterBatch
 			internal = false;
 			return true;
 		}
-		if (Proof() && (run == Run::ProofMask) != (scope->phase == Phase::Mask))
+		if (Proof() && (run == Run::ProofMask || run == Run::ProofDirectMask) != (scope->phase == Phase::Mask))
 			return false;
 		if ((run == Run::Mask && scope->phase != Phase::Mask) || (tried & WaterPackets::PhaseBit(scope->phase)))
 			return false;
@@ -1058,6 +1059,12 @@ namespace WaterBatch
 				selected = Run::Mask;
 			else if (mode == "both")
 				selected = Run::Both;
+			else if (mode == "direct")
+				selected = Run::Direct;
+			else if (mode == "proof-direct-mask" && count == 1)
+				selected = Run::ProofDirectMask;
+			else if (mode == "proof-direct-color" && count == 1)
+				selected = Run::ProofDirectColor;
 			else if (mode == "proof-zero" && count == 1)
 				selected = Run::ProofZero;
 			else if (mode == "proof-mask" && count == 1)
