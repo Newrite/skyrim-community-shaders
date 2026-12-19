@@ -1,3 +1,4 @@
+#include "Features/ExtendedHorizon/WaterZeroPass.h"
 #include "ShaderCache.h"
 #include "Globals.h"
 #include "ShaderFileWatcher.h"
@@ -3132,6 +3133,10 @@ namespace SIE
 					newShader->shader->Release();
 				}
 			} else {
+				if (shader.shaderType == RE::BSShader::Type::Water) {
+					WaterZeroPass::CertifyVertexShader(REX::W32::AsReal(newShader->shader),
+						{ static_cast<const std::byte*>(shaderBlob->GetBufferPointer()), shaderBlob->GetBufferSize() });
+				}
 				std::lock_guard lockGuard(vertexShadersMutex);
 				auto& entry = vertexShaders[static_cast<size_t>(shader.shaderType.get())][descriptor];
 				if (entry && entry->shader)
@@ -3163,6 +3168,10 @@ namespace SIE
 					newShader->shader->Release();
 				}
 			} else {
+				if (shader.shaderType == RE::BSShader::Type::Water && descriptor == 0x3002) {
+					WaterZeroPass::CertifyPixelShader(REX::W32::AsReal(newShader->shader),
+						{ static_cast<const std::byte*>(shaderBlob->GetBufferPointer()), shaderBlob->GetBufferSize() });
+				}
 				std::lock_guard lockGuard(pixelShadersMutex);
 				auto& entry = pixelShaders[static_cast<size_t>(shader.shaderType.get())][descriptor];
 				if (entry && entry->shader)
