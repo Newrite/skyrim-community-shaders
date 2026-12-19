@@ -356,11 +356,6 @@ namespace WaterBatch
 			bool certified{};
 		};
 		Group group{};
-		struct Consumed
-		{
-			uint32_t i{}, count{}, flags{}, technique{}, frame{};
-		};
-		thread_local Consumed consumed;
 		thread_local uint32_t zeroCleanFrames{}, zeroSeen{}, zeroMatched{};
 		thread_local Consumed mirror;
 		WaterProof::Targets targetsForProof;
@@ -704,6 +699,7 @@ namespace WaterBatch
 		}
 		immediate = c;
 		run = next;
+		auditDraws = run == Run::Audit;
 		tried = 0;
 		zeroSeen = zeroMatched = 0;
 		consumed = {};
@@ -733,6 +729,7 @@ namespace WaterBatch
 		++stats.frames;
 		const bool done = request.load(std::memory_order_acquire) == Run::Off || remaining.fetch_sub(1) <= 1;
 		run = Run::Off;
+		auditDraws = false;
 		immediate = nullptr;
 		if (done) {
 			std::scoped_lock lock(reportMutex);

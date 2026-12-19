@@ -23,7 +23,6 @@ namespace WaterNative
 			Payload payload{};
 			Counters stats{};
 			uint64_t serial{};
-			uint32_t depth{};
 			bool reserved{};
 			bool specular{};
 			bool vertex{};
@@ -136,11 +135,11 @@ namespace WaterNative
 
 	NativePass::NativePass(RE::BSRenderPass* pass, uint32_t technique, bool alpha, uint32_t flags)
 	{
-		if (thread.depth == 0 && (mode.load(std::memory_order_acquire) == WaterPackets::Mode::Off ||
+		if (scopeDepth == 0 && (mode.load(std::memory_order_acquire) == WaterPackets::Mode::Off ||
 			(onlySpecular.load(std::memory_order_relaxed) && technique != 0x5C003073)))
 			return;
 		opened_ = true;
-		if (thread.depth++ != 0) {
+		if (scopeDepth++ != 0) {
 			thread.invalid = true;
 			return;
 		}
@@ -164,7 +163,7 @@ namespace WaterNative
 
 	NativePass::~NativePass()
 	{
-		if (!opened_ || --thread.depth != 0)
+		if (!opened_ || --scopeDepth != 0)
 			return;
 		if (thread.reserved && (thread.invalid || !thread.vertex ||
 			(thread.scope.phase == WaterPackets::Phase::Color && !thread.pixel)))
@@ -176,7 +175,7 @@ namespace WaterNative
 	// Capture the last write at Unmap. Never reuse mapped memory after this edge.
 	void CaptureMaterial(bool pixel, ID3D11Resource* supplied)
 	{
-		if (!thread.reserved || thread.depth != 1 || thread.invalid || !supplied)
+		if (!thread.reserved || scopeDepth != 1 || thread.invalid || !supplied)
 			return;
 		auto& p = thread.payload;
 		const auto read = [&](auto* shader, auto& dst, auto& amount, auto& resource) {
@@ -253,7 +252,7 @@ namespace WaterNative
 
 	void CaptureGeometry(bool pixel, ID3D11Resource* supplied)
 	{
-		if (!thread.reserved || thread.depth != 1 || thread.invalid)
+		if (!thread.reserved || scopeDepth != 1 || thread.invalid)
 			return;
 		const auto* state = globals::state;
 		auto& result = thread.payload;
@@ -302,12 +301,12 @@ namespace WaterNative
 
 	const Scope* Specular()
 	{
-		return thread.depth == 1 && thread.specular ? &thread.scope : nullptr;
+		return scopeDepth == 1 && thread.specular ? &thread.scope : nullptr;
 	}
 
 	const Scope* Current(Payload& output)
 	{
-		if (!thread.reserved || thread.depth != 1 || thread.invalid || !thread.vertex ||
+		if (!thread.reserved || scopeDepth != 1 || thread.invalid || !thread.vertex ||
 			(thread.scope.phase == WaterPackets::Phase::Color && !thread.pixel) ||
 		    thread.payload.serial || thread.scope.nativeFrame != globals::state->frameCount)
 			return nullptr;

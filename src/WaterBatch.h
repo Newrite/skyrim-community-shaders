@@ -15,6 +15,14 @@ namespace RE
 
 namespace WaterBatch
 {
+	struct Consumed
+	{
+		uint32_t i{}, count{}, flags{}, technique{}, frame{};
+	};
+	// Cheap gates for the two high-frequency hooks. Do not lose the
+	// expected next pass or allow a nested non-water draw to reuse a scope.
+	inline thread_local Consumed consumed{};
+	inline thread_local bool auditDraws{};
 	using IndexedCall = void (*)(ID3D11DeviceContext*, uint32_t, uint32_t, int32_t);
 	void RecordPixelReads(ID3D11PixelShader*, ID3D10Blob*);
 	bool Busy() noexcept;

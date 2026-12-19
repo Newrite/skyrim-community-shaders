@@ -9,6 +9,7 @@ namespace RE
 
 namespace WaterNative
 {
+	inline thread_local uint32_t scopeDepth{};
 	struct Scope
 	{
 		uint64_t serial;

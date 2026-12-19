@@ -7,6 +7,7 @@
 #include "LabInstances.h"
 #include "LiveStream.h"
 #include "WaterBatch.h"
+#include "Features/ExtendedHorizon/WaterNative.h"
 #include <wrl/client.h>
 #include "ShadowLab.h"
 
@@ -354,7 +355,7 @@ namespace DrawSurvey
 		{
 			static void WINAPI thunk(Context* ctx, UINT n, UINT first, INT base)
 			{
-				if (trial == Trial::Water && ctx == immediate &&
+				if (trial == Trial::Water && ctx == immediate && (WaterNative::scopeDepth || WaterBatch::auditDraws) &&
 					WaterBatch::Indexed(ctx, n, first, base, [](Context* c, uint32_t count, uint32_t begin, int32_t offset) {
 						Indexed::func(c, count, begin, offset);
 					}))
