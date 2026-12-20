@@ -39,6 +39,8 @@ namespace GrassSamples
 		D3D11_QUERY_DATA_PIPELINE_STATISTICS stats{};
 		UINT64 samples{};
 		UINT bucket{}, tier{}, descriptor{}, func{}, write{};
+		UINT filter{}, aniso{}, format{}, width{}, height{}, levels{};
+		float mipBias{};
 		bool replaced{};
 		std::string texture;
 	};
@@ -76,6 +78,8 @@ namespace GrassSamples
 			const auto& c = s.stats;
 			rows.push_back({
 				{ "bucket", s.bucket }, { "tier", s.tier }, { "texture", s.texture },
+				{ "filter", s.filter }, { "aniso", s.aniso }, { "samplerBias", s.mipBias },
+				{ "format", s.format }, { "width", s.width }, { "height", s.height }, { "levels", s.levels },
 				{ "descriptor", s.descriptor }, { "func", s.func }, { "write", s.write }, { "ordered", s.replaced },
 				{ "ia", c.IAPrimitives }, { "vertices", c.IAVertices }, { "vs", c.VSInvocations },
 				{ "ps", c.PSInvocations }, { "clipIn", c.CInvocations }, { "clipOut", c.CPrimitives }, { "passed", s.samples }
@@ -147,6 +151,33 @@ namespace GrassSamples
 		}
 		s.func = depth.DepthEnable ? static_cast<UINT>(depth.DepthFunc) : 0u;
 		s.write = static_cast<UINT>(depth.DepthWriteMask);
+		winrt::com_ptr<ID3D11SamplerState> sampler;
+		ctx->PSGetSamplers(0, 1, sampler.put());
+		D3D11_SAMPLER_DESC samplerDesc{};
+		if (sampler)
+			sampler->GetDesc(&samplerDesc);
+		s.filter = static_cast<UINT>(samplerDesc.Filter);
+		s.aniso = samplerDesc.MaxAnisotropy;
+		s.mipBias = samplerDesc.MipLODBias;
+		winrt::com_ptr<ID3D11ShaderResourceView> view;
+		ctx->PSGetShaderResources(0, 1, view.put());
+		s.format = s.width = s.height = s.levels = 0;
+		if (view) {
+			D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+			view->GetDesc(&desc);
+			s.format = static_cast<UINT>(desc.Format);
+			if (desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D) {
+				winrt::com_ptr<ID3D11Resource> resource;
+				view->GetResource(resource.put());
+				if (const auto tex = resource.try_as<ID3D11Texture2D>()) {
+					D3D11_TEXTURE2D_DESC td{};
+					tex->GetDesc(&td);
+					s.width = td.Width;
+					s.height = td.Height;
+					s.levels = desc.Texture2D.MipLevels;
+				}
+			}
+		}
 		s.descriptor = descriptor;
 		s.tier = tier;
 		s.bucket = bucket;
