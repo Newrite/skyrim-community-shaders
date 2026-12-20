@@ -1,5 +1,8 @@
 #include "WaterBatch.h"
 
+#include "DrawSurvey.h"
+#include "Features/ExtendedHorizon/WaterSkirtSequence.h"
+
 #include "Features/ExtendedHorizon/WaterGridProof.h"
 #include "Features/ExtendedHorizon/WaterNative.h"
 #include "Features/ExtendedHorizon/WaterOperands.h"
@@ -783,6 +786,127 @@ namespace WaterBatch
 				{ "flags", stats.exampleFlags }
 			};
 		}
+
+		bool Automatic()
+		{
+			if (!DrawSurvey::WaterInstalled())
+				return false;
+			static const bool enabled = REL::Module::get().version() == SKSE::RUNTIME_SSE_1_5_97 &&
+				!DrawSurvey::EnabledAtStartup() &&
+				bool(std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\WaterSkirtAuto.enable)"));
+			return enabled;
+		}
+
+		WaterSkirt::Sequence sequence;
+		std::atomic<uint64_t> pauseUntil{}, bypassed{};
+		struct Progress
+		{
+			uint64_t frames{}, audits{}, plain{}, arguments{}, singles{}, pairs{}, applied{};
+			uint64_t mask{}, color{}, dispatch{}, represented{}, skipped{}, zero{}, additive{};
+			uint64_t failures{}, unqualified{}, broken{};
+			uint32_t phase{};
+			bool disabled{};
+		};
+		Progress progress;
+
+		Run StartupStep()
+		{
+			using WaterSkirt::Step;
+			if (sequence.disabled)
+				return Run::Off;
+			if (globals::state->IsMainOrLoadingMenuOpen()) {
+				sequence.Reset();
+				zeroCleanFrames = 0;
+				return Run::Off;
+			}
+			if (pauseUntil.load(std::memory_order_relaxed) > GetTickCount64()) {
+				++bypassed;
+				return Run::Off;
+			}
+			if (!sequence.Ready())
+				return Run::Off;
+
+			limit = sequence.step == Step::Pair ? 2 : capacity;
+			switch (sequence.step) {
+			case Step::Audit: return Run::Audit;
+			case Step::Plain: return Run::Plain;
+			case Step::Args: return Run::Args;
+			case Step::Single: return Run::Single;
+			case Step::Pair: return Run::Both;
+			case Step::Combined: return zeroCleanFrames >= 2 ? Run::Combined : Run::Both;
+			default: return Run::Off;
+			}
+		}
+
+		void FinishAutomatic()
+		{
+			using WaterSkirt::Step;
+			const auto step = sequence.step;
+			const auto& p = gpu.packet.Counters();
+			const auto submitted = p.draws[0] + p.draws[1];
+			const auto tiles = p.represented[0] + p.represented[1];
+			const bool both = p.draws[0] && p.draws[1];
+			const bool observed = stats.scopes || stats.zeroHeads || zeroSeen;
+			const bool bad = stats.brokenChain || stats.replayed || p.badDevice || p.badReadback ||
+				p.mappingFailure || p.resourcesUnavailable || p.invalidSelection || p.staleOrDuplicateDraw ||
+				tiles != submitted + stats.skippedSetup || p.dispatches != submitted + p.verifiedArgs;
+			const bool clean = stats.runs >= 2 && stats.runs == stats.certified && stats.mask && stats.color &&
+				stats.predictions == stats.exact && stats.predictions == stats.compatible &&
+				!stats.changedReadPS && !stats.missingProgram && !stats.shader && !stats.signature && !stats.compile;
+			sequence.Transition({
+				bad, observed, clean, stats.plain == 2, p.verifiedArgs == 2,
+				both && submitted == 2 && tiles == 2, both && submitted == 2 && stats.skippedSetup == 2,
+				stats.skippedSetup != 0, stats.unqualified != 0 || stats.shader != 0 || stats.signature != 0 || stats.compile != 0 });
+			std::scoped_lock lock(reportMutex);
+			++progress.frames;
+			progress.audits += step == Step::Audit;
+			progress.plain += stats.plain;
+			progress.arguments += p.verifiedArgs;
+			progress.singles += step == Step::Single && both;
+			progress.pairs += step == Step::Pair && both;
+			progress.phase = static_cast<uint32_t>(sequence.step);
+			progress.disabled = sequence.disabled;
+			progress.failures += bad;
+			progress.broken += stats.brokenChain;
+			progress.unqualified += stats.unqualified;
+			if (bad)
+				logger::warn("[Water Packets] Submission check failed, disabling automatic skirt");
+			if (step == Step::Combined) {
+				progress.mask += p.draws[0];
+				progress.color += p.draws[1];
+				progress.dispatch += p.dispatches;
+				progress.represented += tiles;
+				progress.skipped += stats.skippedSetup;
+				progress.zero += stats.zeroSkipped;
+				progress.additive += stats.zeroSetup;
+				if (stats.skippedSetup && ++progress.applied == 1)
+					logger::info("[Water Packets] First automatic skirt, {} tiles, {} packets, {} zero draws", tiles, submitted, stats.zeroSkipped);
+			}
+		}
+
+		Json AutoReport(const Json& args, const std::string& action)
+		{
+			if (action == "auto-pause") {
+				if (!args.contains("seconds") || !args["seconds"].is_number_integer() ||
+					args["seconds"] < 1 || args["seconds"] > 120)
+					return { { "error", "Expected seconds in 1..120" } };
+				pauseUntil = GetTickCount64() + 1000ull * args["seconds"].get<uint32_t>();
+			} else if (action == "auto-resume") {
+				pauseUntil = 0;
+			} else if (action != "status") {
+				return { { "error", "Automatic skirt active" } };
+			}
+			return {
+				{ "state", "automatic" }, { "paused", pauseUntil > GetTickCount64() }, { "bypassed", bypassed.load() },
+				{ "phase", progress.phase }, { "disabled", progress.disabled }, { "frames", progress.frames },
+				{ "audits", progress.audits }, { "plain", progress.plain }, { "verifiedArgs", progress.arguments },
+				{ "singles", progress.singles }, { "pairs", progress.pairs }, { "applied", progress.applied },
+				{ "mask", progress.mask }, { "color", progress.color }, { "dispatches", progress.dispatch },
+				{ "represented", progress.represented }, { "skippedSetup", progress.skipped },
+				{ "zeroSkipped", progress.zero }, { "zeroSetup", progress.additive },
+				{ "failures", progress.failures }, { "brokenChain", progress.broken }, { "unqualified", progress.unqualified }
+			};
+		}
 	}
 
 	void RecordPixelReads(ID3D11PixelShader* ps, ID3D10Blob* blob)
@@ -793,15 +917,18 @@ namespace WaterBatch
 		}
 	}
 
-	bool Busy() noexcept { return busy.load(std::memory_order_acquire) || request.load(std::memory_order_acquire) != Run::Off; }
+	bool Busy() noexcept { return Automatic() || busy.load(std::memory_order_acquire) || request.load(std::memory_order_acquire) != Run::Off; }
 	bool Active() noexcept { return run != Run::Off; }
 
 	void BeginFrame(Context* c)
 	{
-		auto next = request.load(std::memory_order_acquire);
-		if (next == Run::Off || !c)
+		if (!c)
 			return;
-		if (!busy.exchange(true, std::memory_order_acq_rel)) {
+		const bool automatic = Automatic();
+		auto next = automatic ? StartupStep() : request.load(std::memory_order_acquire);
+		if (next == Run::Off)
+			return;
+		if (automatic || !busy.exchange(true, std::memory_order_acq_rel)) {
 			stats = {};
 			WaterNative::ClearCounters();
 			gpu.packet.ClearCounters();
@@ -811,7 +938,7 @@ namespace WaterBatch
 		}
 		// Cancelling during Present must finalize the previous window even
 		// though there is no active draw between EndFrame and BeginFrame.
-		if (cancelling.load(std::memory_order_acquire)) {
+		if (!automatic && cancelling.load(std::memory_order_acquire)) {
 			std::scoped_lock lock(reportMutex);
 			report = Result();
 			request.store(Run::Off, std::memory_order_release);
@@ -861,6 +988,13 @@ namespace WaterBatch
 		}
 		WaterNative::Configure(WaterPackets::Mode::Off);
 		++stats.frames;
+		if (Automatic()) {
+			FinishAutomatic();
+			run = Run::Off;
+			auditDraws = false;
+			immediate = nullptr;
+			return;
+		}
 		const bool done = cancelling.load(std::memory_order_acquire) ||
 			request.load(std::memory_order_acquire) == Run::Off || remaining.fetch_sub(1) <= 1;
 		run = Run::Off;
@@ -1133,6 +1267,8 @@ namespace WaterBatch
 			return { { "error", "Expected an object" } };
 		std::scoped_lock lock(reportMutex);
 		auto action = args.value("action", "status");
+		if (Automatic())
+			return AutoReport(args, action);
 		if (action == "arm") {
 			if (Busy() || !std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\WaterBatch.enable)"))
 				return { { "error", "Busy or WaterBatch.enable missing" } };
