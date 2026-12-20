@@ -95,13 +95,30 @@ namespace TechniqueLookup
 
 	struct Hints
 	{
-		std::array<Hint, 1024> pairs{};
+		struct alignas(64) Chain
+		{
+			std::array<Hint, 2> hints{};
+			uint32_t victim{};
+			std::array<uint32_t, 3> padding{};
+		};
+
+		static_assert(sizeof(Chain) == 64);
+		std::array<Chain, 1024> pairs{};
 
 		Hint& Get(uint32_t vs, uint32_t ps)
 		{
 			// Many lighting techniques share the low descriptor bits.
 			const auto mixed = (vs * 0x85ebca6bu) ^ std::rotl(ps * 0xc2b2ae35u, 11);
-			return pairs[mixed >> 22];
+			auto& pair = pairs[mixed >> 22];
+			if (pair.hints[0].Matches(vs, ps))
+				return pair.hints[0];
+			if (pair.hints[1].Matches(vs, ps))
+				return pair.hints[1];
+			// Limit descriptor collisions to this set. A cold negative
+			// lookup never replaces the contents of either hint.
+			const auto index = pair.victim;
+			pair.victim ^= 1;
+			return pair.hints[index];
 		}
 	};
 }
