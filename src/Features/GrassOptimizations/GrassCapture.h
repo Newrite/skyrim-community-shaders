@@ -7,6 +7,7 @@
 #include <memory>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -169,28 +170,47 @@ namespace GrassCapture
 				ctx->PSGetConstantBuffers1(slot, 1, buffer.GetAddressOf(), &first, &count);
 			else
 				ctx->VSGetConstantBuffers1(slot, 1, buffer.GetAddressOf(), &first, &count);
+			D3D11_BUFFER_DESC cb{};
+			if (buffer)
+				buffer->GetDesc(&cb);
+			metadata["buffers"][keys[item]] = Json::array({ first, count, cb.ByteWidth, bytes });
 			return buffer && count >= (bytes + 15) / 16 && first < (1u << 23) &&
 			       items[item].Copy(device, ctx, buffer.Get(), budget, first * 16, bytes);
+		}
+
+		bool Viewport(Context* ctx, bool color)
+		{
+			status = color ? "Color viewport" : "Depth viewport";
+			D3D11_VIEWPORT view{};
+			UINT views = 1;
+			ctx->RSGetViewports(&views, &view);
+			const auto xy = Json::array({ view.Width, view.Height });
+			const auto range = Json::array({ view.TopLeftX, view.TopLeftY, view.MinDepth, view.MaxDepth });
+			metadata[color ? "colorExtent" : "viewport"] = xy;
+			metadata[color ? "colorRange" : "range"] = range;
+			return views == 1 && view.Width > 0 && view.Height > 0 &&
+				std::isfinite(view.TopLeftX + view.Width) && std::isfinite(view.TopLeftY + view.Height) &&
+				view.MinDepth >= 0 && view.MaxDepth <= 1 && view.MinDepth < view.MaxDepth &&
+				(!color || (metadata.at("viewport") == xy && metadata.at("range") == range));
 		}
 
 		bool Begin(Device* device, ID3D11DeviceContext1* ctx, uint32_t frame, uint32_t bucket, const char* name, Buffer* args, UINT offset, UINT triangles)
 		{
 			stamp = frame;
+			status = "Depth state";
 			if (!State(ctx, false))
 				return false;
+			status = "Event query";
 			D3D11_QUERY_DESC query{ D3D11_QUERY_EVENT, 0 };
 			if (FAILED(device->CreateQuery(&query, event.GetAddressOf())))
 				return false;
 
-			D3D11_VIEWPORT viewport{};
-			UINT views = 1;
-			ctx->RSGetViewports(&views, &viewport);
-			if (views != 1 || viewport.TopLeftX || viewport.TopLeftY || viewport.MinDepth || viewport.MaxDepth != 1)
+			if (!Viewport(ctx, false))
 				return false;
 			metadata["frame"] = stamp;
 			metadata["bucket"] = bucket;
 			metadata["texture"] = name;
-			metadata["viewport"] = Json::array({ viewport.Width, viewport.Height });
+			status = "Depth sampler";
 			ComPtr<ID3D11RasterizerState> raster;
 			ctx->RSGetState(raster.GetAddressOf());
 			D3D11_RASTERIZER_DESC rs{};
@@ -218,13 +238,21 @@ namespace GrassCapture
 			DXGI_FORMAT format{};
 			ctx->IAGetVertexBuffers(0, 1, vb.GetAddressOf(), &stride, &vertexOffset);
 			ctx->IAGetIndexBuffer(ib.GetAddressOf(), &format, &indexOffset);
+			status = "Input layout";
+			metadata["layout"] = Json::array({ static_cast<int>(format), vertexOffset, indexOffset, stride, triangles });
 			if (format != DXGI_FORMAT_R16_UINT || vertexOffset || indexOffset || !stride || !triangles || triangles > 65535)
 				return false;
 			metadata["stride"] = stride;
-			if (!items[Args].Copy(device, ctx, args, budget, offset, 20) ||
-				!items[Vertices].Copy(device, ctx, vb.Get(), budget) ||
-				!items[Indices].Copy(device, ctx, ib.Get(), budget, 0, 6 * triangles) ||
-				!Constants(device, ctx, VS2, false, 2, 352) || !Constants(device, ctx, VS12, false, 12, 656) ||
+			status = "Indirect arguments";
+			if (!items[Args].Copy(device, ctx, args, budget, offset, 20))
+				return false;
+			status = "Vertex data";
+			if (!items[Vertices].Copy(device, ctx, vb.Get(), budget))
+				return false;
+			status = "Indices";
+			if (!items[Indices].Copy(device, ctx, ib.Get(), budget, 0, 6 * triangles))
+				return false;
+			if (!Constants(device, ctx, VS2, false, 2, 352) || !Constants(device, ctx, VS12, false, 12, 656) ||
 				!Constants(device, ctx, VS13, false, 13, 96) || !Constants(device, ctx, PS5, true, 5, 592) ||
 				!Constants(device, ctx, PS11, true, 11, 16))
 				return false;
@@ -254,12 +282,12 @@ namespace GrassCapture
 
 		bool Color(Device* device, ID3D11DeviceContext1* ctx)
 		{
-			D3D11_VIEWPORT viewport{};
-			UINT views = 1;
-			ctx->RSGetViewports(&views, &viewport);
-			if (views != 1 || viewport.TopLeftX || viewport.TopLeftY || viewport.MinDepth || viewport.MaxDepth != 1 ||
-				metadata.at("viewport") != Json::array({ viewport.Width, viewport.Height }) || !State(ctx, true))
+			if (!Viewport(ctx, true))
 				return false;
+			status = "Equal state";
+			if (!State(ctx, true))
+				return false;
+			status = "Equal surface";
 			if (!depth[2].Copy(device, ctx, budget) || !Constants(device, ctx, ColorVS12, false, 12, 656) ||
 				!Constants(device, ctx, ColorVS2, false, 2, 352))
 				return false;
@@ -381,6 +409,8 @@ namespace GrassCapture
 	inline void Finish(const char* reason)
 	{
 		failure = reason;
+		if (data && !failure.empty())
+			summary.swap(data->metadata);
 		data.reset();
 		active = false;
 	}
@@ -421,8 +451,10 @@ namespace GrassCapture
 					else
 						return true;
 				} else if (data && data->step == 2 && descriptor == 2) {
-					if (data->metadata.at("texture") != name || !data->Color(device, ctx))
-						Finish("Color inputs unavailable");
+					if (data->metadata.at("texture") != name)
+						Finish("Different texture");
+					else if (!data->Color(device, ctx))
+						Finish(data->status);
 				} else if (data && descriptor == 8) {
 					Finish("Ambiguous depth draw");
 				}
