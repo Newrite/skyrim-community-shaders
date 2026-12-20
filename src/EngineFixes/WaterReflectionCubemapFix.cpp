@@ -18,6 +18,7 @@ namespace
 		Clock::time_point deadline{};
 		int mode{};
 		uint32_t calls{}, forced{}, two{}, kept{}, requested{}, reduced{}, resets{}, lastFrame{};
+		uint32_t frames{}, changedFrames{}, emptyCalls{}, changedAt{};
 		RE::NiAVObject* camera{};
 		RE::TESWorldSpace* world{};
 		RE::NiPoint3 position{};
@@ -96,11 +97,20 @@ namespace
 		RE::TESWorldSpace* world, bool exterior, uint32_t frame, uint32_t mask)
 	{
 		auto& t = trial;
+		if (!t.calls || t.lastFrame != frame) {
+			++t.frames;
+			t.lastFrame = frame;
+		}
 		const auto view = CaptureView(camera, player, world, exterior);
 		const double now = std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count();
 		const auto before = t.adaptive.resetCount;
 		const auto predicted = t.adaptive.Select(view, frame, now, mask);
 		const auto output = t.mode == 4 ? mask : predicted;
+		if (output != mask && (!t.changedFrames || t.changedAt != frame)) {
+			++t.changedFrames;
+			t.changedAt = frame;
+		}
+		t.emptyCalls += output == 0;
 		if (t.adaptive.resetCount != before)
 			t.valid = 0;
 		t.resets = t.adaptive.resetCount;
@@ -328,8 +338,8 @@ nlohmann::json WaterReflectionCubemapFix::LabControl(const nlohmann::json& args)
 	const auto action = args.value("action", "status");
 	if (action == "start") {
 		const auto mode = args.value("mode", 0), ms = args.value("milliseconds", 8000);
-		if (Running() || mode < 0 || mode > 4 || ms < 100 || ms > 15000 || REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97)
-			return { { "error", "Expected idle SE 1.5.97, mode 0..4, 100..15000 milliseconds" } };
+		if (Running() || mode < 0 || mode > 4 || ms < 100 || ms > (mode >= 3 ? 70000 : 15000) || REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97)
+			return { { "error", "Expected idle SE 1.5.97, mode 0..4, 100..15000 ms (70000 for adaptive modes)" } };
 		trial = {};
 		trial.mode = mode;
 		trial.deadline = Clock::now() + std::chrono::milliseconds(ms);
@@ -352,7 +362,8 @@ nlohmann::json WaterReflectionCubemapFix::LabControl(const nlohmann::json& args)
 			resetReasons[resetNames[i]] = a.resets[i];
 		for (std::size_t i = 0; i < keepNames.size(); ++i)
 			keepReasons[keepNames[i]] = a.keeps[i];
-		result["adaptive"] = { { "shadow", t.mode == 4 }, { "skippedFaces", a.skippedFaces },
+		result["adaptive"] = { { "shadow", t.mode == 4 }, { "frames", t.frames }, { "changedFrames", t.changedFrames },
+			{ "emptyCalls", t.emptyCalls }, { "skippedFaces", a.skippedFaces },
 			{ "servicedFaces", a.servicedFaces }, { "appliedSkippedFaces", a.appliedSkippedFaces },
 			{ "maxSkippedAgeMs", a.maxSkippedAgeMs }, { "maxWindowMs", a.maxWindowMs },
 			{ "maxPaybackAgeMs", a.maxPaybackAgeMs }, { "latePaybacks", a.latePaybacks },
