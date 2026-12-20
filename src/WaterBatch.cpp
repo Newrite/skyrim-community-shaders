@@ -20,6 +20,7 @@
 #include <fstream>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <utility>
 
 namespace SIE
 {
@@ -1063,7 +1064,11 @@ namespace WaterBatch
 			WaterZeroPass::Witness w{};
 			const auto verdict = WaterZeroPass::Inspect(c, { 0x5C003073, st->currentPixelDescriptor, count, true,
 				mainWorld, !queries && first == 0 && base == 0 }, &w);
-			if (++stats.zero[static_cast<size_t>(verdict)] == 1) {
+			// Automatic mode starts a fresh Stats every frame. Report
+			// each outcome once while keeping per-frame counts intact.
+			static std::array<bool, std::tuple_size_v<decltype(stats.zero)>> reported{};
+			const auto reason = static_cast<size_t>(verdict);
+			if (++stats.zero[reason] == 1 && (!Automatic() || !std::exchange(reported[reason], true))) {
 				const auto& b = w.blend.RenderTarget[0];
 				logger::info("[Water Packets] Specular {} format {} mask {} blend {} {} {} alpha {} {} {} depth {} stencil {}",
 					WaterZeroPass::Name(verdict), unsigned(w.format), b.RenderTargetWriteMask, unsigned(b.SrcBlend),
