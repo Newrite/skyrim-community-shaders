@@ -296,7 +296,7 @@ namespace GrassCapture
 			return true;
 		}
 
-		bool Save(Context* ctx, uint64_t id)
+		bool Save(Context* ctx, uint64_t id, const std::filesystem::path& parent)
 		{
 			for (auto& item : items)
 				if (!item.Read(ctx))
@@ -348,7 +348,6 @@ namespace GrassCapture
 				if (layer.width != depth[0].width || layer.height != depth[0].height || layer.format != depth[0].format)
 					return false;
 
-			const auto parent = std::filesystem::path(R"(S:\SkyLab\results\sessions)") / std::to_string(GetCurrentProcessId());
 			const auto dir = parent / ("grass-" + std::to_string(id));
 			if (!std::filesystem::exists(parent) || !std::filesystem::create_directory(dir))
 				return false;
@@ -434,7 +433,8 @@ namespace GrassCapture
 				if (FAILED(hr)) {
 					Finish("Query failed");
 				} else if (hr == S_OK && ready) {
-					if (data->Save(ctx, id)) {
+					const auto parent = std::filesystem::path(R"(S:\SkyLab\results\sessions)") / std::to_string(GetCurrentProcessId());
+					if (data->Save(ctx, id, parent)) {
 						summary = data->metadata;
 						Finish("");
 					} else {
