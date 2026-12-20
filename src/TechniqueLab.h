@@ -84,6 +84,7 @@ namespace TechniqueLab
 				trial.deadline = Clock::time_point::max();
 				trial.id = 1;
 				running = true;
+				logger::info("[Shader lookup] Automatic checks armed on SE 1.5.97");
 			}
 		}
 	}
@@ -136,6 +137,10 @@ namespace TechniqueLab
 		std::scoped_lock lock(guard);
 		const auto now = Clock::now();
 		if (t.active && t.sample.id == trial.id) {
+			if (automatic && t.sample.counts[Errors])
+				logger::error("[Shader lookup] Native shader pair mismatch, retaining original lookup");
+			if (automatic && t.sample.counts[Applied] && !trial.counts[Applied])
+				logger::info("[Shader lookup] Verified {} pairs, first {} successful uses", t.qualified, t.sample.counts[Applied]);
 			++trial.frames;
 			for (size_t i = 0; i < names.size(); ++i)
 				trial.counts[i] += t.sample.counts[i];
@@ -150,8 +155,10 @@ namespace TechniqueLab
 			return;
 		}
 		if (!running || failed || !allow || now >= trial.deadline || Body(technique) != installedBytes) {
-			if (running && Body(technique) != installedBytes)
+			if (running && Body(technique) != installedBytes) {
+				logger::warn("[Shader lookup] Technique body changed, retaining original lookup");
 				failed = true;
+			}
 			running = false;
 			return;
 		}
