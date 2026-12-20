@@ -85,16 +85,61 @@ namespace LightWalk
 			Site{ 0x12BB8F0, 0x11D, 0x3C0D50BE3CB9CCA4ull }, // recursive root
 			Site{ 0x12BBA50, 0x4B, 0xF622F30D3471F14Bull },  // leaf before the existing player visit
 			Site{ 0x12BBAA0, 0x3B, 0x75354127FE8F2157ull },  // leaf after the visit
-			Site{ 0x12BB6B0, 0x204, 0x3D825DFCE3AAFCE4ull }, // direct nearby calls and close
+			Site{ 0x12BB6B5, 0x226, 0x01BB72F937FCC650ull }, // nearby body after the guard, through return
 			Site{ 0x1310D40, 0xA0, 0xDEDF6AF271B76F7Bull },  // retire stale static lights
 			Site{ 0x1311700, 0x38, 0x8FCE9D0A0856B79Full },  // remove one light link
 			Site{ 0x131CE9C, 0xA8, 0x18E6DF2F514573ACull }   // splice, reciprocal, insertion
 		};
 
+		// The installed crash guard registers at DataLoaded, after CS. Its
+		// five-argument wrapper may clear entire overflowing light lists.
+		// Never replace it or admit a list it could clear on the next visit.
+		uint32_t maxIndexed = 16384;
+		bool guardSeen{};
+
+		bool NearbyEntry(uintptr_t entry)
+		{
+			if (CodeHash(entry, 5) == 0xFB2180303D6805CEull)
+				return !guardSeen;
+			if (*reinterpret_cast<const uint8_t*>(entry) != 0xE9)
+				return false;
+			const auto module = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"NewriteCrashFixes.dll"));
+			if (!module)
+				return false;
+			const auto* mz = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
+			const auto* pe = reinterpret_cast<const IMAGE_NT_HEADERS64*>(module + mz->e_lfanew);
+			if (pe->FileHeader.TimeDateStamp != 0x6AE5EACF || pe->OptionalHeader.SizeOfImage != 0xD2000 ||
+				CodeHash(module + 0x30980, 64) != 0xA286E0377E044B06ull)
+				return false;
+			int32_t displacement{};
+			std::memcpy(&displacement, reinterpret_cast<const void*>(entry + 1), 4);
+			uint8_t stub[14]{};
+			constexpr uint8_t jump[]{ 0xFF, 0x25, 0, 0, 0, 0 };
+			if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(entry + 5 + displacement),
+					stub, sizeof(stub), nullptr) || std::memcmp(stub, jump, sizeof(jump)) != 0)
+				return false;
+			uintptr_t dest{};
+			std::memcpy(&dest, stub + sizeof(jump), sizeof(dest));
+			if (dest != module + 0x30980)
+				return false;
+			if (!guardSeen) {
+				const auto limit = GetPrivateProfileIntA("LightLists", "MaxEntries", 2048,
+					R"(.\Data\SKSE\Plugins\NewriteCrashFixes.ini)");
+				maxIndexed = std::clamp<uint32_t>(limit, 256, 16384);
+				guardSeen = true;
+				logger::info("[Light walk] Preserving NewriteCrashFixes, maximum indexed count {}", maxIndexed);
+			}
+			return true;
+		}
+
 		bool Intact(bool first)
 		{
 			const auto base = REL::Module::get().base();
 			const auto text = REL::Module::get().segment(REL::Segment::textx);
+			if (!NearbyEntry(base + 0x12BB6B0)) {
+				logger::warn("[Light walk] Unrecognized nearby entry");
+				return false;
+			}
 			for (const auto& entry : queueBodies) {
 				const auto start = base + entry.rva;
 				if (start < text.address() || entry.bytes > text.size() || start - text.address() > text.size() - entry.bytes)
@@ -147,20 +192,20 @@ namespace LightWalk
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
 
-		template <bool sorted>
+		template <bool sorted, class... Extra>
 		struct Root
 		{
-			using Fourth = std::conditional_t<sorted, uint8_t, void*>;
-			// These four callers disregard the return value.
-			static void thunk(void* object, void* scene, uint8_t flag, Fourth extra)
+			// Direct callers place the second room pointer at [rsp+20h].
+			// The sorted variant has a single extra byte. All ignore RAX.
+			static void thunk(void* object, void* scene, uint8_t flag, Extra... extra)
 			{
 				auto& t = local;
 				if (!t.active || !t.queueLock || t.invalid || !running || failed)
-					return func(object, scene, flag, extra);
+					return func(object, scene, flag, extra...);
 				if (t.kind || !scene || reinterpret_cast<uintptr_t>(scene) + 0x1F8 != t.queueLock || !Owned(scene)) {
 					t.invalid = true;
 					++t.sample.counts[LostLock];
-					return func(object, scene, flag, extra);
+					return func(object, scene, flag, extra...);
 				}
 				struct Exit
 				{
@@ -168,7 +213,7 @@ namespace LightWalk
 				} exit;
 				++t.sample.counts[sorted ? Sorted : Nearby];
 				t.kind = sorted ? 1 : 2;
-				func(object, scene, flag, extra);
+				func(object, scene, flag, extra...);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
@@ -205,10 +250,10 @@ namespace LightWalk
 				return false;
 			}
 			stl::write_thunk_call<Prune>(base + 0x1310D9A);
-			stl::write_thunk_call<Root<true>>(base + 0x12B9FAF);
-			stl::write_thunk_call<Root<true>>(base + 0x12BA09E);
-			stl::write_thunk_call<Root<false>>(base + 0x12BA013);
-			stl::write_thunk_call<Root<false>>(base + 0x12BA102);
+			stl::write_thunk_call<Root<true, uint8_t>>(base + 0x12B9FAF);
+			stl::write_thunk_call<Root<true, uint8_t>>(base + 0x12BA09E);
+			stl::write_thunk_call<Root<false, void*, void*>>(base + 0x12BA013);
+			stl::write_thunk_call<Root<false, void*, void*>>(base + 0x12BA102);
 			stl::write_thunk_call<Queue>(base + 0x12B9F43);
 			for (auto& site : queueBodies)
 				site.actual = CodeHash(base + site.rva, site.bytes);
@@ -254,7 +299,7 @@ namespace LightWalk
 				return true;
 			}
 			const uint32_t count = light->geomList.size();
-			if (count < 64 || count > 16384) {
+			if (count < 64 || count > maxIndexed) {
 				discard();
 				++c[Short];
 				return true;
@@ -464,7 +509,7 @@ namespace LightWalk
 			return;
 		}
 		if (running && (CodeHash(attach, 0x119) != body || !Intact(false))) {
-			logger::warn("[Light walk] AttachGeometry changed, retaining original lookup");
+			logger::warn("[Light walk] Light call path changed, retaining original lookup");
 			failed = true;
 		}
 		if (!running || failed || !allow || Clock::now() >= trial.deadline) {
