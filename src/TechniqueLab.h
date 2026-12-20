@@ -44,7 +44,7 @@ namespace TechniqueLab
 
 	inline thread_local Local current;
 	inline thread_local bool testing{};
-	inline std::atomic<bool> running{}, failed{}, ready{};
+	inline std::atomic<bool> running{}, failed{}, ready{}, automatic{};
 	inline Session trial;
 	inline std::mutex guard;
 	inline uintptr_t technique{};
@@ -62,10 +62,15 @@ namespace TechniqueLab
 
 	inline void Before(uintptr_t address)
 	{
-		if (REL::Module::get().version() == SKSE::RUNTIME_SSE_1_5_97 &&
-			std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\Techniques.enable)") &&
-			address == REL::Module::get().base() + 0x131FBD0 && Body(address) == 0x51AE1F6BF4D6DC7Eull)
+		if (REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97 ||
+			address != REL::Module::get().base() + 0x131FBD0)
+			return;
+		const bool lab = bool(std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\Techniques.enable)"));
+		const bool opt = bool(std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\TechniqueAuto.enable)"));
+		if (lab != opt && Body(address) == 0x51AE1F6BF4D6DC7Eull) {
 			technique = address;
+			automatic = opt;
+		}
 	}
 
 	inline void After(uintptr_t vertex, uintptr_t pixel)
@@ -74,6 +79,12 @@ namespace TechniqueLab
 		if (technique && vertex == base + 0xD6F9B0 && pixel == base + 0xD6FD60) {
 			installedBytes = Body(technique);
 			ready = installedBytes != 0x51AE1F6BF4D6DC7Eull;
+			if (ready && automatic) {
+				trial.mode = Mode::Fast;
+				trial.deadline = Clock::time_point::max();
+				trial.id = 1;
+				running = true;
+			}
 		}
 	}
 
@@ -82,6 +93,8 @@ namespace TechniqueLab
 		std::scoped_lock lock(guard);
 		const auto command = args.value("action", "status");
 		const auto now = Clock::now();
+		if (automatic && command != "status")
+			return { { "error", "Read-only startup option" } };
 		if (running && now >= trial.deadline)
 			running = false;
 		if (command == "start") {
@@ -105,7 +118,7 @@ namespace TechniqueLab
 		}
 		constexpr std::array modes{ "stock", "check", "fast" };
 		Json result{
-			{ "available", ready.load() }, { "active", running.load() }, { "failed", failed.load() },
+			{ "available", ready.load() }, { "active", running.load() }, { "failed", failed.load() }, { "automatic", automatic.load() },
 			{ "mode", modes[static_cast<size_t>(trial.mode)] }, { "id", trial.id }, { "frames", trial.frames }
 		};
 		for (size_t i = 0; i < names.size(); ++i)
@@ -128,6 +141,14 @@ namespace TechniqueLab
 				trial.counts[i] += t.sample.counts[i];
 		}
 		testing = t.active = false;
+		// In the optional permanent mode, menus clear per-thread hints and
+		// qualification. Cumulative telemetry remains available after reload.
+		if (!allow && automatic && running && !failed) {
+			t.sample.id = 0;
+			t.cache.reset();
+			t.qualified = t.tick = 0;
+			return;
+		}
 		if (!running || failed || !allow || now >= trial.deadline || Body(technique) != installedBytes) {
 			if (running && Body(technique) != installedBytes)
 				failed = true;
