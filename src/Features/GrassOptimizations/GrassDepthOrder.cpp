@@ -1,4 +1,5 @@
 #include "GrassDepthOrder.h"
+#include "GrassDepthEvidence.h"
 
 #include "Features/ExtendedHorizon/WaterTargetProof.h"
 #include "Features/GrassOptimizations.h"
@@ -15,16 +16,22 @@ namespace GrassDepthOrder
 		using Microsoft::WRL::ComPtr;
 		using Context = ID3D11DeviceContext;
 
+		bool Automatic()
+		{
+			static const bool enabled = bool(std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\GrassDepthAuto.enable)"));
+			return enabled;
+		}
+
 		bool Enabled()
 		{
 			static const bool enabled = bool(std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\GrassDepthOrder.enable)"));
-			return enabled;
+			return enabled || Automatic();
 		}
 
 		bool Wide()
 		{
 			static const bool wide = bool(std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\GrassDepthOrderWide.enable)"));
-			return wide;
+			return wide || Automatic();
 		}
 
 		GrassTrial trial;
@@ -51,6 +58,63 @@ namespace GrassDepthOrder
 			uint32_t tierMask{};
 		};
 		std::array<Verified, 8> verified;
+		DepthEvidence evidence;
+		Verified candidate;
+		uint32_t candidateTier{}, cooldown{}, empty{};
+		std::atomic<uint64_t> queued{}, automaticDraws{}, complete{};
+		std::atomic<bool> pending{};
+
+		auto Find(const Verified& bound)
+		{
+			return std::find_if(verified.begin(), verified.end(), [&](const Verified& v) {
+				return v.vs.Get() == bound.vs.Get() && v.ps.Get() == bound.ps.Get() && v.state.Get() == bound.state.Get();
+			});
+		}
+
+		void Approve(Verified& bound, uint32_t tier)
+		{
+			++positive;
+			tiers.fetch_or(1ull << tier);
+			auto slot = Find(bound);
+			if (slot == verified.end()) {
+				slot = std::find_if(verified.begin(), verified.end(), [](const Verified& v) { return !v.ps; });
+				if (slot != verified.end())
+					*slot = std::move(bound);
+			}
+			if (slot != verified.end())
+				slot->tierMask |= 1u << tier;
+		}
+
+		void Advance(Context* ctx)
+		{
+			if (cooldown)
+				--cooldown;
+			if (!evidence.Pending())
+				return;
+			const auto result = evidence.Poll(ctx);
+			if (result == Evidence::Pending)
+				return;
+			if (result == Evidence::Positive || result == Evidence::Unchanged) {
+				++checks;
+				written += evidence.Written();
+				if (result == Evidence::Positive) {
+					Approve(candidate, candidateTier);
+					empty = 0;
+					logger::info("[Grass order] Automatic tier {} confirmed with {} identical writes", candidateTier, evidence.Written());
+				} else if (++empty >= 6) {
+					cooldown = 600;
+				}
+			} else {
+				failed = true;
+				if (result == Evidence::Mismatch)
+					++changed;
+				logger::warn("[Grass order] Automatic comparison failed for tier {}, disabling order", candidateTier);
+			}
+			candidate = {};
+			evidence = {};
+			++complete;
+			pending = false;
+		}
 
 		bool OrderIndependent(const D3D11_DEPTH_STENCILOP_DESC& side)
 		{
@@ -126,6 +190,8 @@ namespace GrassDepthOrder
 			blockCount = requested = 0;
 		}
 		result.update(nlohmann::json{
+			{ "automatic", Automatic() }, { "pending", pending.load() }, { "queued", queued.load() },
+			{ "complete", complete.load() }, { "automaticDraws", automaticDraws.load() },
 			{ "wide", Wide() }, { "wideDispatches", wideDispatches.load() },
 			{ "blocks", blockCount.load() }, { "histogramBytes", requested.load() },
 			{ "proof", proof.load() }, { "failed", failed.load() }, { "builds", builds.load() },
@@ -149,6 +215,11 @@ namespace GrassDepthOrder
 		allocated = 0;
 		ordered = {};
 		verified = {};
+		evidence = {};
+		candidate = {};
+		pending = false;
+		queued = complete = automaticDraws = 0;
+		nextDraw = ordinal = cooldown = empty = 0;
 		checks = changed = written = positive = tiers = 0;
 	}
 
@@ -162,16 +233,21 @@ namespace GrassDepthOrder
 			return;
 		{
 			std::scoped_lock lock(control);
-			active = trial.Resolve(false);
-			checking = proof.load();
+			active = trial.Resolve(Automatic());
+			checking = active.id && proof.load();
 		}
-		if (!active.id)
-			return;
+		if (!active.id) {
+			if (!active.enabled)
+				return;
+			Advance(ctx);
+			if (failed)
+				return;
+		}
 		if (lastTicket != active.id) {
 			lastTicket = active.id;
 			nextDraw = 0;
 		}
-		if (checking && ordinal && nextDraw >= ordinal)
+		if ((checking || !active.id) && ordinal && nextDraw >= ordinal)
 			nextDraw = 0;
 		selected = false;
 		ordinal = 0;
@@ -256,7 +332,7 @@ namespace GrassDepthOrder
 
 	bool Draw(Context* ctx, const GrassCullBuffers& current, uint32_t tier, ID3D11Buffer* args, uint32_t offset)
 	{
-		if (!active.id || failed)
+		if ((!active.id && !active.enabled) || failed)
 			return false;
 		const auto* st = globals::state;
 		const auto* geometry = st->currentShader;
@@ -291,23 +367,30 @@ namespace GrassDepthOrder
 			++invalid;
 			return false;
 		}
-		auto qualified = std::find_if(verified.begin(), verified.end(), [&](const Verified& v) {
-			return v.vs.Get() == bound.vs.Get() && v.ps.Get() == bound.ps.Get() && v.state.Get() == bound.state.Get();
-		});
-		if (!checking && (qualified == verified.end() || !(qualified->tierMask & (1u << tier)))) {
+		const auto qualified = Find(bound);
+		const bool known = qualified != verified.end() && (qualified->tierMask & (1u << tier));
+		// In automatic mode one unverified draw may write only to scratch.
+		// Keep the original in place until the asynchronous comparison passes.
+		const bool probe = !active.id && !known && !selected && !evidence.Pending() && !cooldown && drawNumber >= nextDraw;
+		if (probe) {
+			nextDraw = drawNumber + 1;
+			selected = true;
+		}
+		if (!checking && !probe && !known) {
 			++skipped;
 			return false;
 		}
 
 		WaterProof::Targets target;
 		WaterProof::Counts counts{};
-		if (checking) {
+		if (checking || probe) {
 			uint64_t bytes{};
 			auto* device = globals::d3d::device;
 			D3D11_DEPTH_STENCIL_VIEW_DESC desc{};
 			depth->GetDesc(&desc);
 			if (desc.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D || desc.Texture2D.MipSlice ||
 				(desc.Flags & D3D11_DSV_READ_ONLY_DEPTH) ||
+				(probe && desc.Format != DXGI_FORMAT_D24_UNORM_S8_UINT && desc.Format != DXGI_FORMAT_D32_FLOAT) ||
 				!target.layers[8].Copy(device, ctx, depth.Get(), true, counts.format[8], bytes) ||
 				FAILED(device->CreateDepthStencilView(target.layers[8].scratch.Get(), &desc, target.dsv.GetAddressOf()))) {
 				++invalid;
@@ -322,9 +405,20 @@ namespace GrassDepthOrder
 		srv = current.compactedSRVs[tier].get();
 		ctx->VSSetShaderResources(2, 1, &srv);
 		++issued;
-		if (checking) {
+		if (checking || probe) {
 			target.Restore(ctx, {}, depth.Get());
 			ctx->DrawIndexedInstancedIndirect(args, offset);
+			if (probe) {
+				if (!evidence.Queue(ctx, target.layers[8])) {
+					failed = true;
+					return true;
+				}
+				candidate = std::move(bound);
+				candidateTier = tier;
+				++queued;
+				pending = true;
+				return true;
+			}
 			if (!target.Compare(ctx, counts) || counts.different[8] || counts.written[8] != counts.tested[8]) {
 				changed += counts.different[8];
 				failed = true;
@@ -333,17 +427,11 @@ namespace GrassDepthOrder
 			}
 			++checks;
 			written += counts.written[8];
-			if (counts.written[8]) {
-				++positive;
-				tiers.fetch_or(1ull << tier);
-				if (qualified == verified.end()) {
-					qualified = std::find_if(verified.begin(), verified.end(), [](const Verified& v) { return !v.ps; });
-					if (qualified != verified.end())
-						*qualified = std::move(bound);
-				}
-				if (qualified != verified.end())
-					qualified->tierMask |= 1u << tier;
-			}
+			if (counts.written[8])
+				Approve(bound, tier);
+		} else if (!active.id) {
+			if (++automaticDraws == 1)
+				logger::info("[Grass order] First automatic depth draw after confirmed native depth");
 		}
 		trial.Publish(active, true);
 		return true;
