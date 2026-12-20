@@ -1,5 +1,6 @@
 #include "Features/GrassOptimizations.h"
 #include "GrassDepthOrder.h"
+#include "GrassSamples.h"
 #include "Features/GrassTrial.h"
 #include "Profiler.h"
 #include "State.h"
@@ -272,6 +273,7 @@ bool GrassOptimizations::DispatchCull(ID3D11DeviceContext* ctx, uint32_t& submit
 	ctx->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
 	ctx->Dispatch(params.dispatchWidth, (params.groupCount + params.dispatchWidth - 1) / params.dispatchWidth, 1);
 	submittedGroups = params.groupCount;
+	GrassSamples::Next(ctx, globals::state->frameCount);
 	GrassDepthOrder::Dispatch(ctx, bucketStore.cullOutput, params.bucketCount, maxGroups);
 
 	return true;
