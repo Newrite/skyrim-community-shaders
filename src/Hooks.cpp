@@ -12,6 +12,7 @@
 #include "WaterBatch.h"
 #include "LabTransforms.h"
 #include "TechniqueLab.h"
+#include "LightWalk.h"
 #include "LabTriangleUpload.h"
 #include "Features/TerrainBlending.h"
 #include "LodBatches.h"
@@ -578,6 +579,7 @@ struct IDXGISwapChain_Present
 		const bool gameplay = !globals::state->IsMainOrLoadingMenuOpen();
 		LabTransforms::BeginFrame(gameplay);
 		TechniqueLab::Frame(gameplay);
+		LightWalk::Frame(gameplay);
 		LabShadow::BeginFrame(globals::d3d::context);
 		LiveStream::BeginFrame(globals::d3d::context);
 		WaterBatch::BeginFrame(globals::d3d::context);

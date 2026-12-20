@@ -1,4 +1,5 @@
 #include "LabPlayerLinks.h"
+#include "LightWalk.h"
 #include "EngineFixes/LightListSearchFix.h"
 #include "Utils/VersionedRelocation.h"
 #include <algorithm>
@@ -350,6 +351,11 @@ namespace LabPlayerLinks
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
+	}
+
+	bool WalkEligible() noexcept
+	{
+		return installed && autoAllowed && active.load(std::memory_order_relaxed) && !current;
 	}
 
 	bool Handled(RE::BSShaderProperty* prop, Light* source) noexcept
