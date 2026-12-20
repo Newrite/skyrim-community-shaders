@@ -51,7 +51,7 @@ namespace LightWalk
 			uint64_t verified{}, tick{};
 			bool active{}, inside{}, invalid{};
 			uint8_t kind{};
-			void* scene{};
+			uintptr_t queueLock{};
 			QueueSearch::Stats stats{};
 			QueueSearch::Index index;
 		};
@@ -79,8 +79,8 @@ namespace LightWalk
 			uint64_t actual{};
 		};
 		std::array queueBodies{
-			Site{ 0x12BA7A0, 0x4A, 0x4E7F82E9343A66C8ull },   // ProcessAllQueuedLights
-			Site{ 0x12B9DB0, 0x629, 0xFC4152BF27DEAF50ull }, // queue, through unlock
+			Site{ 0x12B9DB0, 0x40, 0x157EDB3A0A34EE42ull },  // first lock
+			Site{ 0x12B9F32, 0x4A7, 0x564D02BE1F8AE52Aull }, // second lock through unlock
 			Site{ 0x12BB090, 0x4A5, 0xB9E5AECC9E15D490ull }, // sort
 			Site{ 0x12BB8F0, 0x11D, 0x3C0D50BE3CB9CCA4ull }, // recursive root
 			Site{ 0x12BBA50, 0x4B, 0xF622F30D3471F14Bull },  // leaf before the existing player visit
@@ -125,29 +125,24 @@ namespace LightWalk
 
 		struct Queue
 		{
-			static void thunk(void* scene, void* context)
+			// Begin after the native second lock. Earlier calls in the queue
+			// belong to ShadowSceneNodeCrashFix on some installations.
+			static void thunk(void* lock, uint32_t spins)
 			{
+				func(lock, spins);
 				auto& t = local;
-				if (!t.active || !scene || !running || failed)
-					return func(scene, context);
-				if (t.scene) {
-					t.invalid = true;
+				if (t.queueLock)
+					t.index.Clear();
+				t.queueLock = 0;
+				t.invalid = t.kind != 0;
+				if (!t.active || !lock || !running || failed)
+					return;
+				if (t.invalid) {
 					++t.sample.counts[Nested];
-					return func(scene, context);
+					return;
 				}
-				struct Exit
-				{
-					~Exit()
-					{
-						local.index.Clear();
-						local.scene = nullptr;
-						local.invalid = false;
-						local.kind = 0;
-					}
-				} exit;
 				++t.sample.counts[Queues];
-				t.scene = scene;
-				func(scene, context);
+				t.queueLock = reinterpret_cast<uintptr_t>(lock);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
@@ -160,9 +155,9 @@ namespace LightWalk
 			static void thunk(void* object, void* scene, uint8_t flag, Fourth extra)
 			{
 				auto& t = local;
-				if (!t.active || !t.scene || t.invalid || !running || failed)
+				if (!t.active || !t.queueLock || t.invalid || !running || failed)
 					return func(object, scene, flag, extra);
-				if (t.kind || scene != t.scene || !Owned(scene)) {
+				if (t.kind || !scene || reinterpret_cast<uintptr_t>(scene) + 0x1F8 != t.queueLock || !Owned(scene)) {
 					t.invalid = true;
 					++t.sample.counts[LostLock];
 					return func(object, scene, flag, extra);
@@ -183,7 +178,7 @@ namespace LightWalk
 			static void thunk(Light* light, Shape* shape)
 			{
 				auto& t = local;
-				if (t.scene) {
+				if (t.queueLock) {
 					t.index.Forget(reinterpret_cast<uintptr_t>(light), t.stats);
 					++t.sample.counts[Erases];
 				}
@@ -199,7 +194,6 @@ namespace LightWalk
 			// Only the two sorted and two direct queue calls may reuse entries.
 			// Detach, light-first, destructor and stale-light paths are outside.
 			if (SKSE::GetTrampoline().free_size() < 7 * 14 || !Intact(true) ||
-				!IsCallTo(base + 0x12BA7CB, base + 0x12B9DB0) ||
 				!IsCallTo(base + 0x12B9FAF, base + 0x12BB090) ||
 				!IsCallTo(base + 0x12BA09E, base + 0x12BB090) ||
 				!IsCallTo(base + 0x12BA013, base + 0x12BB6B0) ||
@@ -215,7 +209,7 @@ namespace LightWalk
 			stl::write_thunk_call<Root<true>>(base + 0x12BA09E);
 			stl::write_thunk_call<Root<false>>(base + 0x12BA013);
 			stl::write_thunk_call<Root<false>>(base + 0x12BA102);
-			stl::write_thunk_call<Queue>(base + 0x12BA7CB);
+			stl::write_thunk_call<Queue>(base + 0x12B9F43);
 			for (auto& site : queueBodies)
 				site.actual = CodeHash(base + site.rva, site.bytes);
 			return true;
@@ -246,10 +240,10 @@ namespace LightWalk
 			}
 			const auto key = reinterpret_cast<uintptr_t>(light);
 			auto discard = [&]() { t.index.Forget(key, t.stats); };
-			if (!t.scene || !t.kind || t.invalid || !LabPlayerLinks::WalkEligible() ||
+			if (!t.queueLock || !t.kind || t.invalid || !LabPlayerLinks::WalkEligible() ||
 				!prop || !prop->lightData || !light || !shape ||
 				prop != shape->GetGeometryRuntimeData().shaderProperty.get()) {
-				if (t.scene)
+				if (t.queueLock)
 					discard();
 				++c[Skipped];
 				return true;
@@ -439,6 +433,13 @@ namespace LightWalk
 	void Frame(bool allow)
 	{
 		auto& t = local;
+		// Root exit already closed access. Discard the last queue's keys
+		// even on a frame without a subsequent second-lock acquisition.
+		if (t.queueLock) {
+			t.index.Clear();
+			t.queueLock = 0;
+			t.invalid = false;
+		}
 		if (!t.active && !running.load(std::memory_order_relaxed))
 			return;
 		std::scoped_lock lock(guard);
