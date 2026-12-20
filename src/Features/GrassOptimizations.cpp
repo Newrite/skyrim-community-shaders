@@ -1,6 +1,7 @@
 #include "GrassOptimizations.h"
 #include "GrassOptimizations/GrassDepthOrder.h"
 #include "GrassOptimizations/GrassSamples.h"
+#include "GrassOptimizations/GrassCapture.h"
 #include "DrawSurvey.h"
 
 #include "Profiler.h"
@@ -288,6 +289,8 @@ json GrassOptimizations::Control(const json& args)
 	if (!args.is_object() || (args.contains("action") && !args["action"].is_string()))
 		return { { "ok", false }, { "error", "Expected an action string" } };
 	const auto action = args.value("action", "status");
+	if (action == "snapshot" || action == "snapshot-status")
+		return GrassCapture::Control(args, loaded && !DrawSurvey::Installed());
 	if (action == "samples" || action == "samples-status")
 		return GrassSamples::Control(action == "samples", loaded && !DrawSurvey::Installed());
 	if (action == "order-set" || action == "order-status" || action == "order-cancel")
@@ -616,9 +619,15 @@ void GrassOptimizations::DrawBucket(GrassBucket& b)
 			sample = GrassSamples::Begin(ctx, globals::d3d::device, globals::state->frameCount, b.cullSlot, tier,
 				globals::state->currentPixelDescriptor, b.drawResources.diffuseTexture->name.c_str());
 		}
+		const bool captured = !tier && GrassCapture::active.load(std::memory_order_relaxed) &&
+			shadowState.depthStencil == RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN &&
+			GrassCapture::Before(globals::d3d::device, ctx1.get(), globals::state->frameCount, b.cullSlot, globals::state->currentPixelDescriptor,
+				b.drawResources.diffuseTexture->name.c_str(), bucketStore.arguments->resource.get(), offset, b.drawResources.key.triCount);
 		const bool ordered = GrassDepthOrder::Draw(ctx, bucketStore.cullOutput, tier, bucketStore.arguments->resource.get(), offset);
 		if (!ordered)
 			ctx->DrawIndexedInstancedIndirect(bucketStore.arguments->resource.get(), offset);
+		if (captured)
+			GrassCapture::After(globals::d3d::device, ctx, ordered);
 		GrassSamples::End(ctx, sample, ordered);
 	}
 }
