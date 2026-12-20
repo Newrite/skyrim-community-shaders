@@ -1,6 +1,6 @@
 #include "LightWalk.h"
 #include "Features/LightLimitFix.h"
-#include "LightSearch.h"
+#include "QueueSearch.h"
 #include "Utils/PointerSearch.h"
 #include "Utils/VersionedRelocation.h"
 #include <atomic>
@@ -27,10 +27,14 @@ namespace LightWalk
 		enum Counter : size_t
 		{
 			Calls, Stock, Skipped, Fenced, Short, NoHint, Missing, Hits, Checks, Applied, Errors,
-			Visited, Steps, Reverse, HintMiss, NoHintHit, NoHintSteps, HitSteps, HitReverse, Total
+			Visited, Steps, Reverse, HintMiss, NoHintHit, NoHintSteps, HitSteps, HitReverse,
+			Queues, Nested, LostLock, Erases, Sorted, Nearby, SortedHits, NearbyHits, Deferred,
+			Builds, Copies, Invalidated, Stamp, Conflicts, Total
 		};
 		constexpr std::array names{ "calls", "stock", "skipped", "fenced", "small", "noHint", "missing", "hits",
-			"checks", "applied", "errors", "visited", "steps", "reverse", "hintMiss", "noHintHit", "noHintSteps", "hitSteps", "hitReverse" };
+			"checks", "applied", "errors", "visited", "steps", "reverse", "hintMiss", "noHintHit", "noHintSteps", "hitSteps", "hitReverse",
+			"queues", "nested", "lostLock", "erases", "sorted", "nearby", "sortedHits", "nearbyHits", "deferred",
+			"builds", "copies", "invalidated", "stamp", "conflicts" };
 		static_assert(names.size() == Total);
 
 		struct Session
@@ -45,7 +49,11 @@ namespace LightWalk
 		{
 			Session sample{};
 			uint64_t verified{}, tick{};
-			bool active{}, inside{};
+			bool active{}, inside{}, invalid{};
+			uint8_t kind{};
+			void* scene{};
+			QueueSearch::Stats stats{};
+			QueueSearch::Index index;
 		};
 		thread_local Local local;
 		std::mutex guard;
@@ -54,13 +62,163 @@ namespace LightWalk
 		uintptr_t attach{};
 		uint64_t body{};
 
-		uint64_t Fingerprint()
+		uint64_t CodeHash(uintptr_t start, size_t size)
 		{
 			uint64_t hash = 14695981039346656037ull;
-			const auto* bytes = reinterpret_cast<const uint8_t*>(attach);
-			for (size_t i = 0; i < 0x119; ++i)
+			const auto* bytes = reinterpret_cast<const uint8_t*>(start);
+			for (size_t i = 0; i < size; ++i)
 				hash = (hash ^ bytes[i]) * 1099511628211ull;
 			return hash;
+		}
+
+		struct Site
+		{
+			uint32_t rva;
+			size_t bytes;
+			uint64_t expected;
+			uint64_t actual{};
+		};
+		std::array queueBodies{
+			Site{ 0x12BA7A0, 0x4A, 0x4E7F82E9343A66C8ull },   // ProcessAllQueuedLights
+			Site{ 0x12B9DB0, 0x629, 0xFC4152BF27DEAF50ull }, // queue, through unlock
+			Site{ 0x12BB090, 0x4A5, 0xB9E5AECC9E15D490ull }, // sort
+			Site{ 0x12BB8F0, 0x11D, 0x3C0D50BE3CB9CCA4ull }, // recursive root
+			Site{ 0x12BBA50, 0x4B, 0xF622F30D3471F14Bull },  // leaf before the existing player visit
+			Site{ 0x12BBAA0, 0x3B, 0x75354127FE8F2157ull },  // leaf after the visit
+			Site{ 0x12BB6B0, 0x204, 0x3D825DFCE3AAFCE4ull }, // direct nearby calls and close
+			Site{ 0x1310D40, 0xA0, 0xDEDF6AF271B76F7Bull },  // retire stale static lights
+			Site{ 0x1311700, 0x38, 0x8FCE9D0A0856B79Full },  // remove one light link
+			Site{ 0x131CE9C, 0xA8, 0x18E6DF2F514573ACull }   // splice, reciprocal, insertion
+		};
+
+		bool Intact(bool first)
+		{
+			const auto base = REL::Module::get().base();
+			const auto text = REL::Module::get().segment(REL::Segment::textx);
+			for (const auto& entry : queueBodies) {
+				const auto start = base + entry.rva;
+				if (start < text.address() || entry.bytes > text.size() || start - text.address() > text.size() - entry.bytes)
+					return false;
+				const auto seen = CodeHash(start, entry.bytes);
+				const auto expected = first ? entry.expected : entry.actual;
+				if (seen != expected) {
+					logger::warn("[Light walk] RVA {:X} changed, expected {:016X}, observed {:016X}", entry.rva, expected, seen);
+					return false;
+				}
+			}
+			return true;
+		}
+
+		// Native BSSpinLock stores the owning thread id then recursion depth.
+		// Read only while executing within the native critical section.
+		bool Owned(const void* scene)
+		{
+			const auto tid = GetCurrentThreadId();
+			for (const auto offset : { 0x1A8, 0x1F8 }) {
+				uint32_t state[2]{};
+				std::memcpy(state, static_cast<const std::byte*>(scene) + offset, sizeof(state));
+				if (state[0] != tid || state[1] != 1)
+					return false;
+			}
+			return true;
+		}
+
+		struct Queue
+		{
+			static void thunk(void* scene, void* context)
+			{
+				auto& t = local;
+				if (!t.active || !scene || !running || failed)
+					return func(scene, context);
+				if (t.scene) {
+					t.invalid = true;
+					++t.sample.counts[Nested];
+					return func(scene, context);
+				}
+				struct Exit
+				{
+					~Exit()
+					{
+						local.index.Clear();
+						local.scene = nullptr;
+						local.invalid = false;
+						local.kind = 0;
+					}
+				} exit;
+				++t.sample.counts[Queues];
+				t.scene = scene;
+				func(scene, context);
+			}
+			static inline REL::Relocation<decltype(thunk)> func;
+		};
+
+		template <bool sorted>
+		struct Root
+		{
+			using Fourth = std::conditional_t<sorted, uint8_t, void*>;
+			// These four callers disregard the return value.
+			static void thunk(void* object, void* scene, uint8_t flag, Fourth extra)
+			{
+				auto& t = local;
+				if (!t.active || !t.scene || t.invalid || !running || failed)
+					return func(object, scene, flag, extra);
+				if (t.kind || scene != t.scene || !Owned(scene)) {
+					t.invalid = true;
+					++t.sample.counts[LostLock];
+					return func(object, scene, flag, extra);
+				}
+				struct Exit
+				{
+					~Exit() { local.kind = 0; }
+				} exit;
+				++t.sample.counts[sorted ? Sorted : Nearby];
+				t.kind = sorted ? 1 : 2;
+				func(object, scene, flag, extra);
+			}
+			static inline REL::Relocation<decltype(thunk)> func;
+		};
+
+		struct Prune
+		{
+			static void thunk(Light* light, Shape* shape)
+			{
+				auto& t = local;
+				if (t.scene) {
+					t.index.Forget(reinterpret_cast<uintptr_t>(light), t.stats);
+					++t.sample.counts[Erases];
+				}
+				func(light, shape);
+			}
+			static inline REL::Relocation<decltype(thunk)> func;
+		};
+
+		bool QueueHooks()
+		{
+			const auto base = REL::Module::get().base();
+			using Util::VersionedRelocation::IsCallTo;
+			// Only the two sorted and two direct queue calls may reuse entries.
+			// Detach, light-first, destructor and stale-light paths are outside.
+			if (SKSE::GetTrampoline().free_size() < 7 * 14 || !Intact(true) ||
+				!IsCallTo(base + 0x12BA7CB, base + 0x12B9DB0) ||
+				!IsCallTo(base + 0x12B9FAF, base + 0x12BB090) ||
+				!IsCallTo(base + 0x12BA09E, base + 0x12BB090) ||
+				!IsCallTo(base + 0x12BA013, base + 0x12BB6B0) ||
+				!IsCallTo(base + 0x12BA102, base + 0x12BB6B0) ||
+				!IsCallTo(base + 0x1310D9A, base + 0x1311700) ||
+				!IsCallTo(base + 0x12B9DEA, base + 0x132BD0) ||
+				!IsCallTo(base + 0x12B9F43, base + 0x132BD0)) {
+				logger::warn("[Light walk] Queue sites unavailable, {} trampoline bytes remain", SKSE::GetTrampoline().free_size());
+				return false;
+			}
+			stl::write_thunk_call<Prune>(base + 0x1310D9A);
+			stl::write_thunk_call<Root<true>>(base + 0x12B9FAF);
+			stl::write_thunk_call<Root<true>>(base + 0x12BA09E);
+			stl::write_thunk_call<Root<false>>(base + 0x12BA013);
+			stl::write_thunk_call<Root<false>>(base + 0x12BA102);
+			stl::write_thunk_call<Queue>(base + 0x12BA7CB);
+			for (auto& site : queueBodies)
+				site.actual = CodeHash(base + site.rva, site.bytes);
+			return true;
 		}
 
 		// True means the original forward search and mutation must still run.
@@ -70,7 +228,12 @@ namespace LightWalk
 			if (!Original::thunk(prop, light))
 				return false;
 			auto& t = local;
-			if (!t.active || t.inside || !running.load(std::memory_order_relaxed) || failed.load(std::memory_order_relaxed))
+			if (t.inside) {
+				t.invalid = true;
+				++t.sample.counts[Nested];
+				return true;
+			}
+			if (!t.active || !running.load(std::memory_order_relaxed) || failed.load(std::memory_order_relaxed))
 				return true;
 			auto& c = t.sample.counts;
 			if ((++c[Calls] & 255) == 0 && Clock::now() >= t.sample.deadline) {
@@ -81,40 +244,65 @@ namespace LightWalk
 				++c[Stock];
 				return true;
 			}
-			if (!LabPlayerLinks::WalkEligible() || !prop || !prop->lightData || !light || !shape ||
+			const auto key = reinterpret_cast<uintptr_t>(light);
+			auto discard = [&]() { t.index.Forget(key, t.stats); };
+			if (!t.scene || !t.kind || t.invalid || !LabPlayerLinks::WalkEligible() ||
+				!prop || !prop->lightData || !light || !shape ||
 				prop != shape->GetGeometryRuntimeData().shaderProperty.get()) {
+				if (t.scene)
+					discard();
 				++c[Skipped];
 				return true;
 			}
-			// A fenced hit requires a splice. Preserve the original suffix loop.
 			if (light->geomListFence) {
+				discard();
 				++c[Fenced];
 				return true;
 			}
 			const uint32_t count = light->geomList.size();
-			if (count < 64 || count > 1024 * 1024) {
+			if (count < 64 || count > 16384) {
+				discard();
 				++c[Short];
 				return true;
 			}
 			const auto* data = prop->lightData;
 			const auto& lights = data->lights;
-			// The reciprocal list is only an admission hint. It cannot prove a
-			// hit. A miss may otherwise cause a second native traversal.
-			const bool hint = !lights.empty() && Util::ContainsPointer(reinterpret_cast<const void* const*>(lights.data()), lights.size(), light);
-			const bool audit = t.sample.mode == Mode::Check;
-			if (!hint) {
+			// A reciprocal match can never establish a forward hit. Retire
+			// before possible insertion by any non-admitted attachment.
+			if (lights.empty() || !Util::ContainsPointer(reinterpret_cast<const void* const*>(lights.data()), lights.size(), light)) {
+				discard();
 				++c[NoHint];
-				if (!audit)
-					return true;
+				return true;
 			}
-
 			const Node* ends[2]{};
 			static_assert(sizeof(Node) == 24 && offsetof(Node, element) == 16);
 			std::memcpy(ends, &light->geomList, sizeof(ends));
-			const bool found = LightSearch::Both(ends[0], ends[1], count, shape);
-			if (hint)
-				++c[found ? Hits : Missing];
-			if (audit || t.verified < 4096 || (++t.tick & 1023) == 0) {
+			QueueSearch::Result result{};
+			try {
+				result = t.index.Query(key, reinterpret_cast<uintptr_t>(shape), ends[0], ends[1], count, t.stats);
+			} catch (const std::bad_alloc&) {
+				t.invalid = true;
+				++c[Skipped];
+				return true;
+			}
+			if (result == QueueSearch::Result::Defer) {
+				++c[Deferred];
+				++c[Skipped];
+				return true;
+			}
+			if (result == QueueSearch::Result::Invalid) {
+				t.invalid = true;
+				failed = true;
+				++c[Errors];
+				return true;
+			}
+			const bool found = result == QueueSearch::Result::Found;
+			++c[found ? Hits : Missing];
+			if (!found)
+				discard();
+			else
+				++c[t.kind == 1 ? SortedHits : NearbyHits];
+			if (t.sample.mode == Mode::Check || t.verified < 4096 || (++t.tick & 1023) == 0) {
 				uint32_t steps = 0;
 				bool linear = false;
 				for (const auto& member : light->geomList) {
@@ -137,14 +325,11 @@ namespace LightWalk
 				}
 				const auto distance = found ? count - steps + 1u : count;
 				c[Reverse] += distance;
-				if (hint && found) {
+				if (found) {
 					++t.verified;
 					c[HitSteps] += steps;
 					c[HitReverse] += distance;
-				} else if (!hint && found) {
-					++c[NoHintHit];
-					c[NoHintSteps] += steps;
-				} else if (hint) {
+				} else {
 					++c[HintMiss];
 				}
 				return true;
@@ -192,9 +377,11 @@ namespace LightWalk
 			}
 		};
 		static ShapeCall passShape;
+		if (!QueueHooks())
+			return false;
 		refresh = reinterpret_cast<Refresh>(update);
 		Original::func = SKSE::GetTrampoline().write_call<5>(call, reinterpret_cast<uintptr_t>(passShape.getCode()));
-		body = Fingerprint();
+		body = CodeHash(attach, 0x119);
 		ready = Original::func.address() == REL::ID(98902).address();
 		automatic = ready && opt;
 		if (automatic) {
@@ -256,6 +443,11 @@ namespace LightWalk
 			return;
 		std::scoped_lock lock(guard);
 		if (t.active && t.sample.id == trial.id) {
+			t.sample.counts[Builds] = t.stats.builds;
+			t.sample.counts[Copies] = t.stats.copies;
+			t.sample.counts[Invalidated] = t.stats.invalidated;
+			t.sample.counts[Stamp] = t.stats.changed;
+			t.sample.counts[Conflicts] = t.stats.conflicts;
 			if (automatic && t.sample.counts[Errors])
 				logger::error("[Light walk] Membership mismatch, retaining original lookup");
 			if (automatic && t.sample.counts[Applied] && !trial.counts[Applied])
@@ -270,7 +462,7 @@ namespace LightWalk
 			t.verified = t.tick = 0;
 			return;
 		}
-		if (running && Fingerprint() != body) {
+		if (running && (CodeHash(attach, 0x119) != body || !Intact(false))) {
 			logger::warn("[Light walk] AttachGeometry changed, retaining original lookup");
 			failed = true;
 		}
@@ -280,6 +472,7 @@ namespace LightWalk
 		}
 		if (t.sample.id != trial.id)
 			t.verified = t.tick = 0;
+		t.stats = {};
 		t.sample = trial;
 		t.sample.counts.fill(0);
 		t.active = true;

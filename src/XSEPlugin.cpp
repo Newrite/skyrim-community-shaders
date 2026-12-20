@@ -59,7 +59,8 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 		Plugin::BUILD_DESCRIBE,
 		Plugin::BUILD_HASH.empty() ? "unknown" : Plugin::BUILD_HASH,
 		Plugin::BUILD_DIRTY ? " (dirty)" : "");
-	SKSE::AllocTrampoline(1 << 10);
+	// Keep the existing budget available after the six optional light queue calls.
+	SKSE::AllocTrampoline((1 << 10) + 6 * 14);
 	return Load();
 }
 

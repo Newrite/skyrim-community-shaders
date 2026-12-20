@@ -1,0 +1,115 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <vector>
+
+namespace QueueSearch
+{
+	using Key = std::uintptr_t;
+
+	enum class Result : std::uint8_t { Defer, Found, Absent, Invalid };
+
+	struct Stats
+	{
+		std::uint64_t builds{}, copies{}, invalidated{}, changed{}, conflicts{};
+	};
+
+	// Storage is reused, identities are valid only in the current queue.
+	// Keep no pointers to nodes. Every actual erase retires its light, even
+	// if the next insertion restores both endpoint addresses and the size.
+	struct Index
+	{
+		struct Entry
+		{
+			Key light{}, head{}, tail{};
+			std::uint32_t count{}, visits{};
+			std::vector<Key> keys;
+
+			void Reset() noexcept
+			{
+				light = head = tail = 0;
+				count = visits = 0;
+				keys.clear();
+			}
+
+			std::size_t Slot(Key key) const noexcept
+			{
+				auto i = ((key >> 4) * 11400714819323198485ull) >> (64 - std::countr_zero(keys.size()));
+				while (keys[i] && keys[i] != key)
+					i = (i + 1) & (keys.size() - 1);
+				return i;
+			}
+		};
+
+		std::array<Entry, 64> entries{};
+
+		void Clear() noexcept
+		{
+			for (auto& e : entries)
+				e.Reset();
+		}
+
+		[[nodiscard]] Entry& Bin(Key light) noexcept
+		{
+			return entries[((light >> 4) * 11400714819323198485ull) >> 58];
+		}
+
+		void Forget(Key light, Stats& stats) noexcept
+		{
+			auto& e = Bin(light);
+			if (e.light == light) {
+				stats.invalidated += !e.keys.empty();
+				e.Reset();
+			}
+		}
+
+		template <class Node>
+		[[nodiscard]] Result Query(Key light, Key shape, const Node* first, const Node* last, std::uint32_t n, Stats& stats)
+		{
+			if (!first || !last || !shape || !light || n < 64 || n > 16384)
+				return Result::Invalid;
+			auto& e = Bin(light);
+			const Key head = reinterpret_cast<Key>(first);
+			const Key tail = reinterpret_cast<Key>(last);
+			if (e.light != light || e.head != head || e.tail != tail || e.count != n) {
+				stats.changed += e.light == light && !e.keys.empty();
+				stats.conflicts += e.light && e.light != light && !e.keys.empty();
+				e.Reset();
+				e.light = light;
+				e.head = head;
+				e.tail = tail;
+				e.count = n;
+				e.visits = 1;
+				return Result::Defer;
+			}
+			if (e.keys.empty()) {
+				if (++e.visits < 3)
+					return Result::Defer;
+				e.keys.assign(std::bit_ceil(n * 2u), 0);
+				auto* node = first;
+				const Node* prev = nullptr;
+				for (std::uint32_t i = 0; i < n; ++i) {
+					if (!node || node->prev != prev) {
+						e.Reset();
+						return Result::Invalid;
+					}
+					const auto key = reinterpret_cast<Key>(node->element.get());
+					if (key)
+						e.keys[e.Slot(key)] = key;
+					prev = node;
+					node = node->next;
+				}
+				if (node || prev != last) {
+					e.Reset();
+					return Result::Invalid;
+				}
+				++stats.builds;
+				stats.copies += n;
+			}
+			return e.keys[e.Slot(shape)] == shape ? Result::Found : Result::Absent;
+		}
+	};
+}
