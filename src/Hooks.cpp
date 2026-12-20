@@ -11,6 +11,7 @@
 #include "LiveStream.h"
 #include "WaterBatch.h"
 #include "LabTransforms.h"
+#include "TechniqueLab.h"
 #include "LabTriangleUpload.h"
 #include "Features/TerrainBlending.h"
 #include "LodBatches.h"
@@ -187,6 +188,11 @@ struct BSShader_LoadShaders
 	static inline REL::Relocation<decltype(thunk)> func;
 };
 
+namespace Hooks
+{
+	static bool BindTechniquePair(RE::BSShader* shader, uint32_t vs, uint32_t ps, bool skip);
+}
+
 bool Hooks::BSShader_BeginTechnique::thunk(RE::BSShader* shader, uint32_t vertexDescriptor, uint32_t pixelDescriptor, bool skipPixelShader)
 {
 	auto state = globals::state;
@@ -225,7 +231,9 @@ bool Hooks::BSShader_BeginTechnique::thunk(RE::BSShader* shader, uint32_t vertex
 
 	state->customVertexShader = nullptr;
 	state->customPixelShader = nullptr;
-	bool shaderFound = func(shader, vertexDescriptor, pixelDescriptor, skipPixelShader);
+	bool shaderFound = TechniqueLab::testing ?
+		BindTechniquePair(shader, vertexDescriptor, pixelDescriptor, skipPixelShader) :
+		func(shader, vertexDescriptor, pixelDescriptor, skipPixelShader);
 
 	const auto type = shader->shaderType.get();
 	if (!shaderFound && shaderCache->IsEnabled() && type > 0 && type < RE::BSShader::Type::Total &&
@@ -567,7 +575,9 @@ struct IDXGISwapChain_Present
 		NvPerf::OnPresentEnd();
 		LabIndirect::BeginFrame();
 		LabInstances::BeginFrame(globals::d3d::context);
-		LabTransforms::BeginFrame(!globals::state->IsMainOrLoadingMenuOpen());
+		const bool gameplay = !globals::state->IsMainOrLoadingMenuOpen();
+		LabTransforms::BeginFrame(gameplay);
+		TechniqueLab::Frame(gameplay);
 		LabShadow::BeginFrame(globals::d3d::context);
 		LiveStream::BeginFrame(globals::d3d::context);
 		WaterBatch::BeginFrame(globals::d3d::context);
@@ -1039,6 +1049,87 @@ namespace Hooks
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 
+	// Native lookup uses the original descriptors. The CS binding thunks
+	// below still select their own shaders using the modified descriptors.
+	static bool BindTechniquePair(RE::BSShader* shader, uint32_t vs, uint32_t ps, bool skip)
+	{
+		using namespace TechniqueLab;
+		auto& t = current;
+		const auto native = [&]() { return BSShader_BeginTechnique::func(shader, vs, ps, skip); };
+		if (t.inside || !running.load(std::memory_order_relaxed) || failed.load(std::memory_order_relaxed))
+			return native();
+
+		auto& c = t.sample.counts;
+		if ((++c[Calls] & 255) == 0 && Clock::now() >= t.sample.deadline) {
+			testing = t.active = false;
+			return native();
+		}
+		if (skip || globals::state->settingCustomShader) {
+			++c[Skipped];
+			return native();
+		}
+		if (t.sample.mode == Mode::Stock) {
+			++c[Stock];
+			return native();
+		}
+		t.inside = true;
+		struct Exit
+		{
+			~Exit() { current.inside = false; }
+		} exit;
+
+		const auto vertices = View::Map(shader, 0x28);
+		const auto pixels = View::Map(shader, 0x58);
+		auto& h = t.cache->Get(vs, ps);
+		if (h.Matches(vs, ps)) {
+			const auto* v = vertices.Match(h.vertexIndex, vs);
+			const auto* p = pixels.Match(h.pixelIndex, ps);
+			if (v && p) {
+				auto* vertex = reinterpret_cast<RE::BSGraphics::VertexShader*>(const_cast<Byte*>(v));
+				auto* pixel = reinterpret_cast<RE::BSGraphics::PixelShader*>(const_cast<Byte*>(p));
+				c[VertexSteps] += h.vertexLength;
+				c[PixelSteps] += h.pixelLength;
+				if (h.vertexLength + h.pixelLength >= 8)
+					++c[LongPairs];
+				if (t.sample.mode == Mode::Check || t.qualified < 16384 || (++t.tick & 1023) == 0) {
+					const auto ok = native();
+					++c[Checks];
+					if (!ok || *globals::game::currentVertexShader != vertex || *globals::game::currentPixelShader != pixel) {
+						failed = true;
+						++c[Errors];
+					} else {
+						++t.qualified;
+					}
+					return ok;
+				}
+
+				// The originals call these same thunks with the static
+				// renderer state. Their first argument is unused.
+				BSShader__BeginTechnique_SetVertexShader::thunk(nullptr, vertex);
+				BSShader__BeginTechnique_SetPixelShader::thunk(nullptr, pixel);
+				++c[Applied];
+				return true;
+			}
+			++c[Changed];
+		}
+
+		const auto ok = native();
+		if (!ok) {
+			++c[Missing];
+			return false;
+		}
+		Hint next{ vs, ps };
+		// Native binding may have caused a reload, so reacquire both maps.
+		if (View::Map(shader, 0x28).Learn(vs, *globals::game::currentVertexShader, next.vertexIndex, next.vertexLength) &&
+			View::Map(shader, 0x58).Learn(ps, *globals::game::currentPixelShader, next.pixelIndex, next.pixelLength)) {
+			h = next;
+			++c[Learned];
+		} else {
+			++c[Uncached];
+		}
+		return true;
+	}
+
 	struct CreateDepthStencil_PrecipitationMask
 	{
 		static void thunk(RE::BSGraphics::Renderer* This, uint32_t a_target, RE::BSGraphics::DepthStencilTargetProperties* a_properties)
@@ -1249,10 +1340,12 @@ namespace Hooks
 		stl::detour_thunk<BSShader_LoadShaders>(REL::RelocationID(101339, 108326));
 
 		logger::info("Hooking BSShader::BeginTechnique");
+		TechniqueLab::Before(REL::RelocationID(101341, 108328).address());
 		stl::detour_thunk<BSShader_BeginTechnique>(REL::RelocationID(101341, 108328));
 
 		stl::write_thunk_call<BSShader__BeginTechnique_SetVertexShader>(REL::RelocationID(101341, 108328).address() + REL::Relocate(0xC3, 0xD5));
 		stl::write_thunk_call<BSShader__BeginTechnique_SetPixelShader>(REL::RelocationID(101341, 108328).address() + REL::Relocate(0xD7, 0xEB));
+		TechniqueLab::After(BSShader__BeginTechnique_SetVertexShader::func.address(), BSShader__BeginTechnique_SetPixelShader::func.address());
 
 		logger::info("Hooking BSGraphics::SetDirtyStates");
 		stl::detour_thunk<BSGraphics_SetDirtyStates>(REL::RelocationID(75580, 77386));

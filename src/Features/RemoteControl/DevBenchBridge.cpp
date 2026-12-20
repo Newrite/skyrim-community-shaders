@@ -33,6 +33,7 @@
 #	include "WaterBatch.h"
 #	include "ShadowLab.h"
 #	include "LabTransforms.h"
+#	include "TechniqueLab.h"
 #	include "Features/GrassCollision.h"
 #	include "Features/GrassOptimizations.h"
 #	include "LabDepth.h"
@@ -1002,6 +1003,11 @@ namespace
 		RunHandler("communityshaders.transforms", &LabTransforms::Control, a_argsJson, a_sink, a_write);
 	}
 
+	void TechniquesToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.techniques", &TechniqueLab::Control, a_argsJson, a_sink, a_write);
+	}
+
 	void GrassToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
 	{
 		RunHandler("communityshaders.grass", [](const json& args) -> json {
@@ -1353,6 +1359,9 @@ namespace DevBenchBridge
 		static constexpr const char* transformsDesc =
 			R"({"description":"SE 1.5.97 inverse matrix trials. Verify packed math per site before sampled substitution. Requires Transforms.enable. Only stock and packed accept more than 300 frames.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status"]},"frames":{"type":"integer","minimum":1,"maximum":6000},"mode":{"type":"string","enum":["stock","observe","cache","verify-packed","packed"]}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.transforms", transformsDesc, &TransformsToolHandler, nullptr);
+		static constexpr const char* techniquesDesc =
+			R"({"description":"SE 1.5.97 technique table lookup. Requires Techniques.enable. Each trial expires after 90 seconds.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","status","stop"]},"mode":{"type":"string","enum":["stock","check","fast"]},"id":{"type":"integer","minimum":1}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.techniques", techniquesDesc, &TechniquesToolHandler, nullptr);
 		static constexpr const char* grassDesc =
 			R"({"description":"Temporary screen-space grass LOD trial. Also supports collision-set/status/cancel with the GrassCollisionEarlyOut startup marker and a finite lease.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["set","status","collision-set","collision-status","collision-cancel","shared-prepare","shared-set","shared-status","shared-cancel","order-set","order-status","order-cancel","samples","samples-status"]},"mode":{"type":"string","enum":["off","balanced","performance"]},"seconds":{"type":"integer","minimum":1,"maximum":120},"enabled":{"type":"boolean"},"proof":{"type":"boolean"},"id":{"type":"integer","minimum":1}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.grass", grassDesc, &GrassToolHandler, nullptr);
