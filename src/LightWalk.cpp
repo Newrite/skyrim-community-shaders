@@ -29,12 +29,12 @@ namespace LightWalk
 			Calls, Stock, Skipped, Fenced, Short, NoHint, Missing, Hits, Checks, Applied, Errors,
 			Visited, Steps, Reverse, HintMiss, NoHintHit, NoHintSteps, HitSteps, HitReverse,
 			Queues, Nested, LostLock, Erases, Sorted, Nearby, SortedHits, NearbyHits, Deferred,
-			Builds, Copies, Invalidated, Stamp, Conflicts, Total
+			Builds, Copies, Invalidated, Stamp, Conflicts, Idle, Total
 		};
 		constexpr std::array names{ "calls", "stock", "skipped", "fenced", "small", "noHint", "missing", "hits",
 			"checks", "applied", "errors", "visited", "steps", "reverse", "hintMiss", "noHintHit", "noHintSteps", "hitSteps", "hitReverse",
 			"queues", "nested", "lostLock", "erases", "sorted", "nearby", "sortedHits", "nearbyHits", "deferred",
-			"builds", "copies", "invalidated", "stamp", "conflicts" };
+			"builds", "copies", "invalidated", "stamp", "conflicts", "idle" };
 		static_assert(names.size() == Total);
 
 		struct Session
@@ -52,6 +52,7 @@ namespace LightWalk
 			bool active{}, inside{}, invalid{};
 			uint8_t kind{};
 			uintptr_t queueLock{};
+			QueueSearch::Demand demand;
 			QueueSearch::Stats stats{};
 			QueueSearch::Index index;
 		};
@@ -341,7 +342,7 @@ namespace LightWalk
 				discard();
 			else
 				++c[t.kind == 1 ? SortedHits : NearbyHits];
-			if (t.sample.mode == Mode::Check || t.verified < 4096 || (++t.tick & 1023) == 0) {
+			if (t.sample.mode == Mode::Check || t.verified < 4096 || (++t.tick & 1023) == 0 || !c[Checks]) {
 				uint32_t steps = 0;
 				bool linear = false;
 				for (const auto& member : light->geomList) {
@@ -494,6 +495,10 @@ namespace LightWalk
 			t.sample.counts[Invalidated] = t.stats.invalidated;
 			t.sample.counts[Stamp] = t.stats.changed;
 			t.sample.counts[Conflicts] = t.stats.conflicts;
+			if (t.sample.mode == Mode::Fast && (t.verified >= 4096 || !t.sample.counts[Hits])) {
+				const auto& c = t.sample.counts;
+				t.demand.Observe(c[Hits], c[Checks] - c[HintMiss], c[HitSteps], c[Copies]);
+			}
 			if (automatic && t.sample.counts[Errors])
 				logger::error("[Light walk] Membership mismatch, retaining original lookup");
 			if (automatic && t.sample.counts[Applied] && !trial.counts[Applied])
@@ -516,8 +521,15 @@ namespace LightWalk
 			running = false;
 			return;
 		}
-		if (t.sample.id != trial.id)
+		if (t.sample.id != trial.id) {
 			t.verified = t.tick = 0;
+			t.demand = {};
+		}
+		if (trial.mode == Mode::Fast && t.demand.Idle()) {
+			++trial.frames;
+			++trial.counts[Idle];
+			return;
+		}
 		t.stats = {};
 		t.sample = trial;
 		t.sample.counts.fill(0);

@@ -12,6 +12,33 @@ namespace QueueSearch
 
 	enum class Result : std::uint8_t { Defer, Found, Absent, Invalid };
 
+	// Recheck after a short quiet interval. Never use a previous queue's
+	// positive answers. Only the decision to index can persist.
+	struct Demand
+	{
+		std::uint32_t weak{}, remaining{};
+
+		void Observe(std::uint64_t hits, std::uint64_t comparisons, std::uint64_t steps, std::uint64_t copies) noexcept
+		{
+			// A single cheap sample should never turn off a busy scene.
+			// Compare estimated native search lengths to index construction.
+			if (hits >= 128 || (hits && (!comparisons || steps / comparisons > copies / hits))) {
+				weak = 0;
+			} else if (++weak >= 4) {
+				weak = 0;
+				remaining = 32;
+			}
+		}
+
+		[[nodiscard]] bool Idle() noexcept
+		{
+			if (!remaining)
+				return false;
+			--remaining;
+			return true;
+		}
+	};
+
 	struct Stats
 	{
 		std::uint64_t builds{}, copies{}, invalidated{}, changed{}, conflicts{};
