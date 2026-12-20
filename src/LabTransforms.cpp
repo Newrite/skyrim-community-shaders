@@ -1,6 +1,7 @@
 #include "LabTransforms.h"
 
 #include "Globals.h"
+#include "PackedInverse.h"
 #include "State.h"
 #include "Utils/VersionedRelocation.h"
 
@@ -30,7 +31,7 @@ namespace LabTransforms
 		using Transform = std::array<std::byte, 52>;
 		using Matrix = std::array<std::byte, 64>;
 		using MatrixFn = std::uintptr_t (*)(const void*, std::uintptr_t, void*);
-		constexpr std::uint32_t kMaxFrames = 300;
+		constexpr std::uint32_t kMaxFrames = 6000;
 		// About 5,000 world transforms per frame in Save167. Allocate only on the
 		// render thread during an explicit trial, and keep the exact input checks.
 		constexpr std::size_t kSlots = 8192;
@@ -45,7 +46,7 @@ namespace LabTransforms
 		static_assert(kNames.size() == kCallRvas.size());
 		static_assert(sizeof(RE::NiTransform) == sizeof(Transform));
 
-		enum class Mode { Observe, Stock, Cache };
+		enum class Mode { Observe, Stock, Cache, VerifyPacked, Packed };
 		enum Counter : std::size_t
 		{
 			Calls,
@@ -65,6 +66,8 @@ namespace LabTransforms
 			Audited,
 			Mismatches,
 			PreviousFrameHits,
+			PackedRejected,
+			PackedApplied,
 			CounterCount
 		};
 		using Counters = std::array<std::uint64_t, CounterCount>;
@@ -114,6 +117,9 @@ namespace LabTransforms
 		std::mutex captureLock;
 		Capture capture;
 		thread_local Frame frame;
+		thread_local std::array<std::uint64_t, kCallRvas.size()> packedChecks{};
+		thread_local std::array<std::uint64_t, kCallRvas.size()> packedSequence{};
+		std::atomic<bool> packedFailed{};
 		std::atomic<bool> busy{ false };
 		std::atomic<std::uint64_t> activeId{ 0 };
 		std::atomic<std::uint32_t> installedMask{ 0 };
@@ -192,6 +198,50 @@ namespace LabTransforms
 			if (!ValidArguments(source, destination)) {
 				++counts[InvalidArguments];
 				return engine(source, mode, destination);
+			}
+			if (frame.mode == Mode::VerifyPacked || frame.mode == Mode::Packed) {
+				if (packedFailed.load(std::memory_order_relaxed)) {
+					++counts[PackedRejected];
+					return engine(source, mode, destination);
+				}
+
+				// Qualify each call site separately on the presenting thread.
+				// Neither output bytes nor engine pointers survive this call.
+				const bool audit = frame.mode == Mode::VerifyPacked || packedChecks[Site] < 32768 ||
+					(++packedSequence[Site] & 1023) == 0;
+				if (!audit) {
+					if (!PackedInverse::Build(source, destination)) {
+						++counts[PackedRejected];
+						return engine(source, mode, destination);
+					}
+					++counts[PackedApplied];
+					return 0;
+				}
+
+				Matrix predicted;
+				Transform input;
+				std::memcpy(input.data(), source, sizeof(Transform));
+				const auto before = _mm_getcsr();
+				if (!PackedInverse::Build(input.data(), predicted.data())) {
+					++counts[PackedRejected];
+					return engine(source, mode, destination);
+				}
+				const auto predictedCSR = _mm_getcsr();
+				_mm_setcsr(before);
+				const auto result = engine(source, mode, destination);
+				const auto originalCSR = _mm_getcsr();
+				++counts[Audited];
+				if (result != 0 || originalCSR != predictedCSR ||
+					std::memcmp(destination, predicted.data(), sizeof(Matrix)) ||
+					std::memcmp(source, input.data(), sizeof(Transform))) {
+					packedFailed.store(true, std::memory_order_relaxed);
+					++counts[Mismatches];
+					CloseFrame(Clock::now(), "packedMismatch");
+					_mm_setcsr(originalCSR);
+				} else {
+					++packedChecks[Site];
+				}
+				return result;
 			}
 			std::uint32_t scale{};
 			std::memcpy(&scale, static_cast<const std::byte*>(source) + 48, sizeof(scale));
@@ -387,17 +437,22 @@ namespace LabTransforms
 			if (!installedMask.load())
 				return { { "available", false }, { "installation", installation.load() } };
 			if (args.contains("mode")) {
-				if (args["mode"] == "cache")
+				if (args["mode"] == "verify-packed")
+					mode = Mode::VerifyPacked;
+				else if (args["mode"] == "packed")
+					mode = Mode::Packed;
+				else if (args["mode"] == "cache")
 					mode = Mode::Cache;
 				else if (args["mode"] == "stock")
 					mode = Mode::Stock;
 				else if (args["mode"] != "observe")
-					return { { "error", "Expected mode observe, stock or cache" } };
+					return { { "error", "Expected observe, stock, cache, verify-packed or packed" } };
 			}
 			if (args.contains("frames")) {
 				const auto& requested = args["frames"];
-				if (!requested.is_number_integer() || requested < 1 || requested > kMaxFrames)
-					return { { "error", "frames must be an integer from 1 to 300" } };
+				const auto limit = mode == Mode::Stock || mode == Mode::Packed ? kMaxFrames : 300u;
+				if (!requested.is_number_integer() || requested < 1 || requested > limit)
+					return { { "error", "Expected 1..300 frames, or up to 6000 in stock or packed" } };
 				frames = requested.get<std::uint32_t>();
 			}
 		}
@@ -417,7 +472,7 @@ namespace LabTransforms
 				capture.id = id;
 				capture.mode = mode;
 				capture.requestedFrames = frames;
-				capture.deadline = now + kDeadline;
+				capture.deadline = now + (frames > 300 ? std::chrono::seconds(100) : kDeadline);
 				busy.store(true, std::memory_order_relaxed);
 			} else if (action == "stop" && Busy()) {
 				Finish("stop");
@@ -430,7 +485,7 @@ namespace LabTransforms
 		const auto verified = verifiedCallMask.load();
 		constexpr std::array keys{ "calls", "outsideWorld", "stock", "alternateMode", "invalidArguments", "invalidScale",
 			"exceptionsUnmasked", "cold", "collision", "transformChanged", "mxcsrChanged", "unstableStock",
-			"opportunity", "reused", "audited", "mismatches", "previousFrameHits" };
+			"opportunity", "reused", "audited", "mismatches", "previousFrameHits", "packedRejected", "packedApplied" };
 		static_assert(keys.size() == CounterCount);
 		Json sites = Json::object();
 		for (std::size_t site = 0; site < snapshot.sites.size(); ++site) {
@@ -440,12 +495,12 @@ namespace LabTransforms
 			for (std::size_t counter = 0; counter < CounterCount; ++counter)
 				item[keys[counter]] = snapshot.sites[site][counter];
 		}
-		constexpr std::array modeNames{ "observe", "stock", "cache" };
+		constexpr std::array modeNames{ "observe", "stock", "cache", "verify-packed", "packed" };
 		return { { "available", mask != 0 }, { "installation", installation.load() }, { "active", running },
 			{ "mode", modeNames[static_cast<std::size_t>(snapshot.mode)] }, { "id", snapshot.id },
 			{ "stopReason", snapshot.reason }, { "requestedFrames", snapshot.requestedFrames },
 			{ "completedFrames", snapshot.completedFrames }, { "excludedFrames", snapshot.excludedFrames }, { "partialFrames", snapshot.partialFrames },
 			{ "frameElapsedNs", std::vector(snapshot.frameNs.begin(), snapshot.frameNs.begin() + snapshot.completedFrames) },
-			{ "slots", kSlots }, { "sites", std::move(sites) } };
+			{ "packedFailed", packedFailed.load() }, { "slots", kSlots }, { "sites", std::move(sites) } };
 	}
 }
