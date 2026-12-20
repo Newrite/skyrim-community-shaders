@@ -1,5 +1,6 @@
 #include "GrassDepthOrder.h"
 #include "GrassDepthEvidence.h"
+#include "GrassProbeCursor.h"
 
 #include "Features/ExtendedHorizon/WaterTargetProof.h"
 #include "Features/GrassOptimizations.h"
@@ -59,6 +60,8 @@ namespace GrassDepthOrder
 		};
 		std::array<Verified, 8> verified;
 		DepthEvidence evidence;
+		ProbeCursor cursor;
+		std::atomic<uint64_t> rewinds{};
 		Verified candidate;
 		uint32_t candidateTier{}, cooldown{}, empty{};
 		std::atomic<uint64_t> queued{}, automaticDraws{}, complete{};
@@ -191,7 +194,7 @@ namespace GrassDepthOrder
 		}
 		result.update(nlohmann::json{
 			{ "automatic", Automatic() }, { "pending", pending.load() }, { "queued", queued.load() },
-			{ "complete", complete.load() }, { "automaticDraws", automaticDraws.load() },
+			{ "complete", complete.load() }, { "automaticDraws", automaticDraws.load() }, { "rewinds", rewinds.load() },
 			{ "wide", Wide() }, { "wideDispatches", wideDispatches.load() },
 			{ "blocks", blockCount.load() }, { "histogramBytes", requested.load() },
 			{ "proof", proof.load() }, { "failed", failed.load() }, { "builds", builds.load() },
@@ -218,7 +221,8 @@ namespace GrassDepthOrder
 		evidence = {};
 		candidate = {};
 		pending = false;
-		queued = complete = automaticDraws = 0;
+		cursor = {};
+		rewinds = queued = complete = automaticDraws = 0;
 		nextDraw = ordinal = cooldown = empty = 0;
 		checks = changed = written = positive = tiers = 0;
 	}
@@ -247,7 +251,9 @@ namespace GrassDepthOrder
 			lastTicket = active.id;
 			nextDraw = 0;
 		}
-		if ((checking || !active.id) && ordinal && nextDraw >= ordinal)
+		if (!active.id && cursor.Begin())
+			++rewinds;
+		if (checking && ordinal && nextDraw >= ordinal)
 			nextDraw = 0;
 		selected = false;
 		ordinal = 0;
@@ -371,11 +377,7 @@ namespace GrassDepthOrder
 		const bool known = qualified != verified.end() && (qualified->tierMask & (1u << tier));
 		// In automatic mode one unverified draw may write only to scratch.
 		// Keep the original in place until the asynchronous comparison passes.
-		const bool probe = !active.id && !known && !selected && !evidence.Pending() && !cooldown && drawNumber >= nextDraw;
-		if (probe) {
-			nextDraw = drawNumber + 1;
-			selected = true;
-		}
+		const bool probe = !active.id && !known && !evidence.Pending() && !cooldown && cursor.Take(drawNumber);
 		if (!checking && !probe && !known) {
 			++skipped;
 			return false;
