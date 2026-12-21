@@ -11,6 +11,7 @@
 #include "LabInstances.h"
 #include "LiveStream.h"
 #include "WaterBatch.h"
+#include "LabInverseSkip.h"
 #include "LabTransforms.h"
 #include "WorldPack/WorldPack.h"
 #include "UtilityTrial/UtilityTrial.h"
@@ -547,6 +548,8 @@ struct IDXGISwapChain_Present
 	{
 		// Nsight Perf passes span one frame's rendering: ended before the overlay and Present, begun after.
 		NvPerf::OnPresentBegin();
+		if (This == globals::d3d::swapChain && (Flags & DXGI_PRESENT_TEST) == 0)
+			LabInverseSkip::EndFrame();
 		LabTransforms::EndFrame();
 		WaterBatch::EndFrame(globals::d3d::context);
 		LiveStream::EndFrame(globals::d3d::context);
@@ -590,6 +593,8 @@ struct IDXGISwapChain_Present
 		LabIndirect::BeginFrame();
 		LabInstances::BeginFrame(globals::d3d::context);
 		const bool gameplay = !globals::state->IsMainOrLoadingMenuOpen();
+		if (This == globals::d3d::swapChain && (Flags & DXGI_PRESENT_TEST) == 0 && retval != DXGI_ERROR_WAS_STILL_DRAWING)
+			LabInverseSkip::BeginFrame(gameplay, retval == S_OK);
 		LabTransforms::BeginFrame(gameplay);
 		if (This == globals::d3d::swapChain && (Flags & DXGI_PRESENT_TEST) == 0)
 			WorldPack::Frame(gameplay, retval == S_OK);
@@ -1496,6 +1501,8 @@ namespace Hooks
 		}
 
 		stl::write_thunk_call<BSLightingShader_SetupGeometry_GeometrySetupConstantPointLights>(REL::RelocationID(100565, 107300).address() + Util::VersionedRelocation::Select(0x523, 0xB0E, 0xB30));
+		LabInverseSkip::Install(reinterpret_cast<std::uintptr_t>(&BSLightingShader_SetupGeometry_GeometrySetupConstantPointLights::thunk),
+			[] { return BSLightingShader_SetupGeometry_GeometrySetupConstantPointLights::func.address(); });
 		LabTransforms::Install();
 		PixelRuns::Install();
 		WorldPack::Install();
@@ -1525,4 +1532,9 @@ namespace Hooks
 		logger::info("Hooking CreateDXGIFactory");
 		*(uintptr_t*)&ptrCreateDXGIFactory = SKSE::PatchIAT(hk_CreateDXGIFactory, "dxgi.dll", "CreateDXGIFactory");
 	}
+}
+
+nlohmann::json LightingInverseControl(const nlohmann::json& args)
+{
+	return LabInverseSkip::Request(args);
 }

@@ -6,6 +6,7 @@
 #include "OfflineBatches.h"
 #include "LodBatches.h"
 #include "I18n/I18n.h"
+#include "InverseLease.h"
 #include "Menu.h"
 #include "Menu/AdvancedSettingsRenderer.h"
 #include "Menu/ThemeManager.h"
@@ -66,7 +67,7 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 		Plugin::BUILD_DIRTY ? " (dirty)" : "");
 	// Keep the existing budget available after the six optional light queue calls.
 	SKSE::AllocTrampoline((1 << 10) + 6 * 14 + WorldPack::Reserve() + UtilityWorldCapture::Reserve() +
-		FramePipeline::Reserve() + PixelRuns::Reserve() + ReceiverTrial::Reserve());
+		FramePipeline::Reserve() + PixelRuns::Reserve() + ReceiverTrial::Reserve() + InverseLease::trampolineBytes);
 	return Load();
 }
 

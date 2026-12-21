@@ -42,6 +42,8 @@
 #	include "FramePipeline/Motion/Motion.h"
 #	include "FramePipeline/PixelRuns/PixelRuns.h"
 #	include "FramePipeline/Owners/NativeCommit.h"
+
+nlohmann::json LightingInverseControl(const nlohmann::json& args);
 #	include "Features/GrassCollision.h"
 #	include "Features/GrassOptimizations.h"
 #	include "LabDepth.h"
@@ -1041,6 +1043,11 @@ namespace
 		RunHandler("communityshaders.nativecommit", &FramePipeline::NativeCommit::Control, a_argsJson, a_sink, a_write);
 	}
 
+	void InverseProbeHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.inverseprobe", &LightingInverseControl, a_argsJson, a_sink, a_write);
+	}
+
 	void PixelRunsToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
 	{
 		RunHandler("communityshaders.pixelruns", &PixelRuns::Control, a_argsJson, a_sink, a_write);
@@ -1430,6 +1437,9 @@ namespace DevBenchBridge
 		static constexpr const char* nativeCommitDesc =
 			R"({"description":"Bounded SE 1.5.97 native dirty-state trials on ordinary indexed draws. Requires NativeCommit.enable. Verify with observe before fast.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status"]},"id":{"type":"integer","minimum":1},"frames":{"type":"integer","minimum":1,"maximum":3600},"mode":{"type":"string","enum":["stock","observe","fast"]}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.nativecommit", nativeCommitDesc, &NativeCommitHandler, nullptr);
+		static constexpr const char* inverseProbeDesc =
+			R"({"description":"Bounded SE 1.5.97 world-space Lighting inverse trials. Requires InverseProbe.enable. Verify with observe before fast.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status"]},"id":{"type":"integer","minimum":1},"frames":{"type":"integer","minimum":1,"maximum":1800},"mode":{"type":"string","enum":["stock","observe","fast"]}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.inverseprobe", inverseProbeDesc, &InverseProbeHandler, nullptr);
 		static constexpr const char* pixelRunsDesc =
 			R"({"description":"Bounded SE PS resource commit trial. Requires PixelRuns.enable. Use census, check, pilot and measure in order.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","status","stop"]},"id":{"type":"integer","minimum":1},"mode":{"type":"string","enum":["stock","census","check","pilot","measure"]},"frames":{"type":"integer","minimum":1,"maximum":1800}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.pixelruns", pixelRunsDesc, &PixelRunsToolHandler, nullptr);
