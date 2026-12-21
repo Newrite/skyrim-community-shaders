@@ -41,6 +41,7 @@
 #	include "FramePipeline/Pipeline.h"
 #	include "FramePipeline/Motion/Motion.h"
 #	include "FramePipeline/PixelRuns/PixelRuns.h"
+#	include "FramePipeline/Owners/NativeCommit.h"
 #	include "Features/GrassCollision.h"
 #	include "Features/GrassOptimizations.h"
 #	include "LabDepth.h"
@@ -1035,6 +1036,11 @@ namespace
 		RunHandler("communityshaders.framepipeline", &FramePipeline::Control, a_argsJson, a_sink, a_write);
 	}
 
+	void NativeCommitHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.nativecommit", &FramePipeline::NativeCommit::Control, a_argsJson, a_sink, a_write);
+	}
+
 	void PixelRunsToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
 	{
 		RunHandler("communityshaders.pixelruns", &PixelRuns::Control, a_argsJson, a_sink, a_write);
@@ -1421,6 +1427,9 @@ namespace DevBenchBridge
 		static constexpr const char* framePipelineDesc =
 			R"({"description":"Bounded SE Utility frame pipeline. Requires FramePipelineUtilitySources.enable and a certified immediate context. Pilot requires current verified single-owner depth evidence. Packet verification is tagged and unculled and never grants pilot proof.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status"]},"id":{"type":"integer","minimum":1},"mode":{"type":"string","enum":["stock","warm","prepare","verify","pilot"]},"frames":{"type":"integer","minimum":1,"maximum":1800},"proof":{"type":"integer","minimum":1},"visibility":{"type":"string","enum":["none","side","hiz"]},"indexLimit":{"type":"integer","minimum":3,"maximum":12288},"scans":{"type":"integer","minimum":1,"maximum":4096},"cursor":{"type":"integer","minimum":0,"maximum":8},"path":{"type":"string","enum":["tagged","native","resident"]},"packing":{"type":"string","enum":["structured","replica","typed"]},"async":{"type":"boolean"},"readback":{"type":"boolean"},"hoist":{"type":"boolean"},"hizMinOrdinal":{"type":"integer","minimum":0,"maximum":8192,"description":"Earliest indexed ordinal for a Prepare-only Hi-Z snapshot."},"prefilter":{"type":"boolean","description":"Skip Pilot candidates with no matching retained source before inspecting D3D bindings."},"preview":{"type":"boolean","description":"Run additional whole-bucket preview on single-owner requests."},"packet":{"type":"boolean","description":"Private multi-owner comparison for verify, tagged, visibility none. Keeps all original draws."},"seal":{"type":"string","enum":["depth","present"]}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.framepipeline", framePipelineDesc, &FramePipelineHandler, nullptr);
+		static constexpr const char* nativeCommitDesc =
+			R"({"description":"Bounded SE 1.5.97 native dirty-state trials on ordinary indexed draws. Requires NativeCommit.enable. Verify with observe before fast.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status"]},"id":{"type":"integer","minimum":1},"frames":{"type":"integer","minimum":1,"maximum":3600},"mode":{"type":"string","enum":["stock","observe","fast"]}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.nativecommit", nativeCommitDesc, &NativeCommitHandler, nullptr);
 		static constexpr const char* pixelRunsDesc =
 			R"({"description":"Bounded SE PS resource commit trial. Requires PixelRuns.enable. Use census, check, pilot and measure in order.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","status","stop"]},"id":{"type":"integer","minimum":1},"mode":{"type":"string","enum":["stock","census","check","pilot","measure"]},"frames":{"type":"integer","minimum":1,"maximum":1800}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.pixelruns", pixelRunsDesc, &PixelRunsToolHandler, nullptr);

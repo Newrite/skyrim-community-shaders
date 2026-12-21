@@ -17,6 +17,7 @@
 #include "FramePipeline/Pipeline.h"
 #include "FramePipeline/Lighting/RigidLighting.h"
 #include "FramePipeline/PixelRuns/PixelRuns.h"
+#include "FramePipeline/Owners/NativeCommit.h"
 #include "TechniqueLab.h"
 #include "LightWalk.h"
 #include "LabTriangleUpload.h"
@@ -597,6 +598,8 @@ struct IDXGISwapChain_Present
 			FramePipeline::Frame(gameplay, retval == S_OK);
 			if (PixelRuns::Enabled() && retval != DXGI_ERROR_WAS_STILL_DRAWING)
 				PixelRuns::Frame(gameplay, retval == S_OK);
+			if (FramePipeline::NativeCommit::installed.load(std::memory_order_acquire) && retval != DXGI_ERROR_WAS_STILL_DRAWING)
+				FramePipeline::NativeCommit::Frame(gameplay, retval == S_OK);
 		}
 		TechniqueLab::Frame(gameplay);
 		LightWalk::Frame(gameplay);
@@ -687,8 +690,17 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChain(
 
 void Hooks::BSGraphics_SetDirtyStates::thunk(bool isCompute)
 {
-	const bool tracked = PixelRuns::Enabled() && PixelRuns::Enter(isCompute, _ReturnAddress());
-	func(isCompute);
+	namespace Commit = FramePipeline::NativeCommit;
+	const auto caller = _ReturnAddress();
+	const bool pixelRuns = PixelRuns::Enabled();
+	const bool tracked = pixelRuns && PixelRuns::Enter(isCompute, caller);
+	const auto trial = Commit::active.load(std::memory_order_acquire);
+	bool verify = false;
+	if (!trial || isCompute || pixelRuns || !Commit::Omit(trial, caller, func.address(), verify)) {
+		func(isCompute);
+		if (verify)
+			Commit::CheckForward(trial);
+	}
 	if (tracked)
 		PixelRuns::Leave();
 	globals::state->Draw();
@@ -1389,7 +1401,11 @@ namespace Hooks
 		TechniqueLab::After(BSShader__BeginTechnique_SetVertexShader::func.address(), BSShader__BeginTechnique_SetPixelShader::func.address());
 
 		logger::info("Hooking BSGraphics::SetDirtyStates");
-		stl::detour_thunk<BSGraphics_SetDirtyStates>(REL::RelocationID(75580, 77386));
+		const auto dirtyEntry = REL::RelocationID(75580, 77386).address();
+		FramePipeline::NativeCommit::BeforeAttach(dirtyEntry);
+		stl::detour_thunk<BSGraphics_SetDirtyStates>(dirtyEntry);
+		FramePipeline::NativeCommit::AfterAttach(BSGraphics_SetDirtyStates::func.address(),
+			reinterpret_cast<std::uintptr_t>(&BSGraphics_SetDirtyStates::thunk));
 
 		logger::info("Hooking BSGraphics::Renderer::InitD3D");
 		stl::write_thunk_call<BSGraphics_Renderer_Init_InitD3D>(REL::RelocationID(75595, 77226).address() + REL::Relocate(0x50, 0x2BC));
