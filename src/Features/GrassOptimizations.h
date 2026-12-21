@@ -239,7 +239,7 @@ private:
 		uint32_t bucketCount;
 		uint32_t groupCount;
 		uint32_t dispatchWidth;
-		uint32_t pad;
+		uint32_t inlineInputs;
 	};
 	STATIC_ASSERT_ALIGNAS_16(CullDispatchCB);
 
@@ -260,7 +260,8 @@ private:
 	{
 		CullBucketCB cull;
 		uint32_t decodedRotationCapacity;
-		std::array<std::byte, 256 - sizeof(CullBucketCB) - sizeof(uint32_t)> cullPadding;
+		uint32_t inlineCullInputs;
+		std::array<std::byte, 256 - sizeof(CullBucketCB) - 2 * sizeof(uint32_t)> cullPadding;
 		TruePBR::GrassPBRConstants material;
 		std::array<std::byte, 256 - sizeof(TruePBR::GrassPBRConstants)> materialPadding;
 		GrassPerGeometry geometry;
@@ -472,10 +473,15 @@ private:
 
 	std::unique_ptr<ConstantBuffer> cullBucketCB;
 	uint32_t cullBucketCBSlots = 0;
+	// Written only by the render owner before publishing a new cull list.
+	uint64_t inlineCullLease = 0;
+	bool inlineCullActive = false;
+	json ControlInlineCull(const json& args, std::string_view command);
 	inline static constexpr uint32_t kSlotBytes = sizeof(CullBucketSlot);
 	inline static constexpr uint32_t kSlotMaterialOffset = offsetof(CullBucketSlot, material);
 	static_assert(sizeof(CullBucketSlot) == 768 && offsetof(CullBucketSlot, cull) == 0 &&
 				  offsetof(CullBucketSlot, decodedRotationCapacity) == 96 &&
+				  offsetof(CullBucketSlot, inlineCullInputs) == 100 &&
 				  kSlotMaterialOffset == 256 && offsetof(CullBucketSlot, geometry) == 512);
 
 	std::unique_ptr<ConstantBuffer> vanillaDrawCB;

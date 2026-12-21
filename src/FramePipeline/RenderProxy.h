@@ -1,10 +1,12 @@
 #pragma once
 
 #include "Residency/Geometry.h"
+#include "Detached/UtilityCapture.h"
 
 #include <atomic>
 #include <limits>
 #include <memory>
+#include <new>
 #include <type_traits>
 
 namespace FramePipeline
@@ -71,6 +73,11 @@ namespace FramePipeline
 	};
 	inline constexpr PacketLimits kPrivatePacket{ 8, 16384, true };
 
+	[[nodiscard]] inline DetachedScene::Cut DiagnosticCut(SceneGeneration stamp) noexcept
+	{
+		return { { stamp.device, stamp.scene }, stamp.frame, stamp.arena };
+	}
+
 	/** @brief Capture only successful draws. Ordinal gaps preserve rejected observations as packet fences. */
 	struct SceneSnapshot
 	{
@@ -79,6 +86,18 @@ namespace FramePipeline
 		PacketLimits packetLimits;
 		bool prepareImage{};
 		std::array<RenderProxy, kMaxInstances> rows;
+		std::unique_ptr<DetachedUtility::Capture> detached;
+
+		[[nodiscard]] bool BeginDetached(bool reuseMeshes = false) noexcept
+		{
+			if (!detached)
+				detached.reset(new (std::nothrow) DetachedUtility::Capture);
+			if (!detached)
+				return false;
+			detached->cut = DiagnosticCut(stamp);
+			detached->reuseMeshes = reuseMeshes;
+			return true;
+		}
 
 		void Begin(SceneGeneration generation, PacketLimits limits = {}, bool image = false) noexcept
 		{
@@ -86,6 +105,12 @@ namespace FramePipeline
 			packetLimits = limits;
 			prepareImage = image;
 			count = dropped = 0;
+			if (detached) {
+				while (detached->count)
+					detached->rows[--detached->count].source.reset();
+				detached->cut = {};
+				detached->capped = detached->denied = 0;
+			}
 		}
 		[[nodiscard]] bool Append(const RenderProxy& proxy) noexcept
 		{
@@ -144,6 +169,7 @@ namespace FramePipeline
 		SceneGeneration stamp;
 		Parameters size;
 		PlanStats stats;
+		DetachedUtility::Result detached;
 		std::array<RenderProxy, kMaxInstances> rows;
 		std::array<Residency::Bound, kMaxInstances> bounds;
 		std::array<InstanceRecord, kMaxInstances> instances;
@@ -184,6 +210,9 @@ namespace FramePipeline
 	{
 		[[nodiscard]] bool operator()(const SceneSnapshot& input, ScenePlan& output,
 			const std::atomic_bool& stop) const noexcept;
+
+	private:
+		mutable DetachedUtility::MeshReuse meshReuse;
 	};
 
 	/** @brief Refresh camera-relative translation only. Compare the full result with the actual current upload. */

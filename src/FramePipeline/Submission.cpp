@@ -238,8 +238,11 @@ namespace FramePipeline::Detail
 		// A zero bucket is an explicit fence, so this path cannot merge owners.
 		if (Settings().UsesPreview())
 			proxy.bucket = Owners::Confirm(proxy, p, Settings().packet ? &actualOwner : nullptr);
-		if (writer && writer.InputData().Append(proxy))
+		if (writer && writer.InputData().Append(proxy)) {
 			++totals.appended;
+			if (output.detached.enabled && writer.InputData().detached)
+				writer.InputData().detached->Add(source, proxy);
+		}
 		if (!reader)
 			return false;
 		const auto& plan = reader.OutputData();

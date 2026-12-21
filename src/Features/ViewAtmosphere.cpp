@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <d3d11shader.h>
+#include <d3dcompiler.h>
 #include <cstring>
 #include <filesystem>
+#include <optional>
 
 #include "Deferred.h"
 #include "Features/CloudShadows.h"
@@ -26,17 +29,80 @@ namespace
 {
 	constexpr UINT kReflectionSkyPartCount = 8;
 
-	bool SplitReflectionSkyAtStartup()
+	struct ReflectionSkyMode
 	{
-		static const bool enabled = [] {
+		bool split{}, parity{}, medium{};
+	};
+
+	const ReflectionSkyMode& ReflectionSkyAtStartup()
+	{
+		static const ReflectionSkyMode mode = [] {
 			try {
-				std::error_code error;
-				return std::filesystem::exists("Data/SKSE/Plugins/CommunityShaders/ReflectionSkyParallel.enable", error) && !error;
+				const auto exists = [](const char* path) {
+					std::error_code error;
+					return std::filesystem::exists(path, error) && !error;
+				};
+				const bool split = exists("Data/SKSE/Plugins/CommunityShaders/ReflectionSkyParallel.enable");
+				const bool parity = exists("Data/SKSE/Plugins/CommunityShaders/ReflectionSkyParity.enable");
+				const bool medium = exists("Data/SKSE/Plugins/CommunityShaders/ReflectionSkyParityMedium.enable");
+				if ((split && parity) || (medium && !parity)) {
+					logger::warn("ReflectionSkyParity incompatible startup markers; using stock reflection");
+					return ReflectionSkyMode{};
+				}
+				if (parity)
+					logger::info("ReflectionSkyParity enabled; only stock reflection results will be published");
+				return ReflectionSkyMode{ split, parity, medium };
 			} catch (...) {
-				return false;
+				return ReflectionSkyMode{};
 			}
 		}();
-		return enabled;
+		return mode;
+	}
+
+	bool QualifyReflectionKernel(ID3DBlob* bytes, UINT width, UINT height, bool finish = false, bool medium = false)
+	{
+		winrt::com_ptr<ID3D11ShaderReflection> reflection;
+		if (!bytes || FAILED(D3DReflect(bytes->GetBufferPointer(), bytes->GetBufferSize(), IID_PPV_ARGS(&reflection))))
+			return false;
+		UINT x{}, y{}, z{};
+		reflection->GetThreadGroupSize(&x, &y, &z);
+		D3D11_SHADER_DESC desc{};
+		if (x != width || y != height || z != 1 || FAILED(reflection->GetDesc(&desc)))
+			return false;
+
+		const auto binds = [&](const char* name, D3D_SHADER_INPUT_TYPE type, UINT slot, D3D_SRV_DIMENSION dimension) {
+			D3D11_SHADER_INPUT_BIND_DESC value{};
+			return SUCCEEDED(reflection->GetResourceBindingDescByName(name, &value)) &&
+			       value.Type == type && value.BindPoint == slot && value.BindCount == 1 && value.Dimension == dimension;
+		};
+		UINT outputs = 0;
+		for (UINT i = 0; i < desc.BoundResources; ++i) {
+			D3D11_SHADER_INPUT_BIND_DESC value{};
+			if (FAILED(reflection->GetResourceBindingDesc(i, &value)))
+				return false;
+			switch (value.Type) {
+			case D3D_SIT_CBUFFER:
+			case D3D_SIT_TBUFFER:
+			case D3D_SIT_TEXTURE:
+			case D3D_SIT_SAMPLER:
+			case D3D_SIT_STRUCTURED:
+			case D3D_SIT_BYTEADDRESS:
+				break;
+			case D3D_SIT_UAV_RWTYPED:
+				++outputs;
+				break;
+			default:
+				return false;
+			}
+		}
+		if (medium)
+			return outputs == 2 &&
+			       binds("ReflectionLuminance", D3D_SIT_UAV_RWTYPED, 0, D3D_SRV_DIMENSION_TEXTURE3D) &&
+			       binds("ReflectionTransmittance", D3D_SIT_UAV_RWTYPED, 1, D3D_SRV_DIMENSION_TEXTURE3D);
+		if (outputs != 1 || !binds("ReflectionSkySH", D3D_SIT_UAV_RWTYPED, 0, D3D_SRV_DIMENSION_TEXTURE2D))
+			return false;
+		return !finish || (desc.BoundResources == 2 &&
+		                  binds("ReflectionSkyParts", D3D_SIT_TEXTURE, 77, D3D_SRV_DIMENSION_TEXTURE2D));
 	}
 }
 
@@ -430,8 +496,10 @@ void ViewAtmosphere::RenderReflection()
 	if (!loaded || !settings.enabled || !ready || !sky.loaded || !sky.cbData.enabled || globals::state->isMapMenuOpen ||
 		!sky.texTrLut || !sky.texMsLut || !sky.texSvLut || !sky.texApLut || !sky.texSkyTail || !sky.csSkyTailGen || !CompositeEnabled())
 		return;
+	const auto& skyMode = ReflectionSkyAtStartup();
 	if (!reflectionShadersRequested) {
 		reflectionShadersRequested = true;
+		winrt::com_ptr<ID3DBlob> mediumCode, skyCode, partsCode, finishCode;
 		std::vector<std::pair<const char*, const char*>> defines{ { "PHYSICAL_SKY", "" } };
 		if (fog.loaded)
 			defines.emplace_back("EXP_HEIGHT_FOG", "");
@@ -439,15 +507,15 @@ void ViewAtmosphere::RenderReflection()
 			defines.emplace_back("TERRAIN_SHADOWS", "");
 		if (globals::features::cloudShadows.loaded)
 			defines.emplace_back("CLOUD_SHADOWS", "");
-		reflectionCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ViewAtmosphere\\Reflection.cs.hlsl", defines, "cs_5_0")));
+		reflectionCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ViewAtmosphere\\Reflection.cs.hlsl", defines, "cs_5_0", "main", skyMode.parity ? mediumCode.put() : nullptr)));
 		defines.emplace_back("REFLECTION_SKY_SH", "");
-		reflectionSkyCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ViewAtmosphere\\Reflection.cs.hlsl", defines, "cs_5_0")));
-		if (reflectionSkyCS && SplitReflectionSkyAtStartup()) {
+		reflectionSkyCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ViewAtmosphere\\Reflection.cs.hlsl", defines, "cs_5_0", "main", skyMode.parity ? skyCode.put() : nullptr)));
+		if (reflectionSkyCS && (skyMode.split || skyMode.parity)) {
 			try {
 				defines.emplace_back("REFLECTION_SKY_SH_PARTS", "");
-				reflectionSkyPartsCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ViewAtmosphere\\Reflection.cs.hlsl", defines, "cs_5_0")));
+				reflectionSkyPartsCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ViewAtmosphere\\Reflection.cs.hlsl", defines, "cs_5_0", "main", skyMode.parity ? partsCode.put() : nullptr)));
 				defines.back() = { "REFLECTION_SKY_SH_FINISH", "" };
-				reflectionSkyFinishCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ViewAtmosphere\\Reflection.cs.hlsl", defines, "cs_5_0")));
+				reflectionSkyFinishCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ViewAtmosphere\\Reflection.cs.hlsl", defines, "cs_5_0", "main", skyMode.parity ? finishCode.put() : nullptr)));
 				if (reflectionSkyPartsCS && reflectionSkyFinishCS) {
 					const D3D11_TEXTURE2D_DESC desc{
 						.Width = 4,
@@ -474,8 +542,19 @@ void ViewAtmosphere::RenderReflection()
 			} catch (...) {
 				reflectionSkyParts.reset();
 			}
+			if (skyMode.parity && reflectionSkyParts) {
+				reflectionParityQualified = QualifyReflectionKernel(skyCode.get(), 16, 16) &&
+				                            QualifyReflectionKernel(partsCode.get(), 32, 1) &&
+				                            QualifyReflectionKernel(finishCode.get(), 8, 1, true) &&
+				                            QualifyReflectionKernel(mediumCode.get(), 32, 2, false, true);
+				if (reflectionParityQualified)
+					logger::info("ReflectionSkyParity qualified stock/parts/finish/medium shader contracts");
+				else
+					logger::warn("ReflectionSkyParity rejected shader contract");
+			}
 			if (!reflectionSkyParts)
-				logger::warn("ReflectionSkyParallel unavailable. Using the original single-group pass.");
+				logger::warn("ReflectionSky {} unavailable. Using the original single-group pass.",
+					skyMode.parity ? "parity" : "parallel");
 		}
 	}
 	if (!reflectionCS || !reflectionSkyCS)
@@ -586,11 +665,13 @@ void ViewAtmosphere::RenderReflection()
 	ID3D11UnorderedAccessView* nullOutputs[2]{};
 	bind(70, nullptr);
 	bool splitSky = false;
-	if (reflectionSkyParts) {
+	if (skyMode.split && reflectionSkyParts) {
 		winrt::com_ptr<ID3D11Predicate> predicate;
 		context->GetPredication(predicate.put(), nullptr);
 		splitSky = !predicate;
 	}
+	std::optional<ReflectionSkyParity::Inputs> stockSkyInputs;
+	const bool witnessStock = skyMode.parity && reflectionSkyParity.WantsStockWitness(frameCount);
 	globals::profiler->BeginPass("ViewAtmosphere::ReflectionSkySH");
 	if (splitSky) {
 		ID3D11UnorderedAccessView* partsOutputs[]{ reflectionSkyParts->uav.get(), nullptr };
@@ -602,14 +683,22 @@ void ViewAtmosphere::RenderReflection()
 	}
 	context->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
 	context->CSSetShader(splitSky ? reflectionSkyFinishCS.get() : reflectionSkyCS.get(), nullptr, 0);
+	if (witnessStock && ReflectionSkyParity::Trial::StockReady(context, reflectionSkyCS.get(), outputs[0]))
+		stockSkyInputs.emplace(context);
 	context->Dispatch(1, 1, 1);
 	context->CSSetUnorderedAccessViews(0, 2, nullOutputs, nullptr);
 	globals::profiler->EndPass();
 	bind(77, reflectionSkySH->srv.get());
-	if (splitSky) {
-		static bool firstDispatch = true;
-		if (std::exchange(firstDispatch, false))
+	if (skyMode.split) {
+		// Owner-thread counters include predicated and shader-unavailable stock fallbacks.
+		static std::uint64_t skySubmissions{}, skySplitSubmissions{};
+		++skySubmissions;
+		if (splitSky && ++skySplitSubmissions == 1)
 			logger::info("ReflectionSkyParallel submitted {} groups and a final reduction", kReflectionSkyPartCount);
+		const auto skyFallbacks = skySubmissions - skySplitSubmissions;
+		if ((!splitSky && skyFallbacks == 1) || (skySubmissions <= 32768 && (skySubmissions % 256) == 0))
+			logger::info("ReflectionSkyParallel coverage frame={} total={} split={} fallback={}",
+				globals::state->frameCount, skySubmissions, skySplitSubmissions, skyFallbacks);
 	}
 	bind(70, CloudDiffuseTransport());
 	const uint32_t previous = reflectionIndex ^ 1u;
@@ -620,9 +709,24 @@ void ViewAtmosphere::RenderReflection()
 	globals::profiler->BeginPass("ViewAtmosphere::ReflectionMedium");
 	context->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
 	context->CSSetShader(reflectionCS.get(), nullptr, 0);
+	const bool stockMediumReady = stockSkyInputs && ReflectionSkyParity::Trial::StockReady(
+		context, reflectionCS.get(), outputs[0], outputs[1]);
 	context->Dispatch(16, 32, 1);
 	context->CSSetUnorderedAccessViews(0, 2, nullOutputs, nullptr);
 	globals::profiler->EndPass();
+	// Both stock stages are complete, and the still-bound history belongs to this reflection.
+	if (skyMode.parity && reflectionParityQualified && reflectionSkyParts && reflectionSkyPartsCS && reflectionSkyFinishCS) {
+		const ReflectionSkyParity::Trial::Source paritySource{
+			reflectionSkySH->resource.get(), reflectionSkySH->srv.get(),
+			reflectionLum[reflectionIndex]->resource.get(), reflectionTr[reflectionIndex]->resource.get(),
+			reflectionLum[previous]->srv.get(), reflectionTr[previous]->srv.get(),
+			reflectionSkyParts->uav.get(), reflectionSkyParts->srv.get(),
+			reflectionSkyPartsCS.get(), reflectionSkyFinishCS.get(), reflectionCS.get()
+		};
+		reflectionSkyParity.Step(context, frameCount, reflection.flags.z, historyValid,
+			sky.cbData.enableVolumetricClouds != 0, paritySource, skyMode.medium,
+			stockMediumReady ? &*stockSkyInputs : nullptr);
+	}
 	for (UINT slot : { 2u, 25u, 50u, 60u, 61u, 62u, 63u, 67u, 69u, 70u, 76u, 77u, 112u, 114u, 115u, 125u, 126u, 127u })
 		bind(slot, nullptr);
 	sampler = nullptr;
@@ -644,6 +748,8 @@ void ViewAtmosphere::Unbind()
 
 void ViewAtmosphere::ClearShaderCache()
 {
+	reflectionSkyParity.Invalidate();
+	reflectionParityQualified = false;
 	preview.ClearShaderCache();
 	mediumCompositeCS = nullptr;
 	mediumShaderRequested = false;

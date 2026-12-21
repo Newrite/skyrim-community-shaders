@@ -150,7 +150,9 @@ namespace FramePipeline::Detail
 					{ "ready", index.ready }, { "missingSource", index.missingSource }, { "noSlot", index.noSlot },
 					{ "added", index.added }, { "materialChanges", index.materialChanges }, { "basisHits", index.basisHits },
 					{ "retired", index.retired }, { "ambiguous", index.ambiguous }, { "rejected", index.rejected },
-					{ "saturated", index.saturated }, { "resets", index.resets }
+					{ "saturated", index.saturated }, { "resets", index.resets }, { "setupLimit", index.setupLimit },
+					{ "scanned", index.scanned }, { "setupCapped", index.setupCapped },
+					{ "rowCapped", index.rowCapped }, { "tailObservations", index.tailObservations }
 				} },
 				{ "lean", {
 					{ "worlds", Lighting::Child::leanWorlds.load() },
@@ -285,6 +287,20 @@ namespace FramePipeline::Detail
 				{ "pageCpu", { { "enabled", s.pageCpu.enabled }, { "sliceChecks", s.pageCpu.sliceChecks },
 					{ "reusedChecks", s.pageCpu.reusedChecks }, { "borrowedPages", s.pageCpu.borrowedPages },
 					{ "borrowedRows", s.pageCpu.borrowedRows } } },
+				{ "detachedUtility", {
+					{ "enabled", s.detached.enabled }, { "allocationFailures", s.detached.allocationFailures },
+					{ "meshReuseEnabled", s.detached.meshReuseEnabled },
+					{ "reusedAssets", s.detached.reusedAssets }, { "reusedBytes", s.detached.reusedBytes },
+					{ "reusedVertices", s.detached.reusedVertices }, { "reusedIndices", s.detached.reusedIndices },
+					{ "acquiredJobs", s.detached.acquiredJobs }, { "acquiredScenes", s.detached.acquiredScenes },
+					{ "lastFrame", s.detached.lastFrame }, { "rows", s.detached.rows },
+					{ "sampled", s.detached.sampled }, { "capped", s.detached.capped }, { "denied", s.detached.denied },
+					{ "assets", s.detached.assets }, { "bytes", s.detached.bytes },
+					{ "copiedBytes", s.detached.copiedBytes },
+					{ "vertices", s.detached.vertices }, { "indices", s.detached.indices },
+					{ "matches", s.detached.matches }, { "mismatches", s.detached.mismatches },
+					{ "budgetRejected", s.detached.budgetRejected }, { "invalidSources", s.detached.invalidSources },
+					{ "failed", s.detached.failed } } },
 				{ "commands", Histogram(s.commands, [](auto i) { return commands[i]; }) },
 				{ "binding", Histogram(s.binding, [](auto i) { return UtilityTrial::labels[i]; }) },
 				{ "bindingReuse", { { "enabled", s.bindingReuse.enabled }, { "sourcePairs", s.bindingReuse.sourcePairs },
@@ -358,6 +374,16 @@ namespace FramePipeline::Detail
 				{ "materialBufferAbsent", s.preview.materialBufferAbsent }
 			};
 			s.before.Visit([&](const char* name, Serial value) { out["owners"]["before"][name] = value; });
+			if (const auto& target = s.before202B; target.pairs.scopes) {
+				auto& targetJson = out["owners"]["before202B"];
+				targetJson["buckets"] = target.buckets;
+				targetJson["clippedBuckets"] = target.clippedBuckets;
+				targetJson["rejectedHead"] = target.rejectedHead;
+				targetJson["rejectedTail"] = target.rejectedTail;
+				target.pairs.Visit([&](const char* name, Serial value) { targetJson[name] = value; });
+				for (std::size_t i = 0; i < target.quietRejects.size(); ++i)
+					targetJson["quietRejects"][target.names[i]] = target.quietRejects[i];
+			}
 			out["packetParity"] = {
 				{ "recorded", s.packet.recorded }, { "complete", s.packet.complete },
 				{ "rejected", s.packet.rejected }, { "comparisonRejected", s.packet.comparisonRejected },
@@ -366,6 +392,8 @@ namespace FramePipeline::Detail
 				{ "fullNoCoverage", s.packet.fullNoCoverage }, { "fullZeroCoverage", s.packet.fullZeroCoverage },
 				{ "fullExtentDenied", s.packet.fullExtentDenied },
 				{ "fullPressureDenied", s.packet.fullPressureDenied },
+				{ "fullPressureCancelled", s.packet.fullPressureCancelled },
+				{ "allowFencedCancel", s.packet.allowFencedCancel },
 				{ "maxOwners", kPrivatePacket.owners }, { "maxIndices", kPrivatePacket.indices }
 			};
 			out["parity"] = {

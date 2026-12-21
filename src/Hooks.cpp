@@ -26,6 +26,7 @@
 #include "ShaderTools/BSShaderHooks.h"
 #include "ShaderTools/LegacyGraphicsCompatibility.h"
 #include "Utils/ExternalEmittance.h"
+#include "ReceiverTrial.h"
 #include "Utils/VersionedRelocation.h"
 
 #include "EngineFix.h"
@@ -608,6 +609,12 @@ struct IDXGISwapChain_Present
 		if (LabDepth::OcclusionBusy())
 			LabDepth::BeginOcclusionFrame(globals::d3d::context,
 				!DrawSurvey::Busy() && DrawSurvey::InstallIndexed(globals::d3d::context));
+
+		if (This == globals::d3d::swapChain && (Flags & DXGI_PRESENT_TEST) == 0 &&
+			retval != DXGI_ERROR_WAS_STILL_DRAWING) {
+			ReceiverTrial::Present(globals::d3d::context, gameplay,
+				retval == S_OK && LabPresentHealth::firstFailure.load(std::memory_order_relaxed) == 0);
+		}
 
 		TracyD3D11Collect(globals::state->tracyCtx);
 
@@ -1435,6 +1442,7 @@ namespace Hooks
 
 		logger::info("Hooking MenuManager::DrawInterfaceStart for menu TAA");
 		stl::detour_thunk<MenuManagerDrawInterfaceStart>(REL::RelocationID(79947, 82084));
+		ReceiverTrial::Install();
 
 		logger::info("Installing SetupGeometry hooks");
 		stl::write_vfunc<0x6, LightingExtensions::BSLightingShader_SetupGeometry>(RE::VTABLE_BSLightingShader[0]);

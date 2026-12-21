@@ -9,6 +9,7 @@
 
 #include <DDSTextureLoader.h>
 #include <cmath>
+#include <utility>
 
 #include "ShaderCache.h"
 #include "State.h"
@@ -331,10 +332,13 @@ namespace
 	};
 
 	PrepassWitness witness;
-	// The first opaque batch can contain no LOD at all. The main opaque
-	// interval ends before blended decals, not at the first batch return.
+	// The first opaque batch and the later ordinary groups precede deferred
+	// terrain and blended decals. All are inside the existing outer timer.
 	thread_local std::optional<LabIndirect::OpaqueScope> labOpaque;
-	thread_local Profiler::DiagnosticToken gbufferTiming;
+	thread_local Profiler::DiagnosticToken gbufferTiming, gbufferTailTiming;
+	thread_local bool gbufferSplit{};
+	constexpr std::uintptr_t kFirstOpaqueReturn = 0x12CAD63;
+	constexpr std::uintptr_t kBlendedDecalsReturn = 0x12CAFEE;
 
 	LabDepthPolicy::ViewStamp DepthStamp()
 	{
@@ -622,6 +626,11 @@ void Deferred::DeferredPasses()
 	}
 }
 
+bool FramePipeline::PassTiming::GBufferSplitActive() noexcept
+{
+	return gbufferSplit;
+}
+
 void Deferred::EndDeferred()
 {
 	if (!deferredPass)
@@ -633,6 +642,8 @@ void Deferred::EndDeferred()
 
 	FramePipeline::PassTiming::End(gbufferTiming);
 	gbufferTiming = {};
+	gbufferTailTiming = {};
+	gbufferSplit = false;
 	// Do not render to our targets past this point
 	for (uint i = 0; i < 4; i++) {
 		renderTargets[i] = forwardRenderTargets[i];
@@ -964,6 +975,8 @@ void Deferred::Hooks::Main_RenderWorld::thunk(bool a1)
 {
 	labOpaque.reset();
 	gbufferTiming = {};
+	gbufferTailTiming = {};
+	gbufferSplit = false;
 	auto* const state = globals::state;
 	state->permutationData.ExtraShaderDescriptor |= static_cast<uint32_t>(State::ExtraShaderDescriptors::InWorld);
 	state->inWorld = true;
@@ -972,12 +985,16 @@ void Deferred::Hooks::Main_RenderWorld::thunk(bool a1)
 
 	labOpaque.reset();
 	gbufferTiming = {};
+	gbufferTailTiming = {};
+	gbufferSplit = false;
 	state->inWorld = false;
 	state->permutationData.ExtraShaderDescriptor &= ~static_cast<uint32_t>(State::ExtraShaderDescriptors::InWorld);
 };
 
 void Deferred::Hooks::Main_RenderWorld_Start::thunk(RE::BSBatchRenderer* This, uint32_t StartRange, uint32_t EndRanges, uint32_t RenderFlags, int GeometryGroup)
 {
+	Profiler::DiagnosticToken first;
+	bool splitEntry = false;
 	if (globals::shaderCache->IsEnabled() && globals::state->inWorld) {
 		// Here is where the first opaque objects start rendering
 		globals::deferred->StartDeferred();
@@ -987,15 +1004,30 @@ void Deferred::Hooks::Main_RenderWorld_Start::thunk(RE::BSBatchRenderer* This, u
 		}
 		if (LabIndirect::Active() && !labOpaque)
 			labOpaque.emplace(globals::d3d::context);
-		if (!gbufferTiming && globals::deferred->deferredPass)
+		if (!gbufferTiming && globals::deferred->deferredPass) {
 			gbufferTiming = FramePipeline::PassTiming::Begin("FramePipelineGPU::MainGBuffer");
+			splitEntry = gbufferTiming && FramePipeline::PassTiming::GBufferSplitRequested() &&
+				reinterpret_cast<std::uintptr_t>(_ReturnAddress()) == REL::Module::get().base() + kFirstOpaqueReturn;
+			if (splitEntry) {
+				gbufferSplit = true;
+				first = FramePipeline::PassTiming::Begin("FramePipelineGPU::GBufferFirstOpaqueBatch");
+			}
+		}
 	}
 
 	func(This, StartRange, EndRanges, RenderFlags, GeometryGroup);  // RenderBatches
+	if (splitEntry) {
+		FramePipeline::PassTiming::End(first);
+		gbufferTailTiming = FramePipeline::PassTiming::Begin("FramePipelineGPU::GBufferOtherOpaque");
+	}
 };
 
 void Deferred::Hooks::Main_RenderWorld_BlendedDecals::thunk(RE::BSShaderAccumulator* This, uint32_t RenderFlags)
 {
+	const bool split = gbufferSplit && gbufferTiming &&
+		reinterpret_cast<std::uintptr_t>(_ReturnAddress()) == REL::Module::get().base() + kBlendedDecalsReturn;
+	if (split)
+		FramePipeline::PassTiming::End(std::exchange(gbufferTailTiming, {}));
 	labOpaque.reset();
 	auto deferred = globals::deferred;
 
@@ -1003,13 +1035,18 @@ void Deferred::Hooks::Main_RenderWorld_BlendedDecals::thunk(RE::BSShaderAccumula
 		auto& terrainBlending = globals::features::terrainBlending;
 		// Defer terrain rendering until after everything else
 		if (terrainBlending.loaded && terrainBlending.settings.Enabled) {
+			const auto terrain = split ?
+				FramePipeline::PassTiming::Begin("FramePipelineGPU::GBufferTerrainReplay") : Profiler::DiagnosticToken{};
 			terrainBlending.RenderTerrainBlendingPasses();
+			FramePipeline::PassTiming::End(terrain);
 		}
 	}
 
 	// Deferred blended decals
-
+	const auto decals = split ?
+		FramePipeline::PassTiming::Begin("FramePipelineGPU::GBufferBlendedDecals") : Profiler::DiagnosticToken{};
 	func(This, RenderFlags);
+	FramePipeline::PassTiming::End(decals);
 
 	deferred->EndDeferred();
 

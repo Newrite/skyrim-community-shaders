@@ -12,6 +12,7 @@
 #endif
 
 #include <d3dcompiler.h>
+#include "ReceiverTrial.h"
 
 #include "Deferred.h"
 #include "HiZPyramid.h"
@@ -21,6 +22,7 @@
 #include "Utils/Logging.h"
 #include "Utils/ShaderCompileFlags.h"
 #include "Utils/ShaderContentStore.h"
+#include "Utils/ShaderDiskRoot.h"
 
 #include "Features/DynamicCubemaps.h"
 #include "Features/RenderDoc.h"
@@ -775,6 +777,8 @@ namespace SIE
 			}
 
 			defines[lastIndex++] = { "SHADOWSPLITCOUNT", "3" };
+			if (descriptor == ReceiverTrial::lookup && ReceiverTrial::CandidateRequested())
+				defines[lastIndex++] = { "CS_SKIP_ZERO_WEIGHT_SHADOW_SAMPLES", "1" };
 
 			if ((descriptor & 0x14000) != 0x14000 &&
 				((descriptor & 0x20004000) == 0x4000 || (descriptor & 0x1E02000) == 0x2000) &&
@@ -1462,13 +1466,14 @@ namespace SIE
 			const std::wstring suffix(suffixNarrow.begin(), suffixNarrow.end());
 
 			const std::wstring wname(name.begin(), name.end());
+			static const auto root = ShaderDiskRoot::Get().generic_wstring();
 			switch (shaderClass) {
 			case ShaderClass::Pixel:
-				return std::format(L"Data/ShaderCache/{}/{:X}{}.pso", wname, descriptor, suffix);
+				return std::format(L"{}/{}/{:X}{}.pso", root, wname, descriptor, suffix);
 			case ShaderClass::Vertex:
-				return std::format(L"Data/ShaderCache/{}/{:X}{}.vso", wname, descriptor, suffix);
+				return std::format(L"{}/{}/{:X}{}.vso", root, wname, descriptor, suffix);
 			case ShaderClass::Compute:
-				return std::format(L"Data/ShaderCache/{}/{:X}{}.cso", wname, descriptor, suffix);
+				return std::format(L"{}/{}/{:X}{}.cso", root, wname, descriptor, suffix);
 			}
 			return {};
 		}
@@ -1550,7 +1555,7 @@ namespace SIE
 		/** @brief Directory of the persistent shader store inside the disk cache. */
 		static const std::filesystem::path& ContentStorePath()
 		{
-			static const std::filesystem::path path = std::filesystem::path(L"Data/ShaderCache") / Util::ShaderContentStore::kDirName;
+			static const std::filesystem::path path = ShaderDiskRoot::Get() / Util::ShaderContentStore::kDirName;
 			return path;
 		}
 
@@ -1957,7 +1962,7 @@ namespace SIE
 
 			// save shader to disk
 			if (useDiskCache) {
-				auto directoryPath = std::format("Data/ShaderCache/{}", shader.fxpFilename);
+				const auto directoryPath = std::filesystem::path(diskPath).parent_path();
 				if (!std::filesystem::is_directory(directoryPath)) {
 					try {
 						std::filesystem::create_directories(directoryPath);
@@ -2993,9 +2998,9 @@ namespace SIE
 		std::scoped_lock lock{ compilationSet.compilationMutex };
 		try {
 			if (!a_keepContentStore) {
-				std::filesystem::remove_all(L"Data/ShaderCache");
-			} else if (std::filesystem::exists(L"Data/ShaderCache")) {
-				for (const auto& entry : std::filesystem::directory_iterator(L"Data/ShaderCache")) {
+				std::filesystem::remove_all(ShaderDiskRoot::Get());
+			} else if (std::filesystem::exists(ShaderDiskRoot::Get())) {
+				for (const auto& entry : std::filesystem::directory_iterator(ShaderDiskRoot::Get())) {
 					if (entry.path().filename().wstring() != Util::ShaderContentStore::kDirName)
 						std::filesystem::remove_all(entry.path());
 				}
@@ -3010,7 +3015,7 @@ namespace SIE
 	{
 		CSimpleIniA ini;
 		ini.SetUnicode();
-		ini.LoadFile(L"Data\\ShaderCache\\Info.ini");
+		ini.LoadFile((ShaderDiskRoot::Get() / L"Info.ini").c_str());
 		bool valid = true;
 
 		// Check plugin version
@@ -3045,7 +3050,7 @@ namespace SIE
 		ini.SetUnicode();
 		ini.SetValue("Cache", "PluginVersion", Plugin::VERSION.string().c_str());
 		globals::state->WriteDiskCacheInfo(ini);
-		ini.SaveFile(L"Data\\ShaderCache\\Info.ini");
+		ini.SaveFile((ShaderDiskRoot::Get() / L"Info.ini").c_str());
 		logger::info("Saved disk cache info (plugin version: {})", Plugin::VERSION.string());
 	}
 
@@ -3244,6 +3249,9 @@ namespace SIE
 					WaterZeroPass::CertifyPixelShader(REX::W32::AsReal(newShader->shader),
 						{ static_cast<const std::byte*>(shaderBlob->GetBufferPointer()), shaderBlob->GetBufferSize() });
 				}
+				if (shader.shaderType == RE::BSShader::Type::Utility && descriptor == ReceiverTrial::lookup)
+					ReceiverTrial::MarkShader(REX::W32::AsReal(newShader->shader), descriptor,
+						{ static_cast<const std::byte*>(shaderBlob->GetBufferPointer()), shaderBlob->GetBufferSize() });
 				std::lock_guard lockGuard(pixelShadersMutex);
 				auto& entry = pixelShaders[static_cast<size_t>(shader.shaderType.get())][descriptor];
 				if (entry && entry->shader)

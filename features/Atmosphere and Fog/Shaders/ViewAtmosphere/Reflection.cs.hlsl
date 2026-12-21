@@ -1,4 +1,48 @@
-#define COMPUTESHADER
+#ifdef REFLECTION_SKY_SH_FINISH
+RWTexture2D<float4> ReflectionSkySH : register(u0);
+void StoreReflectionSkySH(float4 skyR, float4 skyG, float4 skyB, float3 clearSum)
+{
+	ReflectionSkySH[uint2(0, 0)] = skyR;
+	ReflectionSkySH[uint2(1, 0)] = skyG;
+	ReflectionSkySH[uint2(2, 0)] = skyB;
+	// Compare incident radiance and the clear-sky reference in the same units.
+	const float3 cloudy = max(float3(skyR.x, skyG.x, skyB.x) * 0.28209479177387814, 0.0);
+	const float3 clear = clearSum / 256.0;
+	const float3 transport = float3(
+		clear.x > 1e-20 ? saturate(cloudy.x / clear.x) : 1.0,
+		clear.y > 1e-20 ? saturate(cloudy.y / clear.y) : 1.0,
+		clear.z > 1e-20 ? saturate(cloudy.z / clear.z) : 1.0);
+	ReflectionSkySH[uint2(0, 1)] = float4(transport, 1.0);
+	ReflectionSkySH[uint2(1, 1)] = 0.0;
+	ReflectionSkySH[uint2(2, 1)] = 0.0;
+}
+
+Texture2D<float4> ReflectionSkyParts : register(t77);
+groupshared float4 SkyR[8], SkyG[8], SkyB[8];
+groupshared float3 ClearSky[8];
+
+[numthreads(8, 1, 1)] void main(uint lane : SV_GroupIndex) {
+	SkyR[lane] = ReflectionSkyParts.Load(int3(0, lane, 0));
+	SkyG[lane] = ReflectionSkyParts.Load(int3(1, lane, 0));
+	SkyB[lane] = ReflectionSkyParts.Load(int3(2, lane, 0));
+	ClearSky[lane] = ReflectionSkyParts.Load(int3(3, lane, 0)).xyz;
+	GroupMemoryBarrierWithGroupSync();
+	// These are the last three stages of the 256-cell reduction.
+	[unroll] for (uint stride = 4u; stride > 0u; stride >>= 1u)
+	{
+		if (lane < stride) {
+			SkyR[lane] += SkyR[lane + stride];
+			SkyG[lane] += SkyG[lane + stride];
+			SkyB[lane] += SkyB[lane + stride];
+			ClearSky[lane] += ClearSky[lane + stride];
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+	if (lane == 0u)
+		StoreReflectionSkySH(SkyR[0], SkyG[0], SkyB[0], ClearSky[0]);
+}
+#else
+#	define COMPUTESHADER
 #define PS_LINEAR_SHADOW_SAMPLER
 #include "IBL/IBL.hlsli"
 #include "PhysicalSky/Common.hlsli"
@@ -16,8 +60,13 @@ Texture2D<float4> ReflectionMsLut : register(t2);
 
 #ifdef REFLECTION_SKY_SH
 RWTexture2D<sh2> ReflectionSkySH : register(u0);
-groupshared float4 SkyR[256], SkyG[256], SkyB[256];
-groupshared float3 ClearSky[256];
+#	if defined(REFLECTION_SKY_SH_PARTS)
+static const uint SkyGroupWidth = 32u;
+#	else
+static const uint SkyGroupWidth = 256u;
+#	endif
+groupshared float4 SkyR[SkyGroupWidth], SkyG[SkyGroupWidth], SkyB[SkyGroupWidth];
+groupshared float3 ClearSky[SkyGroupWidth];
 
 // A single sample per cell can sit on a small sunlit cloud for seconds, inflating the SH several times.
 static const uint SkySubsamplesPerAxis = 4;
@@ -25,7 +74,15 @@ static const uint SkySubsampleCount = SkySubsamplesPerAxis * SkySubsamplesPerAxi
 
 // Build the illumination input before local fog is composed into the reflection.
 // No final reflections texture or previous sky SH is read here.
+#	if defined(REFLECTION_SKY_SH_PARTS)
+[numthreads(32, 1, 1)] void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+	// Group g owns original lanes g, g + 8, ..., g + 248. This is the original
+	// tree through stride 8, with the original cell/sample order within each lane.
+	const uint cell = group.x + 8u * lane;
+	const uint2 pixel = uint2(cell & 15u, cell >> 4u);
+#	else
 [numthreads(16, 16, 1)] void main(uint2 pixel : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
+#	endif
 	sh2 skyR = 0.0, skyG = 0.0, skyB = 0.0;
 	float3 clearSky = 0.0;
 	[unroll] for (uint subsample = 0u; subsample < SkySubsampleCount; ++subsample)
@@ -54,7 +111,7 @@ static const uint SkySubsampleCount = SkySubsamplesPerAxis * SkySubsamplesPerAxi
 	SkyB[lane] = skyB * weight;
 	ClearSky[lane] = clearSky / SkySubsampleCount;
 	GroupMemoryBarrierWithGroupSync();
-	[unroll] for (uint stride = 128u; stride > 0u; stride >>= 1u)
+	[unroll] for (uint stride = SkyGroupWidth / 2u; stride > 0u; stride >>= 1u)
 	{
 		if (lane < stride) {
 			SkyR[lane] += SkyR[lane + stride];
@@ -65,6 +122,12 @@ static const uint SkySubsampleCount = SkySubsamplesPerAxis * SkySubsamplesPerAxi
 		GroupMemoryBarrierWithGroupSync();
 	}
 	if (lane == 0u) {
+#	if defined(REFLECTION_SKY_SH_PARTS)
+		ReflectionSkySH[uint2(0, group.x)] = SkyR[0];
+		ReflectionSkySH[uint2(1, group.x)] = SkyG[0];
+		ReflectionSkySH[uint2(2, group.x)] = SkyB[0];
+		ReflectionSkySH[uint2(3, group.x)] = float4(ClearSky[0], 0);
+#	else
 		ReflectionSkySH[uint2(0, 0)] = SkyR[0];
 		ReflectionSkySH[uint2(1, 0)] = SkyG[0];
 		ReflectionSkySH[uint2(2, 0)] = SkyB[0];
@@ -79,6 +142,7 @@ static const uint SkySubsampleCount = SkySubsamplesPerAxis * SkySubsamplesPerAxi
 		ReflectionSkySH[uint2(0, 1)] = float4(transport, 1.0);
 		ReflectionSkySH[uint2(1, 1)] = 0.0;
 		ReflectionSkySH[uint2(2, 1)] = 0.0;
+#	endif
 	}
 }
 #else
@@ -307,4 +371,5 @@ float3 FogSource(float3 position, float3 direction, float visibility, float phas
 		ReflectionTransmittance[cell] = float4(tr, 1.0);
 	}
 }
+#endif
 #endif

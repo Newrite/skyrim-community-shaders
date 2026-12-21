@@ -96,6 +96,7 @@ namespace LabDepth
 	bool ArmOcclusion(uint32_t frames, uint32_t stride, uint32_t budget,
 		DepthOcclusion::Mode mode = DepthOcclusion::Mode::Visibility);
 	bool OcclusionBusy() noexcept;
+	bool Busy() noexcept;
 	std::shared_ptr<const OcclusionResult> ReadOcclusion();
 	void BeginOcclusionFrame(ID3D11DeviceContext* context, bool drawHookAvailable);
 	bool InOcclusionDepth(ID3D11DeviceContext* drawContext = nullptr) noexcept;

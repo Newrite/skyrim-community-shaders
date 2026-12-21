@@ -11,6 +11,7 @@ namespace DrawSurvey
 	inline thread_local bool lightingTrial{};
 	bool EnabledAtStartup();
 	bool Installed() noexcept;
+	bool ReceiverIndexedCurrent(ID3D11DeviceContext* ctx) noexcept;
 	bool WaterInstalled() noexcept;
 	FramePipeline::Transport::StackObserver::Profile StackProfile() noexcept;
 	void ObserveStack(FramePipeline::Transport::StackObserver::Stage stage, ID3D11DeviceContext* context,
@@ -24,7 +25,9 @@ namespace DrawSurvey
 	void AfterLighting(const RE::BSRenderPass* pass, uint32_t renderFlags) noexcept;
 	void BeginUtilityTag(const RE::BSRenderPass* pass);
 	void EndUtilityTag(const RE::BSRenderPass* pass);
-	void Grass(ID3D11Buffer* args, uint32_t offset, uint32_t tier, const char* texture);
+	void Grass(ID3D11Buffer* args, uint32_t offset, uint32_t tier, const char* texture, int inputMode, uint64_t lease);
+	void GrassRoute(bool ordered, bool scratch);
+	void EndGrassDraw();
 	void EndGrass();
 	nlohmann::json Control(const nlohmann::json& args);
 }

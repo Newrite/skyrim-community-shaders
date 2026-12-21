@@ -1,6 +1,7 @@
 #include "GrassOptimizations.h"
 #include "GrassOptimizations/GrassDepthOrder.h"
 #include "DrawSurvey.h"
+#include "FramePipeline/PassTiming.h"
 
 #include "Profiler.h"
 #if defined(CS_GPU_PASS_DIAGNOSTICS)
@@ -258,6 +259,8 @@ std::vector<std::pair<std::string_view, std::string_view>> GrassOptimizations::G
 {
 	if (GrassBucketStore::RotationTrialRequested())
 		return { { "GRASS_DECODED_ROTATION", "1" } };
+	if (GrassBucketStore::InlineCullInputsRequested())
+		return { { "GRASS_INLINE_CULL_INPUTS", "1" } };
 	return {};
 }
 
@@ -296,6 +299,8 @@ json GrassOptimizations::Control(const json& args)
 	if (!args.is_object() || (args.contains("action") && !args["action"].is_string()))
 		return { { "ok", false }, { "error", "Expected an action string" } };
 	const auto action = args.value("action", "status");
+	if (action == "inline-set" || action == "inline-status" || action == "inline-cancel")
+		return ControlInlineCull(args, std::string_view(action).substr(7));
 	if (action == "order-set" || action == "order-status" || action == "order-cancel")
 		return GrassDepthOrder::Control(args, std::string_view(action).substr(6), loaded);
 	if (action == "shared-prepare" || action == "shared-set" || action == "shared-status" || action == "shared-cancel")
@@ -525,7 +530,8 @@ void GrassOptimizations::DrawBucket(GrassBucket& b)
 #if defined(CS_GPU_PASS_DIAGNOSTICS)
 		inspectWorldViewport = BeginGrassIndirectDrawTimer();
 #else
-		globals::profiler->BeginPass("GrassOptimizations::IndirectDraw");
+		globals::profiler->BeginPass(FramePipeline::PassTiming::GBufferSplitActive() ?
+			"FramePipelineGPU::GBufferGrassDraws" : "GrassOptimizations::IndirectDraw");
 #endif
 		drawPassOpen = true;
 	}
@@ -619,11 +625,14 @@ void GrassOptimizations::DrawBucket(GrassBucket& b)
 
 		auto offset = (b.cullSlot * kTierCount + tier) * kArgsStride;
 		if (DrawSurvey::detailed.load(std::memory_order_relaxed))
-			DrawSurvey::Grass(bucketStore.arguments->resource.get(), offset, tier, b.drawResources.diffuseTexture->name.c_str());
+			DrawSurvey::Grass(bucketStore.arguments->resource.get(), offset, tier, b.drawResources.diffuseTexture->name.c_str(),
+				GrassBucketStore::InlineCullInputsRequested() ? (inlineCullActive ? 1 : 0) : -1, inlineCullLease);
 		if (decodedRotation)
 			ctx->VSSetShaderResources(6, 1, &decodedRotation);
 		if (!GrassDepthOrder::Draw(ctx, bucketStore.cullOutput, tier, bucketStore.arguments->resource.get(), offset))
 			ctx->DrawIndexedInstancedIndirect(bucketStore.arguments->resource.get(), offset);
+		if (DrawSurvey::detailed.load(std::memory_order_relaxed))
+			DrawSurvey::EndGrassDraw();
 	}
 	if (decodedRotation) {
 		auto* original = previousRotationSlot.get();

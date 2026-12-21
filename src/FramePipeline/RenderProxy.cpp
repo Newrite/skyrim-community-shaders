@@ -208,6 +208,7 @@ namespace FramePipeline
 		output.stamp = {};
 		output.size = {};
 		output.stats = {};
+		output.detached = {};
 		output.materialCount = 0;
 		output.indexedHeads = 0;
 		output.headsEnabled = false;
@@ -297,6 +298,12 @@ namespace FramePipeline
 		}
 		if (stop.load(std::memory_order_relaxed))
 			return false;
+		if (input.detached && input.detached->cut == DiagnosticCut(input.stamp)) {
+			output.detached = DetachedUtility::Build(*input.detached, stop,
+				input.detached->reuseMeshes ? &meshReuse : nullptr);
+			if (stop.load(std::memory_order_relaxed))
+				return false;
+		}
 		output.stamp = input.stamp;
 		return true;
 	}

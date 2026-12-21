@@ -98,7 +98,11 @@ cbuffer DispatchParams : register(b1)
 	uint BucketCount;
 	uint DispatchGroupCount;
 	uint DispatchRowWidth;
+#ifdef GRASS_INLINE_CULL_INPUTS
+	uint InlineCullInputs;
+#else
 	uint _dispatchPad;
+#endif
 };
 
 // All threads in a group share one bucket.
@@ -210,14 +214,23 @@ bool OccludedSphere(float3 centerDV, float radius)
 	return true;
 }
 
-uint CullInstance(uint idx, GrassInstance::CullGroup group, out float2 wind, out float fade, out uint flags)
+uint CullInstance(uint idx, GrassInstance::CullGroup group, out float2 wind, out float fade, out uint flags
+#ifdef GRASS_INLINE_CULL_INPUTS
+	, out uint4 packed
+#endif
+)
 {
 	wind = 0.0;
 	fade = 0.0;
 	flags = 0;
 
 	float4 data1, data2, data3, data4;
+#ifdef GRASS_INLINE_CULL_INPUTS
+	packed = Instances.Load4(idx * GrassInstance::Stride);
+	GrassInstance::Decode(packed, data1, data2, data3, data4);
+#else
 	GrassInstance::Decode(Instances.Load4(idx * GrassInstance::Stride), data1, data2, data3, data4);
+#endif
 
 	const float3 world = data1.xyz + group.Origin;
 
@@ -408,6 +421,9 @@ uint2 ResolveGroup(uint3 groupId)
 	float2 wind = 0.0;
 	float fade = 0.0;
 	uint flags = 0;
+#ifdef GRASS_INLINE_CULL_INPUTS
+	uint4 packed = 0;
+#endif
 
 	GrassInstance::CullGroup group = (GrassInstance::CullGroup)0;
 #ifdef GRASS_SHARED_LOOKUP
@@ -460,7 +476,11 @@ uint2 ResolveGroup(uint3 groupId)
 #endif
 
 	if (activeGroup && threadIdx < group.Count)
-		tier = CullInstance(group.SourceStart + threadIdx, group, wind, fade, flags);
+		tier = CullInstance(group.SourceStart + threadIdx, group, wind, fade, flags
+#ifdef GRASS_INLINE_CULL_INPUTS
+			, packed
+#endif
+		);
 
 	uint localSlot = 0;
 	if (tier != TierCulled)
@@ -483,7 +503,16 @@ uint2 ResolveGroup(uint3 groupId)
 	// Instance indices are absolute, while group indices are relative to the bucket.
 	const uint sourceIndex = group.SourceStart + threadIdx;
 	const uint4 record = uint4(sourceIndex, GrassInstance::PackRecord(groupIndex, fade, flags), asuint(wind));
+#ifdef GRASS_INLINE_CULL_INPUTS
+	const uint recordAddress = slot * GrassInstance::RecordStride;
+	Compacted.Store4(recordAddress, record);
+	[branch] if (InlineCullInputs) {
+		Compacted.Store4(recordAddress + GrassInstance::InlinePackedOffset, packed);
+		Compacted.Store4(recordAddress + GrassInstance::InlineOriginOffset, uint4(asuint(group.Origin), 0));
+	}
+#else
 	Compacted.Store4(slot * GrassInstance::RecordStride, record);
+#endif
 }
 
 #if defined(GRASS_DEPTH_ORDER)
@@ -586,8 +615,18 @@ void DepthOrder(uint3 id : SV_GroupID, uint threadIdx : SV_GroupIndex)
 	[loop] for (uint k = threadIdx; k < n; k += DepthThreads) {
 		const uint slot = DepthSlot[k];
 		const uint dest = DepthHistogram[slot >> 16] + (slot & 0xFFFF);
+#ifdef GRASS_INLINE_CULL_INPUTS
+		const uint source = (start + k) * GrassInstance::RecordStride;
+		const uint target = (outputBase + dest) * GrassInstance::RecordStride;
+		DepthRecords.Store4(target, Compacted.Load4(source));
+		[branch] if (InlineCullInputs) {
+			DepthRecords.Store4(target + GrassInstance::InlinePackedOffset, Compacted.Load4(source + GrassInstance::InlinePackedOffset));
+			DepthRecords.Store4(target + GrassInstance::InlineOriginOffset, Compacted.Load4(source + GrassInstance::InlineOriginOffset));
+		}
+#else
 		const uint4 record = Compacted.Load4((start + k) * GrassInstance::RecordStride);
 		DepthRecords.Store4((outputBase + dest) * GrassInstance::RecordStride, record);
+#endif
 	}
 #endif
 }

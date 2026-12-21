@@ -50,6 +50,7 @@ namespace FramePipeline::Detail
 		Counts totals;
 		SetupSieveReport setupSieve;
 		PageCpuReport pageCpu;
+		DetachedUtility::Report detached;
 		UtilityTrial::BindingReuseReport bindingReuse;
 		SceneGeneration stamp;
 		Exchange::Statistics jobs;
@@ -60,6 +61,7 @@ namespace FramePipeline::Detail
 		Visibility::ArgumentReport arguments;
 		Owners::PreviewCounts preview;
 		Owners::BeforeObserve::Counts before;
+		Owners::BeforeObserve::TargetCounts before202B;
 		PacketStatistics packet;
 		const char* owners{ "idle" };
 		const char* reason{ "idle" };

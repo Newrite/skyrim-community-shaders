@@ -6,7 +6,13 @@
 namespace GrassInstance
 {
 	static const uint Stride = 16;
+#if defined(GRASS_INLINE_CULL_INPUTS)
+	static const uint RecordStride = 48;
+	static const uint InlinePackedOffset = 16;
+	static const uint InlineOriginOffset = 32;
+#else
 	static const uint RecordStride = 16;
+#endif
 
 	// The packed word contains a 19-bit group index, 9-bit fade and 4-bit flags.
 	static const uint RecordGroupBits = 19;

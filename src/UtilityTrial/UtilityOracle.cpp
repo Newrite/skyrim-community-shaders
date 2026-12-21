@@ -313,10 +313,10 @@ namespace utility_oracle
 		}
 	}
 
-	void Probe::Finish(Phase phase, Reason reason) noexcept
+	void Probe::Finish(Phase phase, Reason reason, bool reuseAfterPressure) noexcept
 	{
 		const bool full = report.ticket.fullTarget.Requested();
-		const bool reuse = full && fullGpuReady && (phase == Phase::Verified || phase == Phase::NoCoverage);
+		const bool reuse = full && fullGpuReady && (phase == Phase::Verified || phase == Phase::NoCoverage || reuseAfterPressure);
 		if (full && report.phase == Phase::AwaitingReadback && !fullGpuReady && event) {
 			retiringFull = std::move(event);
 			retiringOwner = owner;
@@ -346,7 +346,7 @@ namespace utility_oracle
 		report.ticket = ticket;
 		const bool full = ticket.fullTarget.Requested();
 		const auto pixels = full ? ticket.fullTarget.Pixels() : std::uint64_t{ ticket.side } * ticket.side;
-		fullGpuReady = false;
+		fullGpuReady = fullReadbackIdle = false;
 		fullNoProgress = 0;
 		if (full && fullUnsealed) {
 			Finish(Phase::Failed, Reason::FramePressure);
@@ -775,6 +775,7 @@ namespace utility_oracle
 			return;
 		}
 		++report.nonblockingPolls;
+		fullReadbackIdle = false;
 		BOOL complete{};
 		const HRESULT ready = ctx->GetData(event.Get(), &complete, sizeof(complete), D3D11_ASYNC_GETDATA_DONOTFLUSH);
 		fullGpuReady = full && ready == S_OK && complete;
@@ -836,8 +837,11 @@ namespace utility_oracle
 			Finish(Phase::Failed, Reason::FramePressure);
 			return;
 		}
-		if (partial)
+		if (partial) {
+			// Both read mappings were successfully opened and are now closed.
+			fullReadbackIdle = fullGpuReady;
 			return;
+		}
 		switch (verdict) {
 		case Verdict::Verified:
 			Finish(Phase::Verified);
@@ -852,6 +856,23 @@ namespace utility_oracle
 			Finish(Phase::Failed, Reason::Readback);
 			break;
 		}
+	}
+
+	bool Probe::CancelFencedFullPressure(ID3D11DeviceContext* ctx, std::uint64_t serial) noexcept
+	{
+		const auto& full = report.fullTarget;
+		const auto& ticket = report.ticket;
+		if (!Owner(ctx) || encoding || report.phase != Phase::AwaitingReadback || report.reason != Reason::None ||
+		    fullUnsealed || !fullGpuReady || !fullReadbackIdle || !event || report.privateCopies != 2 ||
+		    serial <= lastPolledPresent || serial - ticket.lastSuccessfulPresent > ticket.readbackPresents ||
+		    !full.extent.Valid() || full.extent != ticket.fullTarget || !full.rows || full.rows >= full.extent.height ||
+		    full.pixels != full.rows * full.extent.width || report.pixels.nativeCovered > full.pixels ||
+		    FullTarget::HasMismatch(report.pixels))
+			return false;
+		// The completed attempt-specific EVENT follows both copies. Keep its now-idle
+		// surfaces for Arm's exact device/extent check and a fresh clear/copy/query.
+		Finish(Phase::Cancelled, Reason::FramePressure, true);
+		return true;
 	}
 
 	void Probe::Cancel() noexcept

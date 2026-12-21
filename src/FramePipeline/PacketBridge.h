@@ -24,7 +24,8 @@ namespace FramePipeline::Detail
 		Serial recorded{}, complete{}, rejected{}, comparisonRejected{};
 		Word pendingOwners{}, pendingIndices{};
 		utility_oracle::FullTarget::Extent pendingFull;
-		Serial fullAttempts{}, fullVerified{}, fullNoCoverage{}, fullZeroCoverage{}, fullExtentDenied{}, fullPressureDenied{};
+		Serial fullAttempts{}, fullVerified{}, fullNoCoverage{}, fullZeroCoverage{}, fullExtentDenied{}, fullPressureDenied{}, fullPressureCancelled{};
+		bool allowFencedCancel{};
 	};
 
 	struct PacketBridge

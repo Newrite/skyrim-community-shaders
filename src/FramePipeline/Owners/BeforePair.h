@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace FramePipeline::Owners::BeforeObserve
@@ -36,6 +38,57 @@ namespace FramePipeline::Owners::BeforeObserve
 	};
 
 	inline constexpr std::uint64_t kSamplesPerScope = 64;
+	inline constexpr std::uint64_t kTargetSamplesPerScope = 16;
+	inline constexpr std::uint32_t kTargetTechnique = 0x202B;
+
+	enum class QuietReason : std::size_t
+	{
+		Geometry, AlphaProperty, RenderFlags, PassHint, MissingProperty, MaterialRead, ShaderMismatch, MaterialMismatch
+	};
+
+	// A call site invokes this only for a rejected row. The original Preview
+	// already proved all earlier predicates in order before attempting the material read.
+	[[nodiscard]] inline constexpr QuietReason RowDenial(bool shape, bool alpha, std::uint32_t flags,
+		std::uint32_t hints, bool property) noexcept
+	{
+		if (!shape)
+			return QuietReason::Geometry;
+		if (alpha)
+			return QuietReason::AlphaProperty;
+		if (flags & 4)
+			return QuietReason::RenderFlags;
+		if ((hints & 0xFF) == 0xA)
+			return QuietReason::PassHint;
+		return property ? QuietReason::MaterialRead : QuietReason::MissingProperty;
+	}
+
+	struct TargetCounts
+	{
+		inline static constexpr std::array names{
+			"geometry", "alphaProperty", "renderFlags", "passHint", "missingProperty", "materialRead",
+			"shaderMismatch", "materialMismatch"
+		};
+		Counts pairs{};
+		std::uint64_t buckets{}, clippedBuckets{}, rejectedHead{}, rejectedTail{};
+		std::array<std::uint64_t, names.size()> quietRejects{};
+
+		void Reject(QuietReason reason) noexcept
+		{
+			++quietRejects[static_cast<std::size_t>(reason)];
+		}
+
+		TargetCounts& operator+=(const TargetCounts& other) noexcept
+		{
+			pairs += other.pairs;
+			buckets += other.buckets;
+			clippedBuckets += other.clippedBuckets;
+			rejectedHead += other.rejectedHead;
+			rejectedTail += other.rejectedTail;
+			for (std::size_t i = 0; i < quietRejects.size(); ++i)
+				quietRejects[i] += other.quietRejects[i];
+			return *this;
+		}
+	};
 
 	struct Pair
 	{

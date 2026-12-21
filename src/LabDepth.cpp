@@ -262,6 +262,11 @@ namespace LabDepth
 		return occlusionPhase.load() != Phase::Idle;
 	}
 
+	bool Busy() noexcept
+	{
+		return phase.load() != Phase::Idle || OcclusionBusy();
+	}
+
 	std::shared_ptr<const OcclusionResult> ReadOcclusion()
 	{
 		std::scoped_lock lock(mutex);

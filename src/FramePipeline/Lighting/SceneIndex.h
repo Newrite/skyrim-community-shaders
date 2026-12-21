@@ -283,6 +283,7 @@ namespace FramePipeline::Lighting::SceneIndex
 	{
 		Serial worlds{}, observations{}, sealed{}, ready{}, missingSource{}, noSlot{};
 		Serial added{}, materialChanges{}, basisHits{}, retired{}, ambiguous{}, rejected{}, saturated{}, resets{};
+		Serial setupLimit{}, scanned{}, setupCapped{}, rowCapped{}, tailObservations{};
 	};
 	[[nodiscard]] Status ReadStatus() noexcept;
 }

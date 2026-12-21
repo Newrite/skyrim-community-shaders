@@ -105,6 +105,9 @@ ByteAddressBuffer GrassInstances : register(t3);
 StructuredBuffer<GrassInstance::CullGroup> GrassGroups : register(t4);
 // Cached normal length from the texture's complex-grass test.
 StructuredBuffer<float> GrassTextureNormalLength : register(t5);
+#		ifdef GRASS_DECODED_ROTATION
+ByteAddressBuffer GrassDecodedRotation : register(t6);
+#		endif
 
 // Field offsets must match CullBucketCB.
 cbuffer GrassBucket : register(b13)
@@ -114,6 +117,12 @@ cbuffer GrassBucket : register(b13)
 	uint GrassOutputOffset : packoffset(c1.y);
 	float GrassComplexThreshold : packoffset(c3.z);
 	float3 GrassCanopyHeights : packoffset(c5);
+#		ifdef GRASS_INLINE_CULL_INPUTS
+	uint GrassInlineCullInputs : packoffset(c6.y);
+#		endif
+#		ifdef GRASS_DECODED_ROTATION
+	uint GrassDecodedRotationCapacity : packoffset(c6.x);
+#		endif
 };
 #	endif
 
@@ -258,14 +267,52 @@ VS_OUTPUT main(VS_INPUT input, uint instanceID : SV_InstanceID)
 
 	VS_OUTPUT vsout = (VS_OUTPUT)0;
 
-	const uint4 record = InstanceRecords.Load4((GrassOutputOffset + instanceID) * GrassInstance::RecordStride);
-	GrassInstance::Decode(GrassInstances.Load4(record.x * GrassInstance::Stride), input.InstanceData1, input.InstanceData2, input.InstanceData3, input.InstanceData4);
-
+#		ifdef GRASS_INLINE_CULL_INPUTS
+	const uint recordAddress = (GrassOutputOffset + instanceID) * GrassInstance::RecordStride;
+	const uint4 record = InstanceRecords.Load4(recordAddress);
 	uint groupIndex, flags;
 	float fade;
 	GrassInstance::UnpackRecord(record.y, groupIndex, fade, flags);
+	uint4 packed;
+	float3 origin;
+	[branch] if (GrassInlineCullInputs) {
+		packed = InstanceRecords.Load4(recordAddress + GrassInstance::InlinePackedOffset);
+		origin = asfloat(InstanceRecords.Load3(recordAddress + GrassInstance::InlineOriginOffset));
+	} else
+	{
+		packed = GrassInstances.Load4(record.x * GrassInstance::Stride);
+		origin = GrassGroups[GrassGroupBase + groupIndex].Origin;
+	}
+#		else
+	const uint4 record = InstanceRecords.Load4((GrassOutputOffset + instanceID) * GrassInstance::RecordStride);
+	const uint4 packed = GrassInstances.Load4(record.x * GrassInstance::Stride);
+#		endif
+#		ifdef GRASS_DECODED_ROTATION
+	const uint rotationAddress = record.x * 48;
+	uint4 keyAndRow = 0;
+	[branch] if (record.x < GrassDecodedRotationCapacity)
+		keyAndRow = GrassDecodedRotation.Load4(rotationAddress + 32);
+	// Reused offsets are safe only when the original packed quaternion matches exactly.
+	[branch] if (all(keyAndRow.yzw == uint3(packed.z, packed.w & 0x7FFF, 0x47524431))) {
+		input.InstanceData1 = float4(f16tof32(packed.x), f16tof32(packed.x >> 16), f16tof32(packed.y), (float)(packed.y >> 16) / 65535.0);
+		input.InstanceData2 = asfloat(GrassDecodedRotation.Load4(rotationAddress));
+		input.InstanceData3 = asfloat(GrassDecodedRotation.Load4(rotationAddress + 16));
+		input.InstanceData4 = float4(asfloat(keyAndRow.x), f16tof32(packed.w >> 16), 0.0, 0.0);
+	} else
+#		endif
+	{
+		GrassInstance::Decode(packed, input.InstanceData1, input.InstanceData2, input.InstanceData3, input.InstanceData4);
+	}
+
+#		ifndef GRASS_INLINE_CULL_INPUTS
+	uint groupIndex, flags;
+	float fade;
+	GrassInstance::UnpackRecord(record.y, groupIndex, fade, flags);
+#		endif
 	const float2 wind = asfloat(record.zw);
+#		ifndef GRASS_INLINE_CULL_INPUTS
 	const float3 origin = GrassGroups[GrassGroupBase + groupIndex].Origin;
+#		endif
 	const float normalLength = GrassTextureNormalLength[0];
 	vsout.IsComplex = normalLength > 0.0 ? (float)(abs(normalLength - 1.0) < GrassComplexThreshold) : -1.0;
 	vsout.TexCoord = input.TexCoord.xy;

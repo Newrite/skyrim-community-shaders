@@ -14,6 +14,7 @@
 #include "Features/ExtendedHorizon/WaterNative.h"
 #include <wrl/client.h>
 #include "ShadowLab.h"
+#include "ReceiverTrial.h"
 #include "UtilityQueryObserver.h"
 
 #include "EngineFixes/WaterReflectionCubemapFix.h"
@@ -95,7 +96,9 @@ namespace DrawSurvey
 			Com<ID3D11Buffer> arguments;
 			std::string grassName;
 			uint32_t offset{}, tier{};
-			bool grassDraw{};
+			bool grassDraw{}, grassOrdered{}, grassScratch{};
+			int grassInputMode = -1;
+			uint64_t grassInputLease = 0;
 			Com<ID3D11Query> pipeline, fence;
 			D3D11_QUERY_DATA_PIPELINE_STATISTICS stats{};
 			std::string error;
@@ -312,9 +315,15 @@ namespace DrawSurvey
 				row["tier"] = cap.tier;
 				row["offset"] = cap.offset;
 				row["run"] = cap.grass.size() - 1;
+				row["grassInputMode"] = cap.grassInputMode;
+				row["grassInputLease"] = cap.grassInputLease;
+				row["grassOrdered"] = cap.grassOrdered;
+				row["grassScratch"] = cap.grassScratch;
+				row["vsDesc"] = globals::state->currentVertexDescriptor;
+				row["frame"] = globals::state->frameCount;
+				row["instances"] = nullptr;  // Positive reach requires a completed argument readback.
 				cap.grass.back().rows.push_back(cap.rows.size());
 			}
-			cap.grassDraw = false;
 			cap.rows.push_back(std::move(row));
 		}
 
@@ -434,6 +443,7 @@ namespace DrawSurvey
 				}
 				if (FramePipeline::Lighting::Requested())
 					FramePipeline::Lighting::ObserveIndexed(ctx, _ReturnAddress(), n, first, base);
+				const ReceiverTrial::DrawScope receiver(suffix ? nullptr : ctx, n, first, base);
 				if (!suffix || !FramePipeline::ForwardSuffix(suffix, ctx,
 				    reinterpret_cast<FramePipeline::OriginalDraw>(func.address()), n, first, base))
 					func(ctx, n, first, base);
@@ -628,6 +638,14 @@ namespace DrawSurvey
 		return true;
 	}
 
+	bool ReceiverIndexedCurrent(Context* ctx) noexcept
+	{
+		if (!ctx || !indexedVtable || !Indexed::func.address())
+			return false;
+		const auto* table = *reinterpret_cast<void* const* const*>(ctx);
+		return table == indexedVtable && table[12] == reinterpret_cast<const void*>(&Indexed::thunk);
+	}
+
 	bool Busy() noexcept
 	{
 		const auto state = phase.load();
@@ -810,7 +828,7 @@ namespace DrawSurvey
 			utilityTags.clear();
 	}
 
-	void Grass(ID3D11Buffer* args, uint32_t offset, uint32_t tier, const char* texture)
+	void Grass(ID3D11Buffer* args, uint32_t offset, uint32_t tier, const char* texture, int inputMode, uint64_t lease)
 	{
 		if (!cap.details)
 			return;
@@ -823,6 +841,22 @@ namespace DrawSurvey
 		cap.offset = offset;
 		cap.tier = tier;
 		cap.grassDraw = true;
+		cap.grassInputMode = inputMode;
+		cap.grassInputLease = lease;
+		GrassRoute(false, false);
+	}
+
+	void GrassRoute(bool ordered, bool scratch)
+	{
+		if (cap.grassDraw) {
+			cap.grassOrdered = ordered;
+			cap.grassScratch = scratch;
+		}
+	}
+
+	void EndGrassDraw()
+	{
+		cap.grassDraw = false;
 	}
 
 	void EndGrass()

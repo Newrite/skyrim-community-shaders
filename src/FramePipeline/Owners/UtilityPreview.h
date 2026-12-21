@@ -43,6 +43,8 @@ namespace FramePipeline::Owners
 		const SceneSnapshot* predictions{};
 		PreviewCounts counts{};
 		const char* status{};
+		// Valid on the capture thread until the next BeginFrame.
+		const BeforeObserve::TargetCounts* before202B{};
 	};
 
 	/** @brief Startup-only experiment marker and one bucket call reservation. */

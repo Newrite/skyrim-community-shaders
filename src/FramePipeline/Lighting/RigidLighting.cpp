@@ -43,6 +43,8 @@ namespace FramePipeline::Lighting
 		constexpr auto kChildMarker = L"Data/SKSE/Plugins/CommunityShaders/RigidLightingChild.observe";
 		constexpr Word kMaxWorlds = 120;
 		constexpr Word kSetupLimit = 4096;
+		constexpr Word kWideSceneLimit = 16384;
+		constexpr auto kWideSceneMarker = L"Data/SKSE/Plugins/CommunityShaders/RigidLightingSceneWide.enable";
 		constexpr Word kWorldFlags = 0x41, kWorldPreviousUsesCurrent = 0x10;
 		constexpr Word kUnsupportedRaw = 0x3f000000u | 0x21c00u | (1u << 1) | (1u << 15) | (1u << 18);
 		constexpr auto kMarker = LR"(Data\SKSE\Plugins\CommunityShaders\RigidLighting.observe)";
@@ -58,6 +60,7 @@ namespace FramePipeline::Lighting
 
 		struct SceneCounters
 		{
+			std::atomic<Serial> setupLimit{}, scanned{}, setupCapped{}, rowCapped{}, tailObservations{};
 			std::atomic<Serial> worlds{}, observations{}, sealed{}, ready{}, missingSource{}, noSlot{};
 			std::atomic<Serial> added{}, materialChanges{}, basisHits{}, retired{}, ambiguous{}, rejected{}, saturated{}, resets{};
 
@@ -227,7 +230,7 @@ namespace FramePipeline::Lighting
 			RE::NiCamera* camera{};
 			RE::BSShaderAccumulator* accumulator{};
 			const DWORD tid;
-			Word ordinal{}, draws{}, remaining{ kMaxWorlds };
+			Word ordinal{}, draws{}, remaining{ kMaxWorlds }, setupLimit{ kSetupLimit };
 			bool setup{}, setupInterrupted{}, accepted{}, pendingEarly{}, capped{}, materialProbe{};
 			bool allowAlternateWorldFlags{};
 		};
@@ -431,7 +434,9 @@ namespace FramePipeline::Lighting
 			owner->pendingChild = nullptr;
 			const bool full = owner->sceneIndex ? owner->sceneIndex->writer.InputData().count == SceneIndex::kRows :
 			                  owner->child ? owner->child->Full() : owner->writer.InputData().count == kMaxRows;
-			if (owner->ordinal == kSetupLimit || full) {
+			if (owner->ordinal == owner->setupLimit || full) {
+				if (owner->sceneIndex)
+					(full ? scenes.rowCapped : scenes.setupCapped).fetch_add(1, std::memory_order_relaxed);
 				if (owner->child)
 					owner->child->Overflow();
 				owner->capped = true;
@@ -490,8 +495,11 @@ namespace FramePipeline::Lighting
 				return;
 			if (owner->sceneIndex) {
 				auto& capture = *owner->sceneIndex;
-				if (capture.writer.InputData().Append(capture.candidate))
+				if (capture.writer.InputData().Append(capture.candidate)) {
 					scenes.observations.fetch_add(1, std::memory_order_relaxed);
+					if (witness.ordinal > kSetupLimit)
+						scenes.tailObservations.fetch_add(1, std::memory_order_relaxed);
+				}
 				return;
 			}
 			const auto& candidate = owner->candidate;
@@ -666,6 +674,7 @@ namespace FramePipeline::Lighting
 				owner->pending = {};
 				owner->pendingChild = nullptr;
 				if (owner->sceneIndex) {
+					scenes.scanned.fetch_add(owner->ordinal, std::memory_order_relaxed);
 					auto& writer = owner->sceneIndex->writer;
 					if (writer && writer.Commit())
 						scenes.sealed.fetch_add(1, std::memory_order_relaxed);
@@ -802,6 +811,12 @@ namespace FramePipeline::Lighting
 		try {
 			auto owner = std::make_unique<Owner>(GetCurrentThreadId());
 			if (SceneRequested()) {
+				// Widen only the scene observation budget. Row storage, source identity,
+				// the ordinary material probe and the number of captured worlds stay fixed.
+				std::error_code ec;
+				if (std::filesystem::is_regular_file(kWideSceneMarker, ec) && !ec)
+					owner->setupLimit = kWideSceneLimit;
+				scenes.setupLimit.store(owner->setupLimit, std::memory_order_relaxed);
 				auto capture = std::make_unique<SceneCapture>();
 				if (!capture->exchange.Start()) {
 					status.store("scene-index-worker-start");
@@ -872,7 +887,8 @@ namespace FramePipeline::Lighting
 		return { scenes.worlds.load(), scenes.observations.load(), scenes.sealed.load(), scenes.ready.load(),
 			scenes.missingSource.load(), scenes.noSlot.load(), scenes.added.load(), scenes.materialChanges.load(),
 			scenes.basisHits.load(), scenes.retired.load(), scenes.ambiguous.load(), scenes.rejected.load(),
-			scenes.saturated.load(), scenes.resets.load() };
+			scenes.saturated.load(), scenes.resets.load(), scenes.setupLimit.load(), scenes.scanned.load(),
+			scenes.setupCapped.load(), scenes.rowCapped.load(), scenes.tailObservations.load() };
 	}
 
 	Child::Status Child::ReadStatus() noexcept

@@ -18,6 +18,19 @@ namespace FramePipeline::PassTiming
 		return requested;
 	}
 
+	inline bool GBufferSplitRequested() noexcept
+	{
+		static const bool requested = [] {
+			std::error_code error;
+			return Requested() && std::filesystem::is_regular_file(
+				"Data/SKSE/Plugins/CommunityShaders/FramePipelineGBufferSplit.enable", error);
+		}();
+		return requested;
+	}
+
+	// The optional Grass timer is an existing aggregate inside the main window.
+	[[nodiscard]] bool GBufferSplitActive() noexcept;
+
 	// All callers use static names. This path does not open annotations or Tracy zones.
 	inline Profiler::DiagnosticToken Begin(const char* label, bool guarded = false) noexcept
 	{

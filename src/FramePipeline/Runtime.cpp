@@ -8,6 +8,20 @@ namespace FramePipeline::Detail
 {
 	namespace
 	{
+		bool FencedCancellationRequested() noexcept
+		{
+			static const bool value = []() noexcept {
+				try {
+					std::error_code error;
+					return std::filesystem::is_regular_file(
+						"Data/SKSE/Plugins/CommunityShaders/FramePipelineFencedCancel.enable", error) && !error;
+				} catch (...) {
+					return false;
+				}
+			}();
+			return value;
+		}
+
 		bool SetupSieveRequested() noexcept
 		{
 			static const bool requested = []() noexcept {
@@ -29,6 +43,34 @@ namespace FramePipeline::Detail
 					std::error_code error;
 					return std::filesystem::is_regular_file(
 						"Data/SKSE/Plugins/CommunityShaders/FramePipelineWorkerPageImage.enable", error);
+				} catch (...) {
+					return false;
+				}
+			}();
+			return requested;
+		}
+
+		bool DetachedUtilityRequested() noexcept
+		{
+			static const bool requested = []() noexcept {
+				try {
+					std::error_code error;
+					return std::filesystem::is_regular_file(
+						"Data/SKSE/Plugins/CommunityShaders/FramePipelineDetachedUtility.observe", error);
+				} catch (...) {
+					return false;
+				}
+			}();
+			return requested;
+		}
+
+		bool DetachedMeshReuseRequested() noexcept
+		{
+			static const bool requested = []() noexcept {
+				try {
+					std::error_code error;
+					return std::filesystem::is_regular_file(
+						"Data/SKSE/Plugins/CommunityShaders/FramePipelineDetachedUtilityMeshCache.observe", error);
 				} catch (...) {
 					return false;
 				}
@@ -131,6 +173,10 @@ namespace FramePipeline::Detail
 			DiscardProofs();
 		output = {};
 		output.options = options;
+		output.packet.allowFencedCancel = options.packet && options.mode == Mode::Verify && FencedCancellationRequested();
+		output.detached.enabled = options.mode == Mode::Prepare && options.path == Path::Tagged &&
+			DetachedUtilityRequested();
+		output.detached.meshReuseEnabled = output.detached.enabled && DetachedMeshReuseRequested();
 		output.pageCpu.enabled = options.CanDispatch() && WorkerImageRequested();
 		output.bindingReuse.enabled = options.UsesGpu() && BindingReuseRequested();
 		output.reason = "starting";
@@ -328,15 +374,21 @@ namespace FramePipeline::Detail
 				output.totals.grouped += plan.stats.grouped;
 				output.totals.full += plan.stats.capacity;
 				output.totals.collisions += plan.stats.collisions;
+				if (output.detached.enabled)
+					output.detached.Acquire(plan.detached, DiagnosticCut(plan.stamp));
 			} else {
 				reader.Reset();
 				++output.totals.workerMiss;
 			}
 			writer = worker->BeginWrite(scene.frame);
-			if (writer)
-				writer.InputData().Begin(scene, Settings().packet ? kPrivatePacket : PacketLimits{}, output.pageCpu.enabled);
-			else
+			if (writer) {
+				auto& input = writer.InputData();
+				input.Begin(scene, Settings().packet ? kPrivatePacket : PacketLimits{}, output.pageCpu.enabled);
+				if (output.detached.enabled && !input.BeginDetached(output.detached.meshReuseEnabled))
+					++output.detached.allocationFailures;
+			} else {
 				++output.totals.busy;
+			}
 		}
 		if (Settings().UsesPreview())
 			Owners::BeginFrame(scene, Settings().UsesGpu() ? &resources->atlas : nullptr, Settings().mode == Mode::Warm);
@@ -379,8 +431,11 @@ namespace FramePipeline::Detail
 		                                                Owners::PreviewReport{ .status = "single-owner" };
 		output.owners = preview.status;
 		output.preview = preview.counts;
-		if (valid && !failed)
+		if (valid && !failed) {
 			output.before += preview.counts.before;
+			if (preview.before202B)
+				output.before202B += *preview.before202B;
+		}
 		output.totals.earlySlots += preview.counts.slots;
 		output.totals.confirmed += preview.counts.confirmed;
 		output.totals.earlyWorld += preview.counts.exactWorld;
@@ -423,10 +478,32 @@ namespace FramePipeline::Detail
 		const auto& last = output.parity.ticket;
 		const bool full = last.fullTarget.Requested();
 		if (full && !fullTargetCadence.Headroom()) {
-			++output.packet.fullPressureDenied;
+			auto& packet = output.packet;
+			++packet.fullPressureDenied;
+			const auto& waiting = oracle.Status();
+			const bool mismatch = utility_oracle::FullTarget::HasMismatch(waiting.pixels);
+			if (packet.allowFencedCancel && !mismatch && Settings().packet && Settings().mode == Mode::Verify &&
+			    waiting.ticket.token == Settings().id && waiting.ticket.lastSuccessfulPresent == last.lastSuccessfulPresent &&
+			    waiting.ticket.fullTarget == packet.pendingFull && packet.pendingOwners >= 2 &&
+			    waiting.privateNativeDraws == packet.pendingOwners && waiting.privateCandidateDraws == 1 &&
+			    waiting.privateDraws == packet.pendingOwners + 1 && waiting.submittedIndices == packet.pendingIndices) {
+				Guard guard(context);
+				if (guard.AtlasReady() && UtilityFrame::Stable(context) && oracle.CancelFencedFullPressure(context, frame)) {
+					output.parity = oracle.Status();
+					if (!guard.AtlasReady() || !UtilityFrame::Stable(context)) {
+						Abort("readbackAuthorityLost");
+						return;
+					}
+					++packet.fullPressureCancelled;
+					pendingParity = false;
+					packet.pendingFull = {};
+					packet.pendingOwners = packet.pendingIndices = 0;
+					return;
+				}
+			}
 			oracle.Cancel();
 			output.parity = oracle.Status();
-			Abort("packetFullTargetFramePressure");
+			Abort(mismatch ? "packetDepthMismatchOrReadback" : "packetFullTargetFramePressure");
 			return;
 		}
 		const auto query = UtilityQueryObserver::Read();

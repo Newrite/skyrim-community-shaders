@@ -268,6 +268,8 @@ namespace FramePipeline::Owners
 			Serial serial{}, depth{}, shader{};
 			Word first{}, cursor{}, live{ kMissing }, previous{ kMissing }, flags{}, controls{}, firstPrediction{}, key{};
 			BeforeObserve::Pair before;
+			BeforeObserve::Counts* beforeCounts{};
+			std::uint64_t beforeLimit{};
 			Word beforeAlpha{}, beforeCursor{}, beforeTail{};
 			bool beforeSettled{};
 			WorldOrigin origin{};
@@ -284,13 +286,14 @@ namespace FramePipeline::Owners
 			std::array<Candidate, kMaxInstances> candidates;
 			const Residency::Atlas* atlas{};
 			PreviewCounts counts{};
+			BeforeObserve::TargetCounts before202B{};
 			std::array<Address, 2048> missingRenderers{};
 			bool sourceWideStride{};
 			Bucket bucket{};
 			Loop loop{};
 			Address sharedTarget{};
 			Word used{};
-			bool live{}, beforeEnabled{};
+			bool live{}, beforeEnabled{}, beforeStratified{};
 		};
 		thread_local std::unique_ptr<Frame> frame;
 		thread_local const char* beginStatus{};
@@ -417,6 +420,39 @@ namespace FramePipeline::Owners
 			return true;
 		}
 
+		bool BeforeStratifiedRequested() noexcept
+		{
+			static const bool requested = []() noexcept {
+				try {
+					std::error_code error;
+					return std::filesystem::is_regular_file(
+						"Data/SKSE/Plugins/CommunityShaders/FramePipelineUtilityBefore202B.observe", error);
+				} catch (...) {
+					return false;
+				}
+			}();
+			return requested;
+		}
+
+		void ObserveTargetQuietDenial(BeforeObserve::TargetCounts& target, Word flags,
+			const Candidate& head, const Candidate& tail) noexcept
+		{
+			const auto rowDenial = [&](const Candidate& row) noexcept {
+				return BeforeObserve::RowDenial(row.shape, row.geometry.alpha != 0,
+					flags, row.pass.hints, row.pass.property != 0);
+			};
+			if (!head.quiet) {
+				++target.rejectedHead;
+				target.Reject(rowDenial(head));
+			} else if (!tail.quiet) {
+				++target.rejectedTail;
+				target.Reject(rowDenial(tail));
+			} else {
+				target.Reject(head.pass.shader != tail.pass.shader ? BeforeObserve::QuietReason::ShaderMismatch :
+				                                                       BeforeObserve::QuietReason::MaterialMismatch);
+			}
+		}
+
 		bool BucketThunk(RE::BSBatchRenderer* batch, Word* key, Word* index, void* opaque, Word flags)
 		{
 			const auto depth = UtilityWorldCapture::thread.depthEpoch;
@@ -435,8 +471,11 @@ namespace FramePipeline::Owners
 			}();
 			if (!ordinary)
 				return original(batch, key, index, opaque, flags);
+			const bool beforeTarget = out->beforeStratified && technique == BeforeObserve::kTargetTechnique;
 			if (out->counts.buckets == kBucketLimit) {
 				++out->counts.clipped;
+				if (beforeTarget)
+					++out->before202B.clippedBuckets;
 				return original(batch, key, index, opaque, flags);
 			}
 			++out->counts.buckets;
@@ -447,6 +486,12 @@ namespace FramePipeline::Owners
 				.flags = flags, .firstPrediction = out->predictions.count, .key = technique,
 				.beforeCursor = out->used, .open = true
 			};
+			if (out->beforeEnabled) {
+				bucket.beforeCounts = beforeTarget ? &out->before202B.pairs : &out->counts.before;
+				bucket.beforeLimit = beforeTarget ? BeforeObserve::kTargetSamplesPerScope : BeforeObserve::kSamplesPerScope;
+				if (beforeTarget)
+					++out->before202B.buckets;
+			}
 			Address head{};
 			{
 				const PreserveObserverState preserve;
@@ -467,8 +512,8 @@ namespace FramePipeline::Owners
 					++out->counts.unresolved;
 					out->predictions.count = bucket.firstPrediction;
 				}
-				if (out->beforeEnabled)
-					bucket.before.Close(out->counts.before);
+				if (bucket.beforeCounts)
+					bucket.before.Close(*bucket.beforeCounts);
 				bucket.open = false;
 			});
 			return original(batch, key, index, opaque, flags);
@@ -570,8 +615,13 @@ namespace FramePipeline::Owners
 		frame->loop = loopNow;
 		frame->counts = {};
 		frame->beforeEnabled = observeBefore && loopNow.before;
+		frame->beforeStratified = frame->beforeEnabled && BeforeStratifiedRequested();
 		if (frame->beforeEnabled)
 			++frame->counts.before.scopes;
+		if (frame->beforeStratified) {
+			frame->before202B = {};
+			++frame->before202B.pairs.scopes;
+		}
 		frame->missingRenderers.fill(0);
 		frame->sourceWideStride = Sources::Read().wideStride;
 		frame->used = 0;
@@ -593,9 +643,11 @@ namespace FramePipeline::Owners
 			return { .counts = frame->counts, .status = "provider-changed" };
 		}
 		beginStatus = "closed";
+		const auto* target = frame->beforeStratified ? &frame->before202B : nullptr;
 		if (!frame->counts.buckets)
-			return { &frame->predictions, frame->counts, "no-ordinary-bucket" };
-		return { &frame->predictions, frame->counts, frame->loop.before ? "observed-sro-before" : frame->loop.callback ? "observed-sro-hints" : "observed" };
+			return { &frame->predictions, frame->counts, "no-ordinary-bucket", target };
+		const char* route = frame->loop.before ? "observed-sro-before" : frame->loop.callback ? "observed-sro-hints" : "observed";
+		return { &frame->predictions, frame->counts, route, target };
 	}
 
 	bool BeforeSettled(Word technique, Word alpha, const Candidate& row) noexcept
@@ -613,11 +665,11 @@ namespace FramePipeline::Owners
 	void ObserveBefore(const RE::BSRenderPass* pass, Word technique, Word alpha, Word flags) noexcept
 	{
 		auto* out = frame.get();
-		if (!out || !out->live || !out->beforeEnabled || !out->bucket.open)
+		if (!out || !out->live || !out->bucket.open || !out->bucket.beforeCounts)
 			return;
 		const PreserveObserverState preserve;
 		auto& bucket = out->bucket;
-		auto& n = out->counts.before;
+		auto& n = *bucket.beforeCounts;
 		++n.raw;
 		const auto address = reinterpret_cast<Address>(pass);
 		const bool call = !bucket.invalid && !bucket.closedPrefix &&
@@ -654,6 +706,8 @@ namespace FramePipeline::Owners
 		const auto& tail = out->candidates[slot + 1];
 		if (!head.quiet || !tail.quiet || head.material != tail.material || head.pass.shader != tail.pass.shader) {
 			++n.unquiet;
+			if (bucket.beforeLimit == BeforeObserve::kTargetSamplesPerScope)
+				ObserveTargetQuietDenial(out->before202B, bucket.flags, head, tail);
 			return;
 		}
 		if (!head.source || !tail.source) {
@@ -664,7 +718,7 @@ namespace FramePipeline::Owners
 			++n.missingResident;
 			return;
 		}
-		if (n.sampled >= BeforeObserve::kSamplesPerScope) {
+		if (n.sampled >= bucket.beforeLimit) {
 			++n.budgetExhausted;
 			return;
 		}
@@ -727,8 +781,8 @@ namespace FramePipeline::Owners
 			return;
 		}
 		bucket.live = slot;
-		if (out->beforeEnabled)
-			bucket.before.Setup(address, out->counts.before);
+		if (bucket.beforeCounts)
+			bucket.before.Setup(address, *bucket.beforeCounts);
 		Geometry geometry{};
 		Word technique{};
 		WorldOrigin origin{};
@@ -774,15 +828,16 @@ namespace FramePipeline::Owners
 			bucket.invalid = true;
 			return;
 		}
-		if (out->beforeEnabled) {
-			const auto joined = out->counts.before.joined;
-			const auto iaJoined = out->counts.before.iaOnlyJoined;
-			bucket.before.Restored(reinterpret_cast<Address>(pass), out->counts.before);
-			if (out->counts.before.joined != joined) {
-				out->counts.before.alphaOffJoined += bucket.beforeAlpha == 0;
-				out->counts.before.key202BJoined += bucket.key == 0x202B;
-				out->counts.before.settledJoined += bucket.beforeSettled;
-				out->counts.before.settledIaOnlyJoined += bucket.beforeSettled && iaJoined != out->counts.before.iaOnlyJoined;
+		if (bucket.beforeCounts) {
+			auto& n = *bucket.beforeCounts;
+			const auto joined = n.joined;
+			const auto iaJoined = n.iaOnlyJoined;
+			bucket.before.Restored(reinterpret_cast<Address>(pass), n);
+			if (n.joined != joined) {
+				n.alphaOffJoined += bucket.beforeAlpha == 0;
+				n.key202BJoined += bucket.key == BeforeObserve::kTargetTechnique;
+				n.settledJoined += bucket.beforeSettled;
+				n.settledIaOnlyJoined += bucket.beforeSettled && iaJoined != n.iaOnlyJoined;
 			}
 		}
 		bucket.live = kMissing;
@@ -871,9 +926,9 @@ namespace FramePipeline::Owners
 			bucket.previousLayout = layout;
 			bucket.previousLayoutKnown = knownLayout;
 		}
-		if (out->beforeEnabled && bucket.before)
+		if (bucket.beforeCounts && bucket.before)
 			bucket.before.Draw(row.address, proxy.ordinal, exact && row.exactEarlyProxy && row.quietAtSetup,
-				row.iaOnlyDirty, out->counts.before);
+				row.iaOnlyDirty, *bucket.beforeCounts);
 		bucket.previous = exact ? bucket.live : kMissing;
 		if (ownerOrdinal)
 			*ownerOrdinal = bucket.live - bucket.first + 1;

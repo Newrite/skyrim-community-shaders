@@ -27,6 +27,10 @@ namespace FramePipeline::Parity
 		{
 			probe.Poll(context, successfulPresent, frameHeadroom);
 		}
+		[[nodiscard]] bool CancelFencedFullPressure(ID3D11DeviceContext* context, std::uint64_t serial) noexcept
+		{
+			return probe.CancelFencedFullPressure(context, serial);
+		}
 		void ReleaseReusableFullTarget() noexcept { probe.ReleaseReusableFullTarget(); }
 		void Cancel() noexcept { probe.Cancel(); }
 		[[nodiscard]] const Report& Status() const noexcept { return probe.Status(); }

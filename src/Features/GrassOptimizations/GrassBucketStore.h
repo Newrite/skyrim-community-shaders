@@ -118,6 +118,8 @@ public:
 	/** @brief Packed source records of every bucket, read by culling and the vertex shader. */
 	ID3D11ShaderResourceView* InstancePoolSRV() const { return instancePool.buffer ? instancePool.buffer->srv.get() : nullptr; }
 	static bool RotationTrialRequested();
+	static bool InlineCullInputsRequested();
+	static uint32_t CullRecordStride();
 	void InvalidateRotationTrial() { decodedRotationInvalidated.store(true, std::memory_order_release); }
 	ID3D11ShaderResourceView* DecodedRotationSRV() const { return decodedRotationCopies ? decodedRotation->srv.get() : nullptr; }
 	uint32_t DecodedRotationCapacity() const { return decodedRotationCopies ? kDecodedRotationCapacity : 0; }

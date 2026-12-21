@@ -173,6 +173,7 @@ bool GrassOptimizations::UploadCullBucketConstants(ID3D11DeviceContext* ctx, con
 
 	auto* slots = static_cast<CullBucketSlot*>(mapped.pData);
 	const bool rotationTrial = GrassBucketStore::RotationTrialRequested();
+	const bool inlineTrial = GrassBucketStore::InlineCullInputsRequested();
 	const uint32_t rotationCapacity = bucketStore.DecodedRotationCapacity();
 	uint32_t slot = 0;
 	for (GrassBucket* bucket : visibleBuckets) {
@@ -235,6 +236,8 @@ bool GrassOptimizations::UploadCullBucketConstants(ID3D11DeviceContext* ctx, con
 		data.cull = cull;
 		if (rotationTrial)
 			data.decodedRotationCapacity = rotationCapacity;
+		if (inlineTrial)
+			data.inlineCullInputs = inlineCullActive ? 1u : 0u;
 		CullBucketEntry entry{ .cull = cull };
 		if (adaptive.mode != AdaptiveLodMode::Off) {
 			++adaptive.buckets;
@@ -496,16 +499,38 @@ std::unique_ptr<Buffer> GrassBucketStore::CreateGroupPoolBuffer(uint32_t capacit
 	}
 }
 
+bool GrassBucketStore::InlineCullInputsRequested()
+{
+	static const bool requested = [] {
+		const bool enabled = REL::Module::get().version() == REL::Version{ 1, 5, 97, 0 } &&
+		                     std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\GrassInlineCullInputs.enable)").good();
+		if (enabled && RotationTrialRequested()) {
+			logger::warn("[GRASS OPTIMIZATIONS] Inline cull inputs require the decoded rotation trial to be off");
+			return false;
+		}
+		if (enabled)
+			logger::info("[GRASS OPTIMIZATIONS] Inline cull trial armed, 48-byte compact records, source lookups by default");
+		return enabled;
+	}();
+	return requested;
+}
+
+uint32_t GrassBucketStore::CullRecordStride()
+{
+	return InlineCullInputsRequested() ? 3 * kCullRecordStride : kCullRecordStride;
+}
+
 bool GrassBucketStore::CreateCullOutput(GrassCullBuffers& buffers, uint32_t capacity)
 {
+	const uint32_t recordStride = CullRecordStride();
 	try {
-		buffers.records = CreateRawBuffer((uint64_t)capacity * kTierCount * kCullRecordStride, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, 0, "GrassOptimizations::CompactedBuf");
+		buffers.records = CreateRawBuffer((uint64_t)capacity * kTierCount * recordStride, D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, 0, "GrassOptimizations::CompactedBuf");
 		for (uint32_t tier = 0; tier < kTierCount; ++tier) {
 			D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
 			srv.Format = DXGI_FORMAT_R32_TYPELESS;
 			srv.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
-			srv.BufferEx.FirstElement = tier * capacity * kCullRecordStride / 4;
-			srv.BufferEx.NumElements = capacity * kCullRecordStride / 4;
+			srv.BufferEx.FirstElement = tier * capacity * recordStride / 4;
+			srv.BufferEx.NumElements = capacity * recordStride / 4;
 			srv.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
 
 			buffers.records->CreateSRV(srv);
@@ -554,7 +579,7 @@ bool GrassBucketStore::PrepareCullOutputs(std::span<GrassBucket*> visible)
 		used += std::min((uint64_t)bucket->residentInstances, (uint64_t)bucket->groupCount * kCullGroupSize);
 	}
 
-	const uint32_t maxCapacity = UINT32_MAX / (kTierCount * kCullRecordStride);
+	const uint32_t maxCapacity = UINT32_MAX / (kTierCount * CullRecordStride());
 	if (used > maxCapacity)
 		return false;
 

@@ -131,6 +131,7 @@ void GrassOptimizations::CullGrass(const RE::NiCamera* camera, const CullView& v
 namespace
 {
 	GrassTrial sharedTrial;
+	GrassTrial inlineCullTrial;
 
 	bool SharedLookupAtStartup()
 	{
@@ -149,6 +150,8 @@ namespace
 			defines.emplace_back("GRASS_ADAPTIVE_LOD", "1");
 		if (share)
 			defines.emplace_back("GRASS_SHARED_LOOKUP", "1");
+		if (GrassBucketStore::InlineCullInputsRequested())
+			defines.emplace_back("GRASS_INLINE_CULL_INPUTS", "1");
 		constexpr auto path = LR"(Data\Shaders\GrassOptimizations\GrassCullingCS.hlsl)";
 		return static_cast<ID3D11ComputeShader*>(Util::CompileShader(path, defines, "cs_5_0"));
 	}
@@ -225,6 +228,11 @@ json GrassOptimizations::ControlSharedTrial(const json& args, std::string_view c
 	return result;
 }
 
+json GrassOptimizations::ControlInlineCull(const json& args, std::string_view command)
+{
+	return inlineCullTrial.Control(args, command, GrassBucketStore::InlineCullInputsRequested() && OwnsGrass());
+}
+
 bool GrassOptimizations::DispatchCull(ID3D11DeviceContext* ctx, uint32_t& submittedGroups)
 {
 	static_assert((size_t)GrassMeshLibrary::LODTier::kMiddle == 0 && (size_t)GrassMeshLibrary::LODTier::kFar == 1 && kTierCount == 3,
@@ -245,7 +253,7 @@ bool GrassOptimizations::DispatchCull(ID3D11DeviceContext* ctx, uint32_t& submit
 	}
 
 	// Contiguous dispatch ranges let the shader find each bucket by binary search.
-	CullDispatchCB params{ (uint32_t)cullEntries.size(), 0, 0, 0 };
+	CullDispatchCB params{ (uint32_t)cullEntries.size(), 0, 0, inlineCullActive ? 1u : 0u };
 	uint32_t maxGroups{};
 	for (auto& entry : cullEntries) {
 		maxGroups = std::max(maxGroups, entry.cull.groupCount);
@@ -690,6 +698,9 @@ void GrassOptimizations::DisableOptimizedDraws()
 
 void GrassOptimizations::UploadCullState(ID3D11DeviceContext* ctx, CullParamsCB& params, float screenHeight, bool perspective)
 {
+	const auto inlineTicket = GrassBucketStore::InlineCullInputsRequested() ? inlineCullTrial.Resolve(false) : GrassTrial::Ticket{};
+	inlineCullLease = inlineTicket.id;
+	inlineCullActive = inlineTicket.enabled;
 	auto adaptive = BeginAdaptiveLodSample(screenHeight);
 	if (visibleBuckets.empty()) {
 		bucketStore.PrepareCullOutputs({});
@@ -767,8 +778,10 @@ void GrassOptimizations::UploadCullState(ID3D11DeviceContext* ctx, CullParamsCB&
 
 	uint32_t submittedGroups = 0;
 	const bool dispatched = DispatchCull(ctx, submittedGroups);
-	if (dispatched && shader && submittedGroups)
+	if (dispatched && shader && submittedGroups) {
 		sharedTrial.Publish(trial, effective, submittedGroups);
+		inlineCullTrial.Publish(inlineTicket, inlineCullActive, submittedGroups);
+	}
 
 	ID3D11UnorderedAccessView* nullUAVs[2] = {};
 	ctx->CSSetUnorderedAccessViews(0, (UINT)std::size(nullUAVs), nullUAVs, nullptr);

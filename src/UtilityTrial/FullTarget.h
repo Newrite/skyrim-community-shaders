@@ -98,14 +98,19 @@ namespace utility_oracle::FullTarget
 		return true;
 	}
 
+	[[nodiscard]] constexpr bool HasMismatch(const Comparison& result) noexcept
+	{
+		return result.nativeCovered != result.candidateCovered || result.coverageMismatches || result.depthMismatches ||
+		       result.maxDepthDelta || result.stencilMismatches || result.stencilChanged || result.nativeTagErrors ||
+		       result.candidateTagErrors;
+	}
+
 	[[nodiscard]] inline Verdict Grade(const Report& report, const Comparison& result, std::uint32_t minimum) noexcept
 	{
 		if (!report.Complete() || !minimum || minimum > report.pixels ||
 			result.nativeCovered > report.pixels || result.candidateCovered > report.pixels)
 			return Verdict::Invalid;
-		if (result.nativeCovered != result.candidateCovered || result.coverageMismatches || result.depthMismatches ||
-			result.maxDepthDelta || result.stencilMismatches || result.stencilChanged || result.nativeTagErrors ||
-			result.candidateTagErrors)
+		if (HasMismatch(result))
 			return Verdict::Mismatch;
 		return result.nativeCovered >= minimum ? Verdict::Verified : Verdict::NoCoverage;
 	}

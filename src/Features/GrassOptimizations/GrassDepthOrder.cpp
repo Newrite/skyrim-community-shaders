@@ -1,6 +1,7 @@
 #include "GrassDepthOrder.h"
 #include "GrassDepthEvidence.h"
 #include "GrassProbeCursor.h"
+#include "DrawSurvey.h"
 
 #include "Features/ExtendedHorizon/WaterTargetProof.h"
 #include "Features/GrassOptimizations.h"
@@ -290,6 +291,8 @@ namespace GrassDepthOrder
 		if (!shader) {
 			constexpr auto path = LR"(Data\Shaders\GrassOptimizations\GrassCullingCS.hlsl)";
 			std::vector<std::pair<const char*, const char*>> defines{ { "GRASS_DEPTH_ORDER", "1" } };
+			if (GrassBucketStore::InlineCullInputsRequested())
+				defines.emplace_back("GRASS_INLINE_CULL_INPUTS", "1");
 			if (wide)
 				defines.emplace_back("GRASS_WIDE_ORDER", "1");
 			shader.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(path, defines, "cs_5_0", "DepthOrder")));
@@ -403,12 +406,16 @@ namespace GrassDepthOrder
 		}
 		ID3D11ShaderResourceView* srv = ordered.compactedSRVs[tier].get();
 		ctx->VSSetShaderResources(2, 1, &srv);
+		if (DrawSurvey::detailed.load(std::memory_order_relaxed))
+			DrawSurvey::GrassRoute(true, checking || probe);
 		ctx->DrawIndexedInstancedIndirect(args, offset);
 		srv = current.compactedSRVs[tier].get();
 		ctx->VSSetShaderResources(2, 1, &srv);
 		++issued;
 		if (checking || probe) {
 			target.Restore(ctx, {}, depth.Get());
+			if (DrawSurvey::detailed.load(std::memory_order_relaxed))
+				DrawSurvey::GrassRoute(false, false);
 			ctx->DrawIndexedInstancedIndirect(args, offset);
 			if (probe) {
 				if (!evidence.Queue(ctx, target.layers[8])) {

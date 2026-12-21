@@ -277,6 +277,10 @@ struct PS_OUTPUT
 
 #ifdef PSHADER
 
+#	if defined(CS_SKIP_ZERO_WEIGHT_SHADOW_SAMPLES) && defined(RENDER_SHADOWMASK) && (SHADOWFILTER == 1 || SHADOWFILTER == 2 || SHADOWFILTER == 4 || SHADOWFILTER == 8)
+#		define DIRECTIONAL_SHADOW_ZERO_WEIGHT
+#	endif
+
 SamplerState SampBaseSampler : register(s0);
 SamplerState SampNormalSampler : register(s1);
 SamplerState SampDepthSampler : register(s2);
@@ -491,11 +495,13 @@ PS_OUTPUT main(PS_INPUT input)
 	float fadeFactor = input.Alpha.x;
 #		endif
 
+#		if !defined(DIRECTIONAL_SHADOW_ZERO_WEIGHT)
 	float noise = Random::InterleavedGradientNoise(input.PositionCS.xy, SharedData::FrameCount);
 
 	float2 rotation;
 	sincos(Math::TAU * noise, rotation.y, rotation.x);
 	float2x2 rotationMatrix = float2x2(rotation.x, rotation.y, -rotation.y, rotation.x);
+#		endif
 
 #		if defined(RENDER_SHADOWMASK)
 	if (SharedData::InInterior)
@@ -515,6 +521,25 @@ PS_OUTPUT main(PS_INPUT input)
 			cascadeIndex = 1;
 		}
 
+#			if defined(DIRECTIONAL_SHADOW_ZERO_WEIGHT)
+		bool blendNear = cascadeIndex < 1 && StartSplitDistances.y < shadowMapDepth;
+		[branch] if (asuint(fadeFactor) == 0u && stencilValue == 0 && !blendNear) {
+#				if defined(TEXTURE)
+			if (-AlphaTestRefRS + shadowColor.w < 0) {
+				discard;
+			}
+#				endif
+			psout.Color = shadowColor;
+			return psout;
+		}
+#				if SHADOWFILTER == 4 || SHADOWFILTER == 8
+		float noise = Random::InterleavedGradientNoise(input.PositionCS.xy, SharedData::FrameCount);
+
+		float2 rotation;
+		sincos(Math::TAU * noise, rotation.y, rotation.x);
+		float2x2 rotationMatrix = float2x2(rotation.x, rotation.y, -rotation.y, rotation.x);
+#				endif
+#			endif
 		float shadowVisibility = 0;
 
 		float3 positionLS = mul(transpose(lightProjectionMatrix), float4(positionMS.xyz, 1)).xyz;
@@ -558,7 +583,21 @@ PS_OUTPUT main(PS_INPUT input)
 			shadowMapThreshold = AlphaTestRef.z;
 		}
 
+#			if defined(DIRECTIONAL_SHADOW_ZERO_WEIGHT)
+		// Focus contributes min(regular, lerp(1, focus, fade)). The lowest
+		// possible comparison-filter value is zero. Keep invalid stencil/fade
+		// inputs and negative-zero results on the original path.
+		bool needFocusSamples = stencilValue != 0;
+		if (stencilValue >= 1u && stencilValue <= 4u) {
+			float focusFade = FocusShadowFadeParam[stencilValue - 1];
+			bool validFade = focusFade >= 0.0 && focusFade <= 1.0;
+			float lowerBound = 1.0 - focusFade;
+			needFocusSamples = !(validFade && asuint(shadowVisibility) != 0x80000000u && shadowVisibility <= lowerBound);
+		}
+		[branch] if (needFocusSamples) {
+#			else
 		if (stencilValue != 0) {
+#			endif
 			uint focusShadowIndex = stencilValue - 1;
 			float3 focusShadowMapPosition = mul(transpose(FocusShadowMapProj[focusShadowIndex]), float4(positionMS.xyz, 1));
 			float3 focusShadowMapUv = float3(focusShadowMapPosition.xy, StartSplitDistances.w + focusShadowIndex);

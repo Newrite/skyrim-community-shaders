@@ -2,6 +2,7 @@
 
 #include "Buffer.h"
 #include "Feature.h"
+#include "ViewAtmosphere/ReflectionSkyParity.h"
 #include "Utils/TexturePreview.h"
 
 class ViewAtmosphere : public Feature
@@ -111,6 +112,8 @@ private:
 	std::unique_ptr<Texture2D> reflectionSkyParts;
 	winrt::com_ptr<ID3D11ComputeShader> reflectionSkyPartsCS, reflectionSkyFinishCS;
 	winrt::com_ptr<ID3D11SamplerState> reflectionSampler;
+	ReflectionSkyParity::Trial reflectionSkyParity;
+	bool reflectionParityQualified = false;
 	bool reflectionShadersRequested = false;
 	uint32_t mediumCompositeFrame = UINT32_MAX;
 	bool mediumShaderRequested = false;

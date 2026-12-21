@@ -11,6 +11,7 @@
 #include "Menu/ThemeManager.h"
 #include "NativeMenu/NativeMenu.h"
 #include "ShaderCache.h"
+#include "ReceiverTrial.h"
 #include "State.h"
 #include "UtilityWorldCapture.h"
 #include "FramePipeline/Pipeline.h"
@@ -65,7 +66,7 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 		Plugin::BUILD_DIRTY ? " (dirty)" : "");
 	// Keep the existing budget available after the six optional light queue calls.
 	SKSE::AllocTrampoline((1 << 10) + 6 * 14 + WorldPack::Reserve() + UtilityWorldCapture::Reserve() +
-		FramePipeline::Reserve() + PixelRuns::Reserve());
+		FramePipeline::Reserve() + PixelRuns::Reserve() + ReceiverTrial::Reserve());
 	return Load();
 }
 

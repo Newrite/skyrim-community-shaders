@@ -96,6 +96,7 @@ namespace utility_oracle
 		// Call on each real successful main Present with a monotonically increasing
 		// serial. Reject TEST, foreign, or failed Presents at the integration point.
 		void Poll(ID3D11DeviceContext*, std::uint64_t successfulPresentSerial, bool frameHeadroom = true) noexcept;
+		[[nodiscard]] bool CancelFencedFullPressure(ID3D11DeviceContext*, std::uint64_t successfulPresentSerial) noexcept;
 		void ReleaseReusableFullTarget() noexcept;
 		void Cancel() noexcept;
 		[[nodiscard]] const Report& Status() const noexcept { return report; }
@@ -110,7 +111,7 @@ namespace utility_oracle
 
 		bool Owner(ID3D11DeviceContext*) const noexcept;
 		bool Deny(Reason) noexcept;
-		void Finish(Phase, Reason = Reason::None) noexcept;
+		void Finish(Phase, Reason = Reason::None, bool reuseAfterPressure = false) noexcept;
 		bool FinishPair(ID3D11DeviceContext*, PairOutcome) noexcept;
 
 		Report report;
@@ -129,7 +130,7 @@ namespace utility_oracle
 		Microsoft::WRL::ComPtr<ID3D11DeviceContext> retiringOwner;
 		LARGE_INTEGER fullFrequency{}, fullSubmitStart{};
 		std::uint32_t fullNoProgress{};
-		bool fullGpuReady{}, fullUnsealed{};
+		bool fullGpuReady{}, fullUnsealed{}, fullReadbackIdle{};
 	};
 
 	const char* Name(Phase) noexcept;

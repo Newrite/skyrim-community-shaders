@@ -19,6 +19,7 @@
 #	include "Features/RemoteControl/FrameRecorder.h"
 #	include "Features/RemoteControl/NvPerf.h"
 #	include "Features/RenderDoc.h"
+#	include "ReceiverTrial.h"
 #	include "Features/ScreenshotFeature.h"
 #	include "Features/Upscaling.h"
 #	include "Globals.h"
@@ -781,6 +782,11 @@ namespace
 		return json{ { "error", "unknown action (status|metrics|capture|cancel|result)" }, { "action", action } };
 	}
 
+	void ReceiverTrialToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.receivertrial", &ReceiverTrial::Control, a_argsJson, a_sink, a_write);
+	}
+
 	void NvPerfToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
 	{
 		RunHandler("communityshaders.nvperf", &BuildNvPerfResult, a_argsJson, a_sink, a_write);
@@ -1363,6 +1369,10 @@ namespace DevBenchBridge
 		static constexpr const char* nvperfDesc =
 			R"({"description":"NVIDIA Nsight Perf GPU hardware counters per render pass (D3D11; builds with NVPERF_SUPPORT, NVIDIA GPUs only). Ranges are the perf events Community Shaders emits (engine passes need Frame Annotations enabled at startup). Action-dispatched. status -> {built,available,gpuSupported,device,chip,deviceError,library,capture:{state,captureId,sample,samples,pass,passes,error}}. metrics -> {defaults:[{metric,label}],kinds}. capture: optional metrics (array of name[:counter|ratio|throughput|active|elapsed|percycle] strings, default the defaults), ranges (array of names, trailing * = prefix; default every outermost range), samples (1-64, default 1), delayFrames (default 0), nestingLevels (1-8, default 1; each level multiplies the passes) -> {queued,captureId}; runs over the next frames, one profiler pass per frame. cancel: stop the running capture. result: optional captureId (default latest), detail (boolean: include every range of every sample) -> {pending,capture} while running, else {captureId,success,error,chip,startFrame,endFrame,samples,passesPerSample,metrics:[{metric,label}],unsupportedMetrics,summary:[{range,perFrame,incomplete,values:{label:value},perSample:{label:[one value per sample]}}],csvPath}. Summary values are per frame: counters summed (gpu__time_duration in ns), rates weighted by range time. perSample: the same per sample (counters 0 in a sample without the range, rates null). Event communityshaders.nvperf.completed {captureId,success,error} fires when a capture ends.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","metrics","capture","cancel","result"]},"metrics":{"type":"array","items":{"type":"string"}},"ranges":{"type":"array","items":{"type":"string"}},"samples":{"type":"number"},"delayFrames":{"type":"number"},"nestingLevels":{"type":"number"},"captureId":{"type":"number"},"detail":{"type":"boolean"}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.nvperf", nvperfDesc, &NvPerfToolHandler, nullptr);
+
+		static constexpr const char* receiverTrialDesc =
+			R"({"description":"Bounded SE directional receiver DrawIndexed reach and optional GPU timing. Requires ReceiverTrial.enable and certified FramePipeline native indexed. GPU timing requires a validated DXBC fingerprint.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","status","stop"]},"frames":{"type":"integer","minimum":1,"maximum":240},"seconds":{"type":"integer","minimum":1,"maximum":90},"gpu":{"type":"boolean"},"fingerprint":{"type":"string","pattern":"^[0-9a-fA-F]{16}$"},"id":{"type":"integer","minimum":1}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.receivertrial", receiverTrialDesc, &ReceiverTrialToolHandler, nullptr);
 		NvPerf::SetCompletionCallback([](const NvPerf::CaptureResult& a_result) {
 			if (auto* host = DevBenchAPI::GetDevBenchInterface001()) {
 				const std::string payload = DumpForDevBench(json{ { "captureId", a_result.id }, { "success", a_result.success }, { "error", a_result.error } });
@@ -1421,7 +1431,7 @@ namespace DevBenchBridge
 			R"({"description":"SE 1.5.97 technique table lookup. Techniques.enable allows 90 second trials. TechniqueAuto.enable allows status only.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","status","stop"]},"mode":{"type":"string","enum":["stock","check","fast"]},"id":{"type":"integer","minimum":1}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.techniques", techniquesDesc, &TechniquesToolHandler, nullptr);
 		static constexpr const char* grassDesc =
-			R"({"description":"Temporary screen-space grass LOD trial. Also supports collision-set/status/cancel with the GrassCollisionEarlyOut startup marker and a finite lease.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["set","status","collision-set","collision-status","collision-cancel","shared-prepare","shared-set","shared-status","shared-cancel","order-set","order-status","order-cancel"]},"mode":{"type":"string","enum":["off","balanced","performance"]},"seconds":{"type":"integer","minimum":1,"maximum":120},"enabled":{"type":"boolean"},"proof":{"type":"boolean"},"id":{"type":"integer","minimum":1}},"required":["action"]}})";
+			R"({"description":"Temporary screen-space grass LOD trial. Also supports collision-set/status/cancel with the GrassCollisionEarlyOut startup marker and a finite lease. inline-set/status/cancel require GrassInlineCullInputs.enable and toggle the producer and vertex fetch together for the next cull.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["set","status","collision-set","collision-status","collision-cancel","shared-prepare","shared-set","shared-status","shared-cancel","order-set","order-status","order-cancel","inline-set","inline-status","inline-cancel"]},"mode":{"type":"string","enum":["off","balanced","performance"]},"seconds":{"type":"integer","minimum":1,"maximum":120},"enabled":{"type":"boolean"},"proof":{"type":"boolean"},"id":{"type":"integer","minimum":1}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.grass", grassDesc, &GrassToolHandler, nullptr);
 		static constexpr const char* lodDesc =
 			R"({"description":"Temporary LOD groups. 0 restore, 1 measure, 2 conservative early, 3 all early, 4 complete visible groups, 5 include reflection views, 6 observe complete segments, 7 batch complete segments, 8 index ranges of native BTO (v4 only). Restore before changing worlds.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","set"]},"mode":{"type":"integer","minimum":0,"maximum":8}},"required":["action"]}})";
