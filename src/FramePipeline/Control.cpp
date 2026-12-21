@@ -290,6 +290,7 @@ namespace FramePipeline::Detail
 				{ "detachedUtility", {
 					{ "enabled", s.detached.enabled }, { "allocationFailures", s.detached.allocationFailures },
 					{ "meshReuseEnabled", s.detached.meshReuseEnabled },
+					{ "rowLimit", s.detached.limits.rows }, { "byteLimit", s.detached.limits.bytes },
 					{ "reusedAssets", s.detached.reusedAssets }, { "reusedBytes", s.detached.reusedBytes },
 					{ "reusedVertices", s.detached.reusedVertices }, { "reusedIndices", s.detached.reusedIndices },
 					{ "acquiredJobs", s.detached.acquiredJobs }, { "acquiredScenes", s.detached.acquiredScenes },

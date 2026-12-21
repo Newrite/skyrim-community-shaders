@@ -20,8 +20,15 @@ RWTexture2D<float> DepthOutput : register(u3);
 
 #if defined(DLSS)
 #	define DILATE_TILE 12
+// Shader-only trial. Set to 1 in an isolated shader override, then restart.
+#	ifndef SKYLAB_DLSS_DILATION_TILE_REUSE
+#		define SKYLAB_DLSS_DILATION_TILE_REUSE 0
+#	endif
 groupshared float TileDepth[DILATE_TILE * DILATE_TILE];
 groupshared float2 TileMotion[DILATE_TILE * DILATE_TILE];
+#	if SKYLAB_DLSS_DILATION_TILE_REUSE
+groupshared float TileMotionLengthSq[DILATE_TILE * DILATE_TILE];
+#	endif
 #endif
 
 [numthreads(8, 8, 1)] void main(uint3 dispatchID : SV_DispatchThreadID, uint3 groupThreadID : SV_GroupThreadID, uint3 groupID : SV_GroupID, uint groupIndex : SV_GroupIndex) {
@@ -30,8 +37,21 @@ groupshared float2 TileMotion[DILATE_TILE * DILATE_TILE];
 	[unroll] for (uint t = groupIndex; t < DILATE_TILE * DILATE_TILE; t += 64)
 	{
 		int2 tilePos = tileOrigin + int2(t % DILATE_TILE, t / DILATE_TILE);
+#	if SKYLAB_DLSS_DILATION_TILE_REUSE
+		const bool valid = all(tilePos >= 0) && all(tilePos < int2(TrueSamplingDim));
+		float tileDepth = asfloat(0x7F800000u);  // Invalid neighbors can never be closer.
+		float2 tileMotion = 0.0;
+		if (valid) {
+			tileDepth = DepthMask[tilePos];
+			tileMotion = MotionVectorMask[tilePos];
+		}
+		TileDepth[t] = tileDepth;
+		TileMotion[t] = tileMotion;
+		TileMotionLengthSq[t] = dot(tileMotion, tileMotion);
+#	else
 		TileDepth[t] = DepthMask[tilePos];
 		TileMotion[t] = MotionVectorMask[tilePos];
+#	endif
 	}
 	GroupMemoryBarrierWithGroupSync();
 #endif
@@ -50,37 +70,53 @@ groupshared float2 TileMotion[DILATE_TILE * DILATE_TILE];
 
 	// Find longest motion vector in 5x5 neighborhood
 	float2 motionVector = TileMotion[centerIndex];
+#	if SKYLAB_DLSS_DILATION_TILE_REUSE
+	uint longestIndex = centerIndex;
+	float maxMotionLengthSq = TileMotionLengthSq[centerIndex];
+#	else
 	float2 longestMotionVector = motionVector;
 	float maxMotionLengthSq = dot(motionVector, motionVector);
+#	endif
 
 	[unroll] for (int y = -2; y <= 2; y++)
 	{
 		[unroll] for (int x = -2; x <= 2; x++)
 		{
+#	if !SKYLAB_DLSS_DILATION_TILE_REUSE
 			int2 samplePos = int2(dispatchID.xy) + int2(x, y);
 
 			// Bounds check
 			if (any(samplePos < 0) || any(samplePos >= int2(TrueSamplingDim)))
 				continue;
+#	endif
 
 			const uint neighborIndex = centerIndex + y * DILATE_TILE + x;
 			float neighborDepth = TileDepth[neighborIndex];
 
 			// Take neighbor if it's longer AND closer
 			if (neighborDepth < depth) {
+#	if SKYLAB_DLSS_DILATION_TILE_REUSE
+				float motionLengthSq = TileMotionLengthSq[neighborIndex];
+#	else
 				float2 neighborMotionVector = TileMotion[neighborIndex];
-
-				// Square motion vector for length
 				float motionLengthSq = dot(neighborMotionVector, neighborMotionVector);
+#	endif
 
 				if (motionLengthSq > maxMotionLengthSq) {
 					maxMotionLengthSq = motionLengthSq;
+#	if SKYLAB_DLSS_DILATION_TILE_REUSE
+					longestIndex = neighborIndex;
+#	else
 					longestMotionVector = neighborMotionVector;
+#	endif
 				}
 			}
 		}
 	}
 
+#	if SKYLAB_DLSS_DILATION_TILE_REUSE
+	const float2 longestMotionVector = longestIndex == centerIndex ? motionVector : TileMotion[longestIndex];
+#	endif
 	MotionVectorOutput[dispatchID.xy] = lerp(longestMotionVector, motionVector, nearFactor);
 #endif
 

@@ -88,11 +88,11 @@ namespace FramePipeline
 		std::array<RenderProxy, kMaxInstances> rows;
 		std::unique_ptr<DetachedUtility::Capture> detached;
 
-		[[nodiscard]] bool BeginDetached(bool reuseMeshes = false) noexcept
+		[[nodiscard]] bool BeginDetached(bool reuseMeshes = false, DetachedUtility::CaptureLimits captureLimits = {}) noexcept
 		{
 			if (!detached)
 				detached.reset(new (std::nothrow) DetachedUtility::Capture);
-			if (!detached)
+			if (!detached || !detached->Configure(captureLimits))
 				return false;
 			detached->cut = DiagnosticCut(stamp);
 			detached->reuseMeshes = reuseMeshes;
@@ -105,12 +105,8 @@ namespace FramePipeline
 			packetLimits = limits;
 			prepareImage = image;
 			count = dropped = 0;
-			if (detached) {
-				while (detached->count)
-					detached->rows[--detached->count].source.reset();
-				detached->cut = {};
-				detached->capped = detached->denied = 0;
-			}
+			if (detached)
+				detached->Reset();
 		}
 		[[nodiscard]] bool Append(const RenderProxy& proxy) noexcept
 		{

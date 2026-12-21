@@ -8,7 +8,9 @@
 #include "Features/ViewAtmosphere.h"
 
 #include <DDSTextureLoader.h>
+#include <array>
 #include <cmath>
+#include <cstring>
 #include <utility>
 
 #include "ShaderCache.h"
@@ -339,6 +341,153 @@ namespace
 	thread_local bool gbufferSplit{};
 	constexpr std::uintptr_t kFirstOpaqueReturn = 0x12CAD63;
 	constexpr std::uintptr_t kBlendedDecalsReturn = 0x12CAFEE;
+
+	enum class OpaqueCaller { Unknown, Native, Underwater, UnderwaterRejected };
+
+	template <class T>
+	bool ReadOpaqueWitness(std::uintptr_t address, T& value) noexcept
+	{
+		SIZE_T bytes{};
+		return address && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address),
+			&value, sizeof(value), &bytes) && bytes == sizeof(value);
+	}
+
+	std::uintptr_t FollowOpaqueRelative(std::uintptr_t address, std::size_t length, std::int32_t relative) noexcept
+	{
+		return static_cast<std::uintptr_t>(static_cast<std::intptr_t>(address + length) + relative);
+	}
+
+	bool OpaqueRedirectsTo(std::uintptr_t address, std::uintptr_t expected) noexcept
+	{
+		// Native rel32 calls may target one or two nearby dispatch islands.
+		for (unsigned hop = 0; hop < 3 && address; ++hop) {
+			if (address == expected)
+				return true;
+			std::array<std::uint8_t, 6> branch{};
+			if (!ReadOpaqueWitness(address, branch))
+				return false;
+			std::int32_t displacement{};
+			if (branch[0] == 0xE9) {
+				std::memcpy(&displacement, branch.data() + 1, sizeof(displacement));
+				address = FollowOpaqueRelative(address, 5, displacement);
+			} else if (branch[0] == 0xFF && branch[1] == 0x25) {
+				std::memcpy(&displacement, branch.data() + 2, sizeof(displacement));
+				if (!ReadOpaqueWitness(FollowOpaqueRelative(address, 6, displacement), address))
+					return false;
+			} else {
+				return false;
+			}
+		}
+		return address == expected;
+	}
+
+
+	enum class OpaqueEndCaller { Unknown, Native, CausticLight, Rejected };
+
+	OpaqueEndCaller VerifyOpaqueEndCaller(std::uintptr_t caller, std::uintptr_t expectedThunk) noexcept
+	{
+		const auto image = REL::Module::get().base();
+		const auto nativeReturn = image + kBlendedDecalsReturn;
+		const auto module = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(L"CausticLight.dll"));
+		const bool native = caller == nativeReturn;
+		if (!native && (!module || caller != module + 0x6038A))
+			return OpaqueEndCaller::Unknown;
+
+		const auto nativeCall = nativeReturn - 5;
+		std::array<std::uint8_t, 5> call{};
+		if (!ReadOpaqueWitness(nativeCall, call) || call[0] != 0xE8)
+			return OpaqueEndCaller::Rejected;
+		std::int32_t displacement{};
+		std::memcpy(&displacement, call.data() + 1, sizeof(displacement));
+		const auto nativeTarget = FollowOpaqueRelative(nativeCall, call.size(), displacement);
+		if (native)
+			return OpaqueRedirectsTo(nativeTarget, expectedThunk) ? OpaqueEndCaller::Native : OpaqueEndCaller::Rejected;
+
+		IMAGE_DOS_HEADER dos{};
+		IMAGE_NT_HEADERS64 nt{};
+		if (!ReadOpaqueWitness(module, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+		    dos.e_lfanew < 0 || dos.e_lfanew > 0x1000 ||
+		    !ReadOpaqueWitness(module + static_cast<std::uintptr_t>(dos.e_lfanew), nt) ||
+		    nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+		    nt.FileHeader.TimeDateStamp != 0x6ACE575C || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+		    nt.OptionalHeader.SizeOfImage != 0x11A000)
+			return OpaqueEndCaller::Rejected;
+
+		// The active provider calls the saved target, then tail-jumps to its own work.
+		// A matching return PC is insufficient if either live dispatch edge changed.
+		constexpr std::array<std::uint8_t, 19> forward{
+			0x48, 0x83, 0xEC, 0x28, 0xFF, 0x15, 0x6E, 0xFD, 0x0A, 0x00,
+			0x48, 0x83, 0xC4, 0x28, 0xE9, 0x2D, 0xAD, 0x00, 0x00
+		};
+		std::array<std::uint8_t, forward.size()> actual{};
+		std::uintptr_t saved{};
+		if (!ReadOpaqueWitness(module + 0x60380, actual) || actual != forward ||
+		    !ReadOpaqueWitness(module + 0x1100F8, saved) || !OpaqueRedirectsTo(saved, expectedThunk) ||
+		    !OpaqueRedirectsTo(nativeTarget, module + 0x60380))
+			return OpaqueEndCaller::Rejected;
+		return OpaqueEndCaller::CausticLight;
+	}
+
+	const char* OpaqueEndCallerName(OpaqueEndCaller caller) noexcept
+	{
+		switch (caller) {
+		case OpaqueEndCaller::Native: return "native";
+		case OpaqueEndCaller::CausticLight: return "caustic_light";
+		case OpaqueEndCaller::Rejected: return "unverified_route";
+		default: return "unknown";
+		}
+	}
+
+	OpaqueCaller VerifyOpaqueCaller(std::uintptr_t caller, std::uintptr_t expectedThunk) noexcept
+	{
+		const auto image = REL::Module::get().base();
+		static const bool addressLibrary = REL::ID(99938).address() == REL::Module::get().base() + 0x12CACD0;
+		if (!addressLibrary)
+			return OpaqueCaller::Unknown;
+		if (caller == image + kFirstOpaqueReturn)
+			return OpaqueCaller::Native;
+
+		const auto module = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(L"UnderwaterNG.dll"));
+		if (!module || caller != module + 0xDA115)
+			return OpaqueCaller::Unknown;
+		IMAGE_DOS_HEADER dos{};
+		IMAGE_NT_HEADERS64 nt{};
+		if (!ReadOpaqueWitness(module, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE ||
+		    dos.e_lfanew < 0 || dos.e_lfanew > 0x1000 ||
+		    !ReadOpaqueWitness(module + static_cast<std::uintptr_t>(dos.e_lfanew), nt) ||
+		    nt.Signature != IMAGE_NT_SIGNATURE || nt.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+		    nt.FileHeader.TimeDateStamp != 0x0ECA33A0 || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+		    nt.OptionalHeader.SizeOfImage != 0x225000)
+			return OpaqueCaller::UnderwaterRejected;
+
+		// UnderwaterNG 1.0.1.4 loads its saved prior target, forwards all five
+		// arguments, then calls RAX. The bytes are independent of ASLR.
+		constexpr std::array<std::uint8_t, 56> forward{
+			0x48, 0x8B, 0x05, 0xD4, 0x93, 0x13, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x2C,
+			0x8B, 0x8C, 0x24, 0x20, 0x01, 0x00, 0x00, 0x89, 0x4C, 0x24, 0x20,
+			0x44, 0x8B, 0x8C, 0x24, 0x18, 0x01, 0x00, 0x00, 0x44, 0x8B, 0x84, 0x24, 0x10,
+			0x01, 0x00, 0x00, 0x8B, 0x94, 0x24, 0x08, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x8C,
+			0x24, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD0
+		};
+		std::array<std::uint8_t, forward.size()> actual{};
+		std::uintptr_t saved{};
+		const auto nativeTarget = Util::VersionedRelocation::GetCallTarget(image + kFirstOpaqueReturn - 5);
+		if (!ReadOpaqueWitness(module + 0xDA0DD, actual) || actual != forward ||
+		    !ReadOpaqueWitness(module + 0x2134B8, saved) || !OpaqueRedirectsTo(saved, expectedThunk) ||
+		    !OpaqueRedirectsTo(nativeTarget, module + 0xD9EF0))
+			return OpaqueCaller::UnderwaterRejected;
+		return OpaqueCaller::Underwater;
+	}
+
+	const char* OpaqueCallerName(OpaqueCaller caller) noexcept
+	{
+		switch (caller) {
+		case OpaqueCaller::Native: return "native";
+		case OpaqueCaller::Underwater: return "underwater";
+		case OpaqueCaller::UnderwaterRejected: return "underwater_unverified";
+		default: return "unknown";
+		}
+	}
 
 	LabDepthPolicy::ViewStamp DepthStamp()
 	{
@@ -1006,11 +1155,21 @@ void Deferred::Hooks::Main_RenderWorld_Start::thunk(RE::BSBatchRenderer* This, u
 			labOpaque.emplace(globals::d3d::context);
 		if (!gbufferTiming && globals::deferred->deferredPass) {
 			gbufferTiming = FramePipeline::PassTiming::Begin("FramePipelineGPU::MainGBuffer");
-			splitEntry = gbufferTiming && FramePipeline::PassTiming::GBufferSplitRequested() &&
-				reinterpret_cast<std::uintptr_t>(_ReturnAddress()) == REL::Module::get().base() + kFirstOpaqueReturn;
-			if (splitEntry) {
-				gbufferSplit = true;
-				first = FramePipeline::PassTiming::Begin("FramePipelineGPU::GBufferFirstOpaqueBatch");
+			if (FramePipeline::PassTiming::Requested()) {
+				const bool requested = FramePipeline::PassTiming::GBufferSplitRequested();
+				const auto caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+				const auto provider = requested ? VerifyOpaqueCaller(caller,
+					reinterpret_cast<std::uintptr_t>(&Main_RenderWorld_Start::thunk)) : OpaqueCaller::Unknown;
+				const bool expectedRange = StartRange == 1 && EndRanges == 0x5C00002F && GeometryGroup == -1;
+				const bool admitted = requested && gbufferTiming && expectedRange &&
+					(provider == OpaqueCaller::Native || provider == OpaqueCaller::Underwater);
+				if (admitted)
+					first = FramePipeline::PassTiming::Begin("FramePipelineGPU::GBufferFirstOpaqueBatch");
+				gbufferSplit = splitEntry = static_cast<bool>(first);
+				static thread_local bool reported = false;
+				if (gbufferTiming && !std::exchange(reported, true))
+					logger::info("GBufferSplit entry requested={} caller={:#x} provider={} range={} admitted={} firstToken={}",
+						requested, caller, OpaqueCallerName(provider), expectedRange, admitted, splitEntry);
 			}
 		}
 	}
@@ -1024,10 +1183,27 @@ void Deferred::Hooks::Main_RenderWorld_Start::thunk(RE::BSBatchRenderer* This, u
 
 void Deferred::Hooks::Main_RenderWorld_BlendedDecals::thunk(RE::BSShaderAccumulator* This, uint32_t RenderFlags)
 {
-	const bool split = gbufferSplit && gbufferTiming &&
-		reinterpret_cast<std::uintptr_t>(_ReturnAddress()) == REL::Module::get().base() + kBlendedDecalsReturn;
-	if (split)
-		FramePipeline::PassTiming::End(std::exchange(gbufferTailTiming, {}));
+	bool split = false;
+	if (gbufferSplit) {
+		const auto caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+		const auto provider = VerifyOpaqueEndCaller(caller,
+			reinterpret_cast<std::uintptr_t>(&Main_RenderWorld_BlendedDecals::thunk));
+		const auto tail = std::exchange(gbufferTailTiming, {});
+		const bool paired = gbufferTiming && tail && gbufferTiming.epoch == tail.epoch && globals::state->inWorld;
+		split = paired && (provider == OpaqueEndCaller::Native || provider == OpaqueEndCaller::CausticLight);
+		if (split) {
+			FramePipeline::PassTiming::End(tail);
+		} else {
+			// An incomplete diagnostic is discarded by the profiler at collection.
+			gbufferSplit = false;
+		}
+		static thread_local bool reportedAccepted = false, reportedRejected = false;
+		auto& reported = split ? reportedAccepted : reportedRejected;
+		if (!std::exchange(reported, true))
+			logger::info("GBufferSplit end caller={:#x} provider={} native={} tailToken={} paired={} admitted={}",
+				caller, OpaqueEndCallerName(provider), provider == OpaqueEndCaller::Native,
+				static_cast<bool>(tail), paired, split);
+	}
 	labOpaque.reset();
 	auto deferred = globals::deferred;
 

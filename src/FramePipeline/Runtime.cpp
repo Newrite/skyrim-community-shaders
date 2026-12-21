@@ -78,6 +78,26 @@ namespace FramePipeline::Detail
 			return requested;
 		}
 
+		DetachedUtility::CaptureLimits DetachedCaptureLimits() noexcept
+		{
+			static const auto limits = []() noexcept -> DetachedUtility::CaptureLimits {
+				try {
+					constexpr auto wide =
+						"Data/SKSE/Plugins/CommunityShaders/FramePipelineDetachedUtility1536.observe";
+					constexpr auto medium =
+						"Data/SKSE/Plugins/CommunityShaders/FramePipelineDetachedUtility512.observe";
+					std::error_code error;
+					if (std::filesystem::is_regular_file(wide, error))
+						return DetachedUtility::WideCapture;
+					if (std::filesystem::is_regular_file(medium, error))
+						return DetachedUtility::MediumCapture;
+				} catch (...) {
+				}
+				return {};
+			}();
+			return limits;
+		}
+
 		bool BindingReuseRequested() noexcept
 		{
 			static const bool requested = []() noexcept {
@@ -177,6 +197,8 @@ namespace FramePipeline::Detail
 		output.detached.enabled = options.mode == Mode::Prepare && options.path == Path::Tagged &&
 			DetachedUtilityRequested();
 		output.detached.meshReuseEnabled = output.detached.enabled && DetachedMeshReuseRequested();
+		if (output.detached.meshReuseEnabled)
+			output.detached.limits = DetachedCaptureLimits();
 		output.pageCpu.enabled = options.CanDispatch() && WorkerImageRequested();
 		output.bindingReuse.enabled = options.UsesGpu() && BindingReuseRequested();
 		output.reason = "starting";
@@ -384,7 +406,7 @@ namespace FramePipeline::Detail
 			if (writer) {
 				auto& input = writer.InputData();
 				input.Begin(scene, Settings().packet ? kPrivatePacket : PacketLimits{}, output.pageCpu.enabled);
-				if (output.detached.enabled && !input.BeginDetached(output.detached.meshReuseEnabled))
+				if (output.detached.enabled && !input.BeginDetached(output.detached.meshReuseEnabled, output.detached.limits))
 					++output.detached.allocationFailures;
 			} else {
 				++output.totals.busy;

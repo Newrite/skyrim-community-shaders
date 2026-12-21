@@ -26,21 +26,22 @@ namespace FramePipeline::DetachedUtility
 
 		[[nodiscard]] FrozenMesh::Pin Find(DetachedScene::Asset key) const noexcept
 		{
-			for (std::size_t i = 0; i < count_; ++i)
-				if (rows_[i]->payload->Key() == key)
-					return rows_[i];
-			return {};
+			const auto i = std::lower_bound(rows_.begin(), rows_.end(), key,
+				[](const auto& mesh, DetachedScene::Asset value) { return mesh->payload->Key() < value; });
+			return i != rows_.end() && (*i)->payload->Key() == key ? *i : FrozenMesh::Pin{};
 		}
 
-		void Add(FrozenMesh::Pin mesh) noexcept
+		void Reserve(std::size_t rows) { rows_.reserve(rows); }
+		void Add(FrozenMesh::Pin mesh) { rows_.push_back(std::move(mesh)); }
+		void Seal() noexcept
 		{
-			if (mesh && count_ < rows_.size())
-				rows_[count_++] = std::move(mesh);
+			std::sort(rows_.begin(), rows_.end(), [](const auto& a, const auto& b) {
+				return a->payload->Key() < b->payload->Key();
+			});
 		}
 
 	private:
-		std::array<FrozenMesh::Pin, MaxRows> rows_{};
-		std::size_t count_{};
+		std::vector<FrozenMesh::Pin> rows_;
 	};
 
 	// Only the existing single CPU publication worker owns this table.
@@ -56,14 +57,13 @@ namespace FramePipeline::DetachedUtility
 		class Sample
 		{
 			friend class MeshReuse;
-			std::array<Entry, MaxRows> rows_{};
-			std::size_t count_{};
+			std::vector<Entry> rows_;
 
 		public:
-			void Keep(const SourcePin& source, FrozenMesh::Pin mesh) noexcept
+			void Reserve(std::size_t rows) { rows_.reserve(rows); }
+			void Keep(const SourcePin& source, FrozenMesh::Pin mesh)
 			{
-				if (mesh && count_ < rows_.size())
-					rows_[count_++] = { source, std::move(mesh) };
+				rows_.push_back({ source, std::move(mesh) });
 			}
 		};
 
@@ -73,22 +73,20 @@ namespace FramePipeline::DetachedUtility
 			if (!cut || !previous_ || cut.world != previous_.world || cut.producerSerial != previous_.producerSerial ||
 			    cut.contentFrame <= previous_.contentFrame || cut.contentFrame - previous_.contentFrame != 1)
 				return {};
-			for (std::size_t i = 0; i < sample_.count_; ++i) {
-				const auto& row = sample_.rows_[i];
-				const auto& mesh = *row.mesh;
-				if (mesh.payload->Key() != key)
-					continue;
-				if (row.owner.owner_before(source) || source.owner_before(row.owner) || row.owner.lock().get() != source.get())
-					return {};
-				if (mesh.layout != source->mesh || mesh.compactPositions != source->compactPositions)
-					return {};
-				return row.mesh;
-			}
-			return {};
+			const auto row = std::lower_bound(sample_.rows_.begin(), sample_.rows_.end(), key,
+				[](const Entry& entry, DetachedScene::Asset value) { return entry.mesh->payload->Key() < value; });
+			if (row == sample_.rows_.end() || row->mesh->payload->Key() != key || row->owner.owner_before(source) ||
+			    source.owner_before(row->owner) || row->owner.lock().get() != source.get() ||
+			    row->mesh->layout != source->mesh || row->mesh->compactPositions != source->compactPositions)
+				return {};
+			return row->mesh;
 		}
 
 		void Publish(DetachedScene::Cut cut, Sample&& sample) noexcept
 		{
+			std::sort(sample.rows_.begin(), sample.rows_.end(), [](const Entry& a, const Entry& b) {
+				return a.mesh->payload->Key() < b.mesh->payload->Key();
+			});
 			previous_ = cut;
 			sample_ = std::move(sample);
 		}

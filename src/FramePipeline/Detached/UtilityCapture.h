@@ -3,6 +3,7 @@
 #include "MeshReuse.h"
 
 #include <atomic>
+#include <map>
 
 namespace FramePipeline::DetachedUtility
 {
@@ -15,17 +16,59 @@ namespace FramePipeline::DetachedUtility
 		std::uint32_t ordinal;
 	};
 
+	struct CaptureLimits
+	{
+		std::size_t rows{ MaxRows }, bytes{ MaxBytes };
+		friend bool operator==(const CaptureLimits&, const CaptureLimits&) = default;
+	};
+	inline constexpr CaptureLimits MediumCapture{ 512, 4u << 20 };
+	inline constexpr CaptureLimits WideCapture{ 1536, 10u << 20 };
+	static_assert(WideCapture.rows <= DetachedScene::Builder::MaxRows &&
+	              WideCapture.bytes <= DetachedScene::Builder::MaxPinnedAssetBytes);
+
 	struct Capture
 	{
 		DetachedScene::Cut cut;
 		bool reuseMeshes{};
 		std::array<Row, MaxRows> rows{};
 		std::size_t count{}, capped{}, denied{};
+		CaptureLimits limits{};
+		std::vector<Row> wide{};
+
+		[[nodiscard]] bool Configure(CaptureLimits requested) noexcept
+		{
+			if (count || (requested != CaptureLimits{} && requested != MediumCapture && requested != WideCapture))
+				return false;
+			try {
+				if (requested.rows > rows.size())
+					wide.reserve(requested.rows);
+			} catch (...) {
+				return false;
+			}
+			limits = requested;
+			return true;
+		}
+
+		void Reset() noexcept
+		{
+			if (limits.rows > rows.size())
+				wide.clear();
+			else
+				while (count)
+					rows[--count].source.reset();
+			count = capped = denied = 0;
+			cut = {};
+		}
+
+		[[nodiscard]] const Row& At(std::size_t index) const noexcept
+		{
+			return limits.rows > rows.size() ? wide[index] : rows[index];
+		}
 
 		template <class Proxy>
 		void Add(const SourcePin& source, const Proxy& proxy) noexcept
 		{
-			if (count == rows.size()) {
+			if (count >= limits.rows) {
 				++capped;
 				return;
 			}
@@ -34,7 +77,8 @@ namespace FramePipeline::DetachedUtility
 				++denied;
 				return;
 			}
-			auto& row = rows[count++];
+			auto& row = limits.rows > rows.size() ? wide.emplace_back() : rows[count];
+			++count;
 			row.source = source;
 			row.actual = proxy.slice.bound;
 			row.actual.first = 0;
@@ -62,7 +106,6 @@ namespace FramePipeline::DetachedUtility
 	{
 		struct Asset
 		{
-			Sources::SourceId id;
 			DetachedScene::Payload::Pin bytes;
 			Residency::Bound bound{};
 			FrozenMesh::Pin frozen;
@@ -76,23 +119,23 @@ namespace FramePipeline::DetachedUtility
 		try {
 			MeshReuse::Sample next;
 			std::shared_ptr<MeshCatalog> catalog;
-			if (reuse)
+			if (reuse) {
 				catalog = std::make_shared<MeshCatalog>();
+				catalog->Reserve(capture.count);
+				next.Reserve(capture.count);
+			}
 			std::size_t chargedBytes{};
-			DetachedScene::Builder builder(capture.cut, MaxBytes);
-			std::array<Asset, MaxRows> assets{};
-			std::size_t distinct{};
+			DetachedScene::Builder builder(capture.cut, capture.limits.bytes);
+			std::map<DetachedScene::Asset, Asset> assets;
 			for (std::size_t i = 0; i < capture.count; ++i) {
 				if (stop.load(std::memory_order_relaxed))
 					return {};
-				const auto& row = capture.rows[i];
+				const auto& row = capture.At(i);
 				const auto& source = *row.source;
-				auto end = assets.begin() + distinct;
-				auto asset = std::find_if(assets.begin(), end, [&](const Asset& a) { return a.id == source.id; });
 				const DetachedScene::Asset key{ source.id.serial, source.id.deviceEpoch };
-				if (asset == end) {
-					++distinct;
-					asset->id = source.id;
+				const auto [position, inserted] = assets.try_emplace(key);
+				auto* asset = &position->second;
+				if (inserted) {
 					if (reuse)
 						asset->source = row.source;
 					const auto native = Residency::SourcePayload::From(source);
@@ -101,7 +144,7 @@ namespace FramePipeline::DetachedUtility
 						continue;
 					}
 					const auto size = native.vertices.size() + native.indices.size();
-					if (size > MaxBytes - chargedBytes) {
+					if (size > capture.limits.bytes - chargedBytes) {
 						++result.budgetRejected;
 						continue;
 					}
@@ -171,10 +214,12 @@ namespace FramePipeline::DetachedUtility
 			if (result.matches)
 				result.scene = builder.Seal(capture.cut, true, false);
 			if (reuse && !stop.load(std::memory_order_relaxed)) {
-				if (result.scene && result.scene->NamedRows())
+				if (result.scene && result.scene->NamedRows()) {
+					catalog->Seal();
 					result.meshes = std::move(catalog);
-				else
+				} else {
 					next = {};
+				}
 				reuse->Publish(capture.cut, std::move(next));
 			}
 		} catch (...) {
@@ -186,6 +231,7 @@ namespace FramePipeline::DetachedUtility
 	struct Report
 	{
 		bool enabled{}, meshReuseEnabled{};
+		CaptureLimits limits{};
 		std::uint64_t reusedAssets{}, reusedBytes{}, reusedVertices{}, reusedIndices{};
 		std::uint64_t allocationFailures{}, acquiredJobs{}, acquiredScenes{}, lastFrame{}, rows{};
 		std::uint64_t sampled{}, capped{}, denied{}, assets{}, bytes{}, copiedBytes{}, vertices{}, indices{}, matches{}, mismatches{},
