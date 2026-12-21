@@ -1,5 +1,6 @@
 #include "Runtime.h"
 #include "DrawSurvey.h"
+#include "Parity/ProjectedCrop.h"
 
 namespace FramePipeline::Detail
 {
@@ -29,7 +30,7 @@ namespace FramePipeline::Detail
 		}
 	}
 
-	bool Authority::Current() const noexcept
+	bool Authority::Current(Capability capability) const noexcept
 	{
 		const auto& gpu = *trial.resources;
 		return trial.Active() && trial.capturing && trial.busy && trial.ticket &&
@@ -37,7 +38,8 @@ namespace FramePipeline::Detail
 		       gpu.device.Get() == globals::d3d::device && UtilityWorldCapture::Current(record) &&
 		       binding.shaderEpoch == UtilityIdentity::Generation() && UtilityIdentity::Matches(binding.vs.Get()) &&
 		       camera == UtilityFrame::Epoch() && UtilityFrame::Matches(record.context, binding.frame.Get()) &&
-		       guard.AtlasReady(original, trial.Settings().path != Path::Tagged) &&
+		       (capability == Capability::Replay ? guard.ReplayReady(original) :
+		                                           guard.AtlasReady(original, trial.Settings().path != Path::Tagged)) &&
 		       Sources::ValidateDraw(source, witness, guard);
 	}
 
@@ -131,17 +133,25 @@ namespace FramePipeline::Detail
 		++totals.scanned;
 		const Measure measure(totals.cpuCaptureTicks);
 		const Invocation call(busy);
-		const auto source = Sources::Acquire(p.rendererData);
+		bool filtered{};
+		const auto source = Sources::Acquire(p.rendererData, &filtered);
 		if (!source) {
+			totals.filteredSource += filtered;
 			++totals.missingSource;
+			return false;
+		}
+
+		// Pilot cannot add proofs. An unseen source cannot possibly match the
+		// full physical binding and resident slice required at submission.
+		if (Settings().mode == Mode::Pilot && Settings().prefilter && !HasSourceProof(source->id)) {
+			++totals.unprovedSource;
 			return false;
 		}
 
 		auto& gpu = *resources;
 		const auto queryCamera = UtilityFrame::Epoch();
-		Guard guard(gpu.context.Get());
-		if (!guard.Safe() || !guard.AtlasReady(original, Settings().path != Path::Tagged) ||
-		    !UtilityWorldCapture::Current(p)) {
+		Guard guard(gpu.context.Get(), original, Settings().path != Path::Tagged);
+		if (!guard.Safe() || !UtilityWorldCapture::Current(p)) {
 			++totals.authority;
 			return false;
 		}
@@ -198,7 +208,9 @@ namespace FramePipeline::Detail
 			p.absolute, p.origin, depthEpoch, 0, ordinal, true };
 		auto proxy = originalProxy;
 		Word actualOwner{};
-		proxy.bucket = Owners::Confirm(proxy, p, Settings().packet ? &actualOwner : nullptr);
+		// A zero bucket is an explicit fence, so this path cannot merge owners.
+		if (Settings().UsesPreview())
+			proxy.bucket = Owners::Confirm(proxy, p, Settings().packet ? &actualOwner : nullptr);
 		if (writer && writer.InputData().Append(proxy))
 			++totals.appended;
 		if (!reader)
@@ -241,6 +253,11 @@ namespace FramePipeline::Detail
 			return false;
 		}
 
+		if (!attempted && ordinal < Settings().hizMinOrdinal) {
+			++totals.hizDeferredOwners;
+			return false;
+		}
+
 		proof.index = index;
 		if (!prepared && !attempted && !proof.Prepare(proxy)) {
 			if (proof.preparationRepaired)
@@ -276,25 +293,39 @@ namespace FramePipeline::Detail
 		ComPtr<ID3D11Resource> depthResource;
 		ComPtr<ID3D11Texture2D> texture;
 		binding.depth->GetResource(depthResource.GetAddressOf());
-		if (!depthResource || FAILED(depthResource.As(&texture)))
+		auto& totals = trial.output.totals;
+		if (!depthResource || FAILED(depthResource.As(&texture))) {
+			++totals.visibilityResource;
 			return true;
+		}
 		D3D11_TEXTURE2D_DESC desc{};
 		texture->GetDesc(&desc);
-		UINT count = 1;
-		D3D11_VIEWPORT viewport{};
-		c->RSGetViewports(&count, &viewport);
-		if (count != 1 || desc.SampleDesc.Count != 1)
+		UINT count = 2;
+		D3D11_VIEWPORT viewports[2]{};
+		c->RSGetViewports(&count, viewports);
+		if (count != 1 || desc.SampleDesc.Count != 1) {
+			totals.visibilityViewport += count != 1;
+			totals.visibilitySamples += desc.SampleDesc.Count != 1;
 			return true;
+		}
+		const auto& viewport = viewports[0];
 		stamp.target = { desc.Width, desc.Height };
 		stamp.viewport = { viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height,
 			viewport.MinDepth, viewport.MaxDepth };
 		ComPtr<ID3D11RasterizerState> raster;
 		c->RSGetState(raster.GetAddressOf());
+		bool unbiased = true;
 		if (raster) {
 			D3D11_RASTERIZER_DESC d{};
 			raster->GetDesc(&d);
-			if (!d.DepthClipEnable || d.DepthBias || d.DepthBiasClamp != 0.0f || d.SlopeScaledDepthBias != 0.0f)
-				return true;
+			totals.depthClipOff += !d.DepthClipEnable;
+			totals.depthBias += d.DepthBias != 0;
+			totals.slopeBias += d.SlopeScaledDepthBias != 0.0f;
+			totals.biasClamp += d.DepthBiasClamp != 0.0f;
+			// Depth bias follows XY clipping. The shader requires every corner
+			// strictly inside 0 < Z < W, even when Z clipping is disabled.
+			// A nonzero clamp cannot change a bias of zero.
+			unbiased = !d.DepthBias && d.SlopeScaledDepthBias == 0.0f;
 		}
 		// The guarded caller just proved PS-null D24, LESS/LE, one viewport, no stencil,
 		// no predication, exact native layout, no SO or writable auxiliary outputs.
@@ -308,9 +339,12 @@ namespace FramePipeline::Detail
 
 		// This snapshot is for the current owner's prepare-only experiment. No proof
 		// extends it across other engine commands or into private cleared crops.
-		auto& totals = trial.output.totals;
 		if (options.mode != Mode::Prepare || !draw.firstOrdinal)
 			return false;
+		if (!unbiased) {
+			++totals.unsupportedDepthBias;
+			return true;
+		}
 		if (!gpu.pyramidExtent.width) {
 			const auto& kernels = gpu.pool.Programs();
 			if (!gpu.pyramid.Initialize(c, { kernels.base.Get(), kernels.reduce.Get(), kernels.pair.Get() })) {
@@ -334,6 +368,9 @@ namespace FramePipeline::Detail
 				return proof.Current() && key.frame == proof.trial.scene.frame && key.depthEpoch == proof.record.depthEpoch &&
 				       key.projectionGeneration == proof.camera && key.depthTarget == proof.binding.depth.Get();
 			}, this } });
+		trial.output.pyramidReason = static_cast<Word>(built.status);
+		totals.pyramidCopies += built.copied;
+		totals.pyramidDispatches += built.dispatches;
 		if (built.status == Visibility::BuildStatus::RestoreFailed) {
 			++totals.restoreFailures;
 			trial.Abort("pyramidRestore");
@@ -472,8 +509,10 @@ namespace FramePipeline::Detail
 	{
 		auto& gpu = *trial.resources;
 		if (!trial.prepared || !trial.reader || !trial.pageIndependent || camera != trial.selectedCamera ||
-		    index == kMissing || !trial.ticket || !Current())
+		    index == kMissing || !trial.ticket)
 			return { CommandStatus::Unready };
+		// Until the page's full pre-Begin proof, only inspect the held
+		// plan and CPU-side atlas metadata under this owner scope.
 		const auto& plan = trial.reader.OutputData();
 		if (index >= plan.size.instances || !trial.upload->bounds[index].count ||
 		    !gpu.atlas.Validate(plan.rows[index].slice) || trial.upload->worlds[index] != record.words)
@@ -527,7 +566,11 @@ namespace FramePipeline::Detail
 			trial.serial, trial.depthEpoch, binding.vs.Get(), binding.depth.Get(), original, Recheck, this
 		};
 		const Invocation scratch(trial.privateState);
-		const bool queued = trial.oracle.TryCompare(c, binding.count, lease, { PrivateCommand, this, true });
+		Parity::ProjectionWords view{};
+		const bool focus = !binding.cameraFirst && UtilityFrame::ReadProjection(c, binding.frame.Get(), camera, view);
+		const Parity::CropProjection crop{ *source, record.words, view };
+		const bool queued = trial.oracle.TryCompare(c, binding.count, lease,
+			{ PrivateCommand, this, true, focus ? &crop : nullptr });
 		report.parity = trial.oracle.Status();
 		const auto reason = report.parity.reason;
 		if (reason == Parity::Reason::RestoreMismatch || totals.restoreFailures ||
@@ -549,6 +592,10 @@ namespace FramePipeline::Detail
 			return false;
 		}
 		++totals.privatePairs;
+		if (report.parity.region.focused)
+			++totals.projectedCrops;
+		else
+			++totals.fallbackCrops;
 		trial.pendingParity = trial.submitted = true;
 		trial.pending = { binding, current.slice };
 		trial.paritySeek = trial.eligibleIndex;
@@ -567,8 +614,8 @@ namespace FramePipeline::Detail
 			++report.totals.proofMiss;
 			return false;
 		}
-		// Process already checked the live authority. Draw rechecks after
-		// the timing read, before any graphics command or binding inspection.
+		// Process already checked the live authority. The selected page
+		// rechecks before its first graphics command or binding inspection.
 		const Measure measure(report.totals.cpuSubmitTicks);
 		CommandResult result;
 		{

@@ -30,6 +30,9 @@ namespace FramePipeline::Owners
 		Word iaOnlyDirty{}, iaOnlyEdges{};
 		Word sameWorldBufferEdges{}, consecutiveWorldWrites{}, sameWorldAdjacentTrackedWrites{};
 		Word layoutAliasEdges{}, materialBufferPresent{}, materialBufferAbsent{};
+		Word sourceMeshMismatch{}, sourcePositionMissing{}, sourceStrideUnsupported{}, sourceCountsUnsupported{}, sourceMeshOversize{};
+		Word sourceQualifiedMissing{}, sourceMissingWithin6144{}, sourceMissingWithin12288{};
+		Word sourceMissingDistinct{}, sourceMissingDistinctClipped{};
 	};
 
 	struct PreviewReport

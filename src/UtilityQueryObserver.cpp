@@ -1167,7 +1167,14 @@ namespace UtilityQueryObserver
 		return ScopeCurrent(context, false);
 	}
 
-	DrawGuard::DrawGuard(ID3D11DeviceContext1* context) noexcept : context_(context)
+	DrawGuard::DrawGuard(ID3D11DeviceContext1* context) noexcept :
+		DrawGuard(context, nullptr, Capability::Utility) {}
+
+	DrawGuard::DrawGuard(ID3D11DeviceContext1* context, IndexedCall expected, bool ownerInput) noexcept :
+		DrawGuard(context, expected, ownerInput ? Capability::OwnerInput : Capability::Atlas) {}
+
+	DrawGuard::DrawGuard(ID3D11DeviceContext1* context, IndexedCall expected, Capability capability) noexcept :
+		context_(context)
 	{
 		if (!Requested() || !context)
 			return;
@@ -1190,14 +1197,20 @@ namespace UtilityQueryObserver
 			return;
 		}
 		nativeLock_->Enter();
-		const bool protectedContext = nativeLock_->GetMultithreadProtected();
+		const bool protectedContext = (capability == Capability::Utility || LockIntact(nativeLock_.Get())) &&
+		                              nativeLock_->GetMultithreadProtected();
 		{
 			const std::scoped_lock lock(metadata);
 			if (!protectedContext)
 				policy.Reject(Denial::Protection);
 			else if (ScopeCurrent(context, true) && policy.Admit()) {
 				original_ = reinterpret_cast<IndexedCall>(endpoints.originals[kIndexed]);
-				admitted_ = insideDraw = true;
+				// No render or external callback follows the final base check.
+				// Check the initial caller's capability in this same scope.
+				if (capability != Capability::Utility && (!expected || expected != original_))
+					policy.Reject(Denial::IndexedEndpoint);
+				else if (CapabilityIntact(capability))
+					admitted_ = insideDraw = true;
 			}
 		}
 		if (!admitted_) {
@@ -1222,8 +1235,11 @@ namespace UtilityQueryObserver
 			return false;
 		}
 		const std::scoped_lock lock(metadata);
-		if (!ScopeCurrent(context_, true))
-			return false;
+		return ScopeCurrent(context_, true) && CapabilityIntact(capability);
+	}
+
+	bool DrawGuard::CapabilityIntact(Capability capability) noexcept
+	{
 		if (capability == Capability::Utility)
 			return true;
 		return AtlasIntact() && (capability == Capability::Atlas ||

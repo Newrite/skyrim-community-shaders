@@ -1,5 +1,6 @@
 #include "UtilityOracle.h"
 #include "FramePipeline/Parity/Command.h"
+#include "FramePipeline/Parity/ProjectedCrop.h"
 
 #include <array>
 
@@ -122,6 +123,8 @@ namespace utility_oracle
 			ComPtr<ID3D11DepthStencilView> depth;
 			D3D11_VIEWPORT viewport{};
 			D3D11_TEXTURE2D_DESC target{};
+			D3D11_CULL_MODE cull{ D3D11_CULL_BACK };
+			bool ccwFront{};
 		};
 
 		Reason ReadLive(ID3D11DeviceContext* ctx, ID3D11VertexShader* expectedVS,
@@ -236,6 +239,8 @@ namespace utility_oracle
 			if (raster) {
 				D3D11_RASTERIZER_DESC desc{};
 				raster->GetDesc(&desc);
+				live.cull = desc.CullMode;
+				live.ccwFront = desc.FrontCounterClockwise;
 				if (desc.FillMode != D3D11_FILL_SOLID || desc.ScissorEnable)
 					return Reason::RasterState;
 				ComPtr<ID3D11RasterizerState1> raster1;
@@ -457,6 +462,22 @@ namespace utility_oracle
 		if (!MakeRegion(ToViewport(live.viewport), live.target.Width, live.target.Height,
 			report.ticket.side, report.ticket.cursor, report.region))
 			return Deny(Reason::Crop);
+		if ((single && single->crop) || (packet && packet->crop)) {
+			using FramePipeline::Parity::CullFace;
+			const auto cull = live.cull == D3D11_CULL_FRONT ? CullFace::Front :
+			                  live.cull == D3D11_CULL_BACK ? CullFace::Back : CullFace::None;
+			ScreenPoint aim;
+			Region region;
+			const auto viewport = ToViewport(live.viewport);
+			const auto width = live.target.Width, height = live.target.Height;
+			const bool focused = single ?
+				FramePipeline::Parity::ChooseCrop(*single->crop, viewport, width, height, cull, live.ccwFront, aim) :
+				(packet->crop->owners.size() == packet->ownerCount &&
+				 FramePipeline::Parity::ChooseCrop(*packet->crop, viewport, width, height, cull, live.ccwFront, aim));
+			if (focused &&
+			    MakeRegion(viewport, live.target.Width, live.target.Height, report.ticket.side, report.ticket.cursor, region, &aim))
+				report.region = region;
+		}
 		Snapshot<ID3D11DeviceContext1> saved;
 		if (!saved.CaptureGraphics(*ctx) || saved.vs.Get() != live.vs.Get() || !saved.layout ||
 			!saved.indices || saved.vsInputs.slots[2])

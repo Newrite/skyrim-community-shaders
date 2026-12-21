@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 
 struct ID3D11Buffer;
@@ -25,6 +26,8 @@ namespace UtilityFrame
 	[[nodiscard]] bool SealWriterIdentities() noexcept;
 	[[nodiscard]] bool Matches(ID3D11DeviceContext* context, ID3D11Buffer* buffer) noexcept;
 	[[nodiscard]] std::uint64_t Epoch() noexcept;
+	[[nodiscard]] bool ReadProjection(ID3D11DeviceContext*, ID3D11Buffer*, std::uint64_t epoch,
+		std::array<std::uint32_t, 16>& out) noexcept;
 	bool Stable(ID3D11DeviceContext* context) noexcept;
 	enum RouteFlag : std::uint32_t
 	{

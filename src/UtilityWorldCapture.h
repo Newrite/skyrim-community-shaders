@@ -14,6 +14,7 @@
 #include <intrin.h>
 #include <optional>
 #include <sstream>
+#include <string_view>
 #include <utility>
 
 namespace UtilityWorldCapture
@@ -33,6 +34,9 @@ namespace UtilityWorldCapture
 	inline constexpr std::uintptr_t kVSGeometryPool = 0x3027B20;
 	inline constexpr unsigned kVSGeometryBuckets = 27;
 
+	template <std::size_t N>
+	inline bool At(std::uintptr_t rva, const std::array<unsigned char, N>& bytes) noexcept;
+
 	struct Pending
 	{
 		std::array<std::uint32_t, 16> words{};
@@ -43,6 +47,7 @@ namespace UtilityWorldCapture
 		const RE::BSGraphics::VertexShader* nativeVS{};
 		ID3D11VertexShader* gpuVS{};
 		ID3D11Buffer* worldBuffer{};
+		ResourceLedger::Borrow worldWriter;
 		ID3D11Buffer* vertexBuffer{};
 		ID3D11Buffer* indexBuffer{};
 		ID3D11DepthStencilView* expectedMainDSV{};
@@ -299,8 +304,7 @@ namespace UtilityWorldCapture
 
 	inline bool WriteCurrent(const Pending& p, std::uint64_t writeEpoch) noexcept
 	{
-		const auto* state = writers.Find(Key(p.worldBuffer));
-		return state && state->Current(writeEpoch);
+		return p.worldWriter.Current(Key(p.worldBuffer), writeEpoch);
 	}
 
 	inline bool RawTechniqueMatches(const Pending& p) noexcept
@@ -453,7 +457,7 @@ namespace UtilityWorldCapture
 				Note(Reach::Event::ShaderWitness);
 			} else if (!HooksMatch(p.context)) {
 				Note(Reach::Event::WriterHooks);
-			} else if (!writers.Find(Key(p.worldBuffer), true)) {
+			} else if (!(p.worldWriter = writers.FindBorrow(Key(p.worldBuffer), true))) {
 				if (reach.nesting)
 					Note(writers.Revoked() ? Reach::Event::WriterRevoked : Reach::Event::WriterEnroll);
 			} else {
@@ -500,7 +504,7 @@ namespace UtilityWorldCapture
 		if (!target || !RawTechniqueMatches(p) || ctx != p.context || !PC(caller, kMap) || subresource ||
 			map != D3D11_MAP_WRITE_DISCARD || flags || result != S_OK || !descriptor || !stack ||
 			reinterpret_cast<std::uintptr_t>(descriptor) != stack + 0x40 ||
-			!write.after || write.epoch != writers.Find(Key(p.worldBuffer)) ||
+			!write.after || !p.worldWriter.Contains(write.epoch) ||
 			!WriteCurrent(p, write.after)) {
 			Note(Reach::Event::MapProof);
 			Expire();
@@ -528,7 +532,7 @@ namespace UtilityWorldCapture
 			return;
 		if (resource != static_cast<ID3D11Resource*>(p.worldBuffer) || !RawTechniqueMatches(p) || ctx != p.context ||
 			subresource || !PC(caller, kUnmap) || returnSlot != thread.mapReturnSlot ||
-			!write.after || write.before != thread.mapEpoch || write.epoch != writers.Find(Key(p.worldBuffer)) ||
+			!write.after || write.before != thread.mapEpoch || !p.worldWriter.Contains(write.epoch) ||
 			!WriteCurrent(p, write.after) || !thread.sequence.Advance(Step::Copied, Step::Unmapped)) {
 			Note(Reach::Event::UnmapProof);
 			Expire();
@@ -573,6 +577,8 @@ namespace UtilityWorldCapture
 		}
 	}
 
+	#include "UtilityTransposeProvider.inl"
+
 	inline void* TransposeThunk(void* output, const void* source)
 	{
 		const REL::Relocation<void* (*)(void*, const void*)> original{ image + 0x134C1DC };
@@ -583,7 +589,8 @@ namespace UtilityWorldCapture
 			!source || source == output || source != AffineStackAt(_AddressOfReturnAddress()) ||
 			source != thread.affineStack || !IsWorldDestination(thread.mapped, reinterpret_cast<std::uintptr_t>(output)) ||
 			!DisjointStackSource(reinterpret_cast<std::uintptr_t>(source), thread.mapped, thread.pending.worldBytes) ||
-			!WriteCurrent(thread.pending, thread.mapEpoch) || thread.sequence.step != Step::Affine) {
+			!WriteCurrent(thread.pending, thread.mapEpoch) || thread.sequence.step != Step::Affine ||
+			!TransposeProviderIntact()) {
 			Note(Reach::Event::TransposeProof);
 			Expire();
 			return original(output, source);
@@ -591,10 +598,10 @@ namespace UtilityWorldCapture
 		const auto mapping = thread.mapEpoch;
 		std::array<std::uint32_t, 16> local{};
 		std::memcpy(local.data(), source, sizeof(local));
-		void* result = original(output, source);
+		void* result = reinterpret_cast<void* (*)(void*, const void*)>(verifiedTranspose)(output, source);
 		// The native SIMD transpose stores all four rows but leaves RAX unspecified.
 		if (!mapping || mapping != thread.mapEpoch || !WriteCurrent(thread.pending, mapping) ||
-			!thread.sequence.Advance(Step::Affine, Step::Copied)) {
+			!TransposeProviderIntact() || !thread.sequence.Advance(Step::Affine, Step::Copied)) {
 			Note(Reach::Event::TransposeProof);
 			Expire();
 			return result;
@@ -660,6 +667,10 @@ namespace UtilityWorldCapture
 			!At(kUnmap - 3, std::array<unsigned char, 3>{ 0xFF, 0x50, 0x78 }) ||
 			!At(kDraw - 3, std::array<unsigned char, 3>{ 0xFF, 0x50, 0x60 })) {
 			logger::warn("[UtilityWorldCapture] unexpected native call instructions");
+			return false;
+		}
+		if (!CaptureTransposeProvider()) {
+			logger::warn("[UtilityWorldCapture] could not certify the local native transpose provider");
 			return false;
 		}
 		const auto* vt = reinterpret_cast<const std::uintptr_t*>(image + 0x18685B0);

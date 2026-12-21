@@ -2,6 +2,7 @@
 
 #include "Hoist/ClipRows.h"
 #include "PageUpload.h"
+#include "RetirementTelemetry.h"
 #include "Residency/GeometryAtlas.h"
 #include "Transport/ImmediateDepth.h"
 #include "Visibility/DepthPyramid.h"
@@ -106,11 +107,20 @@ namespace FramePipeline
 	{
 	public:
 		[[nodiscard]] bool Initialize(ID3D11Device* device, ID3D11DeviceContext1* context, bool depth);
-		[[nodiscard]] bool Collect(Residency::Atlas& atlas) noexcept;
+		[[nodiscard]] bool Collect(Residency::Atlas& atlas, Timeline::Serial boundary) noexcept;
 		[[nodiscard]] Timeline::Ticket Begin() noexcept;
 		[[nodiscard]] bool Use(Timeline::Ticket ticket) noexcept;
 		[[nodiscard]] GpuPage* Page(Timeline::Ticket ticket);
-		[[nodiscard]] bool Seal(Timeline::Ticket ticket) noexcept;
+		[[nodiscard]] bool Seal(Timeline::Ticket ticket, Timeline::Serial boundary) noexcept;
+		void StartOverlap(Timeline::Serial arm) noexcept
+		{
+			if (observeOverlap)
+				overlap.Start(arm);
+		}
+		[[nodiscard]] const RetirementTelemetry::Counters* Overlap() const noexcept
+		{
+			return observeOverlap ? &overlap.Status() : nullptr;
+		}
 		[[nodiscard]] const Kernels& Programs() const noexcept { return programs; }
 		[[nodiscard]] const Timeline& Schedule() const noexcept { return timeline; }
 
@@ -119,6 +129,8 @@ namespace FramePipeline
 		Microsoft::WRL::ComPtr<ID3D11DeviceContext1> context_;
 		Kernels programs;
 		Timeline timeline;
+		RetirementTelemetry overlap;
+		bool observeOverlap{};
 		Timeline::Ticket current{};
 		std::array<Microsoft::WRL::ComPtr<ID3D11Query>, Timeline::kSlots> events;
 		std::array<std::unique_ptr<GpuPage>, Timeline::kSlots> pages;

@@ -103,10 +103,31 @@ namespace FramePipeline::Sources
 			return requested;
 		}
 
+		// Isolate source coverage from atlas capacity. Count, per-mesh and
+		// scratch caps stay in force under both memory budgets.
+		std::size_t PayloadLimit() noexcept
+		{
+			static const auto bytes = []() -> std::size_t {
+				if (!CompactPositionsRequested())
+					return MaxSourceBytes;
+				std::error_code error;
+				const bool expanded = std::filesystem::is_regular_file(
+					"Data/SKSE/Plugins/CommunityShaders/FramePipelineExpandedSources.enable", error);
+				return (expanded ? 224u * 1024u * 1024u : MaxSourceBytes) - PositionScratch::Bytes;
+			}();
+			return bytes;
+		}
+
 		Store& Registry()
 		{
 			const auto compact = CompactPositionsRequested();
-			static Store registry(compact ? MaxSourceBytes - PositionScratch::Bytes : MaxSourceBytes, MaxSources, compact);
+			static const bool filterMisses = [] {
+				std::error_code error;
+				return std::filesystem::is_regular_file(
+				    "Data/SKSE/Plugins/CommunityShaders/FramePipelineSourceMissFilter.enable", error);
+			}();
+			static Store registry(PayloadLimit(), MaxSources,
+			    compact, filterMisses);
 			return registry;
 		}
 
@@ -417,10 +438,25 @@ namespace FramePipeline::Sources
 			store->Write(resource);
 	}
 
-	Snapshot Acquire(const void* renderer) noexcept
+	Snapshot Acquire(const void* renderer, bool* negative) noexcept
+	{
+		if (negative)
+			*negative = false;
+		const auto* store = live.load(std::memory_order_acquire);
+		return renderer && store && store->HasEntries() ? store->Acquire(renderer, negative) : Snapshot{};
+	}
+
+	SourceId IdentifyCpuDraw(const DrawWitness& draw) noexcept
 	{
 		const auto* store = live.load(std::memory_order_acquire);
-		return renderer && store && store->HasEntries() ? store->Acquire(renderer) : Snapshot{};
+		return store && store->HasEntries() && SlotsIntact() && Detail::ActiveContextIntact() ?
+		       store->IdentifyCpuDraw(draw) : SourceId{};
+	}
+
+	std::uint64_t CpuSourceEpoch() noexcept
+	{
+		const auto* store = live.load(std::memory_order_acquire);
+		return store ? store->Epoch() : 0;
 	}
 
 	bool ValidateDraw(const Snapshot& snapshot, const DrawWitness& draw, const UtilityQueryObserver::DrawGuard& guard) noexcept
@@ -441,6 +477,7 @@ namespace FramePipeline::Sources
 		report.serialCapped = current.serialCapped;
 		report.positionScratchMiss = positionScratchMiss.load(std::memory_order_relaxed);
 		report.compactPositions = CompactPositionsRequested();
+		report.payloadLimit = PayloadLimit();
 		report.wideStride = wideStride.load(std::memory_order_relaxed);
 		for (std::size_t i = 0; i < outcomes.size(); ++i)
 			report.enrollment[i] = outcomes[i].load(std::memory_order_relaxed);

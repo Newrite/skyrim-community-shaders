@@ -83,10 +83,13 @@ namespace utility_oracle
 		       actual.world == expected.world && actual.viewport == expected.viewport;
 	}
 
+	struct ScreenPoint { double x{}, y{}; };
+
 	struct Region
 	{
 		std::uint32_t x{}, y{}, side{};
 		Viewport shifted{};
+		bool focused{};
 	};
 
 	inline bool AllowedCount(std::uint32_t count, std::uint32_t limit) noexcept
@@ -102,7 +105,7 @@ namespace utility_oracle
 	// Cursor 0 samples screen center. Remaining cursors take a staggered 3 x 3
 	// pattern in the actual active viewport, clamped to full-sized in-view ROIs.
 	inline bool MakeRegion(Viewport view, std::uint32_t targetWidth, std::uint32_t targetHeight,
-		std::uint32_t side, std::uint32_t cursor, Region& result) noexcept
+		std::uint32_t side, std::uint32_t cursor, Region& result, const ScreenPoint* focus = nullptr) noexcept
 	{
 		if (!side || side > kMaxSide || cursor >= kCursorCount ||
 			!std::isfinite(view.x) || !std::isfinite(view.y) ||
@@ -123,10 +126,12 @@ namespace utility_oracle
 		if (maxX < minX || maxY < minY)
 			return false;
 
-		const double x = std::clamp(std::floor(view.x + double(view.width) * anchors[cursor][0] -
-			0.5 * side), minX, maxX);
-		const double y = std::clamp(std::floor(view.y + double(view.height) * anchors[cursor][1] -
-			0.5 * side), minY, maxY);
+		if (focus && (!std::isfinite(focus->x) || !std::isfinite(focus->y)))
+			return false;
+		const double aimX = focus ? focus->x : view.x + double(view.width) * anchors[cursor][0];
+		const double aimY = focus ? focus->y : view.y + double(view.height) * anchors[cursor][1];
+		const double x = std::clamp(std::floor(aimX - 0.5 * side), minX, maxX);
+		const double y = std::clamp(std::floor(aimY - 0.5 * side), minY, maxY);
 		auto shifted = view;
 		const double shiftedX = double(view.x) - x;
 		const double shiftedY = double(view.y) - y;
@@ -135,7 +140,7 @@ namespace utility_oracle
 			return false;
 		shifted.x = static_cast<float>(shiftedX);
 		shifted.y = static_cast<float>(shiftedY);
-		result = { static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y), side, shifted };
+		result = { static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y), side, shifted, focus != nullptr };
 		return true;
 	}
 

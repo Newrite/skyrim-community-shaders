@@ -37,6 +37,7 @@ namespace FramePipeline::Detail
 		SceneGeneration stamp;
 		Exchange::Statistics jobs;
 		Timeline::Counters retirement;
+		RetirementTelemetry::Counters overlap;
 		Residency::Report atlas;
 		Parity::Report parity;
 		Visibility::ArgumentReport arguments;
@@ -45,7 +46,7 @@ namespace FramePipeline::Detail
 		const char* owners{ "idle" };
 		const char* reason{ "idle" };
 		Serial proof{}, tickHz{};
-		Word verified{}, next{}, visibilityStatus{};
+		Word verified{}, next{}, visibilityStatus{}, pyramidReason{};
 		std::array<Serial, static_cast<std::size_t>(UtilityTrial::Result::Count)> binding{};
 		std::array<Serial, static_cast<std::size_t>(Parity::Reason::Candidate) + 1> rejected{};
 		std::array<Serial, static_cast<std::size_t>(CommandStatus::LostAfterIssue) + 1> commands{};
@@ -101,6 +102,14 @@ namespace FramePipeline::Detail
 		Proof pending;
 		std::array<Proof, kMaxProofs> proofs{};
 		Word proofCount{};
+		// Owner-thread only. One-based chains keep zero initialization empty.
+		std::array<Word, 256> proofHeads{};
+		std::array<Word, kMaxProofs> proofNext{};
+		[[nodiscard]] static Word ProofSlot(Sources::SourceId source) noexcept
+		{
+			return static_cast<Word>(source.serial & 255u);
+		}
+		[[nodiscard]] bool HasSourceProof(Sources::SourceId source) const noexcept;
 		Options certified;
 		SceneGeneration scene;
 		Scan scan;
@@ -143,7 +152,8 @@ namespace FramePipeline::Detail
 		const Parity::PrivateDraw* target{};
 		bool preparationRepaired{};
 
-		[[nodiscard]] bool Current() const noexcept;
+		enum class Capability { Atlas, Replay };
+		[[nodiscard]] bool Current(Capability capability = Capability::Atlas) const noexcept;
 		[[nodiscard]] DrawScope Scope() noexcept;
 		[[nodiscard]] bool RepairLease() const noexcept;
 		[[nodiscard]] bool ForwardAfterRepair(const char* recovered, const char* failed) noexcept;

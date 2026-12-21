@@ -1,10 +1,12 @@
 #include "RigidLighting.h"
 #include "MaterialProbe.h"
 #include "ChildSchedule.h"
+#include "SceneIndex.h"
 
 #include "Deferred.h"
 #include "FramePipeline/Lifecycle.h"
 #include "FramePipeline/Publication.h"
+#include "FramePipeline/Sources/StaticSources.h"
 #include "Globals.h"
 #include "State.h"
 #include "Utils/VersionedRelocation.h"
@@ -37,10 +39,11 @@ namespace FramePipeline::Lighting
 		constexpr std::array<std::uintptr_t, 2> kChildCalls{ 0x12CADFA, 0x12CAE37 };
 		constexpr std::uintptr_t kRenderBatches = 0x12CCE40, kBucketCall = 0x12CCF4A;
 		constexpr auto kLeanMarker = L"Data/SKSE/Plugins/CommunityShaders/RigidLightingChildLean.enable";
+		constexpr auto kSceneMarker = L"Data/SKSE/Plugins/CommunityShaders/RigidLightingSceneIndex.enable";
 		constexpr auto kChildMarker = L"Data/SKSE/Plugins/CommunityShaders/RigidLightingChild.observe";
 		constexpr Word kMaxWorlds = 120;
 		constexpr Word kSetupLimit = 4096;
-		constexpr Word kWorldFlags = 0x41;
+		constexpr Word kWorldFlags = 0x41, kWorldPreviousUsesCurrent = 0x10;
 		constexpr Word kUnsupportedRaw = 0x3f000000u | 0x21c00u | (1u << 1) | (1u << 15) | (1u << 18);
 		constexpr auto kMarker = LR"(Data\SKSE\Plugins\CommunityShaders\RigidLighting.observe)";
 		constexpr auto kOtherOwner = LR"(Data\SKSE\Plugins\CommunityShaders\FramePipelineUtilityOwners.enable)";
@@ -52,6 +55,51 @@ namespace FramePipeline::Lighting
 			std::atomic<Serial> worlds{}, published{}, noSlot{}, planHits{}, planMisses{};
 			std::atomic<Serial> setups{}, indexed{}, observed{}, exact{}, early{}, earlyConfirmed{}, packed{}, resident{}, unsupported{}, limited{};
 		} counts;
+
+		struct SceneCounters
+		{
+			std::atomic<Serial> worlds{}, observations{}, sealed{}, ready{}, missingSource{}, noSlot{};
+			std::atomic<Serial> added{}, materialChanges{}, basisHits{}, retired{}, ambiguous{}, rejected{}, saturated{}, resets{};
+
+			void Record(const SceneIndex::Result& result) noexcept
+			{
+				Serial add{}, change{};
+				for (Word i = 0; i < result.count; ++i) {
+					add += result.rows[i].change == SceneIndex::Change::Added;
+					change += result.rows[i].change == SceneIndex::Change::SurfaceChanged;
+				}
+				ready.fetch_add(1, std::memory_order_relaxed);
+				added.fetch_add(add, std::memory_order_relaxed);
+				materialChanges.fetch_add(change, std::memory_order_relaxed);
+				basisHits.fetch_add(result.basisHits, std::memory_order_relaxed);
+				retired.fetch_add(result.retired, std::memory_order_relaxed);
+				ambiguous.fetch_add(result.ambiguous, std::memory_order_relaxed);
+				rejected.fetch_add(result.rejected, std::memory_order_relaxed);
+				saturated.fetch_add(result.saturated, std::memory_order_relaxed);
+				resets.fetch_add(result.reset, std::memory_order_relaxed);
+			}
+		} scenes;
+
+		bool SceneRequested() noexcept
+		{
+			static const bool requested = []() noexcept {
+				try {
+					std::error_code error;
+					return std::filesystem::is_regular_file(kSceneMarker, error);
+				} catch (...) {
+					return false;
+				}
+			}();
+			return requested;
+		}
+
+		struct SceneCapture
+		{
+			SceneIndex::Exchange exchange;
+			SceneIndex::Exchange::WriteLease writer;
+			SceneIndex::Observation candidate;
+			SceneIndex::Generation generation;
+		};
 
 		struct NativeRoots
 		{
@@ -167,6 +215,7 @@ namespace FramePipeline::Lighting
 			const Native* dispatch{};
 			const PreparedRow* pendingChild{};
 			std::unique_ptr<Child::Schedule> child;
+			std::unique_ptr<SceneCapture> sceneIndex;
 			bool childLost{}, lean{};
 			Child::LeanCounts leanCounts;
 			std::array<ID3D11ClassInstance*, D3D11_SHADER_MAX_INTERFACES> classScratch{};
@@ -195,11 +244,14 @@ namespace FramePipeline::Lighting
 
 		bool Capturing(const Owner& owner) noexcept
 		{
+			if (owner.sceneIndex)
+				return static_cast<bool>(owner.sceneIndex->writer);
 			return owner.child ? owner.child->Active() : static_cast<bool>(owner.writer);
 		}
 		FrameStampFn frameStamp{};
 		ResolveSourceFn resolveSource{};
 		std::uintptr_t image{}, shapeVtable{}, propertyVtable{}, materialVtable{}, shaderVtable{};
+		bool sceneAlternateWorldFlags{};
 		std::array<std::uintptr_t, 3> continuations{};
 		std::array<std::uintptr_t, 3> thunkAddresses{};
 
@@ -330,9 +382,11 @@ namespace FramePipeline::Lighting
 			static_cast<NativeRoots&>(out) = roots;
 			out.ordinal = ordinal;
 			std::memcpy(out.pose.current.data(), &shape->world, sizeof(Transform));
-			std::memcpy(out.pose.previous.data(), &shape->previousWorld, sizeof(Transform));
 			std::memcpy(out.pose.origin.data(), reinterpret_cast<const void*>(image + kOrigin), sizeof(Translation));
-			std::memcpy(out.pose.previousOrigin.data(), reinterpret_cast<const void*>(image + kPreviousOrigin), sizeof(Translation));
+			if (!world->sceneIndex) {
+				std::memcpy(out.pose.previous.data(), &shape->previousWorld, sizeof(Transform));
+				std::memcpy(out.pose.previousOrigin.data(), reinterpret_cast<const void*>(image + kPreviousOrigin), sizeof(Translation));
+			}
 			out.pose.mxcsr = _mm_getcsr() & ~0x3fu;
 			out.pose.useCurrentForPrevious = (flags & 0x10u) != 0;
 			out.scalar = SourceMaterial(roots, alpha, flags);
@@ -374,7 +428,9 @@ namespace FramePipeline::Lighting
 			owner->pending = {};
 			owner->pendingEarly = false;
 			owner->pendingChild = nullptr;
-			if (owner->ordinal == kSetupLimit || (owner->child ? owner->child->Full() : owner->writer.InputData().count == kMaxRows)) {
+			const bool full = owner->sceneIndex ? owner->sceneIndex->writer.InputData().count == SceneIndex::kRows :
+			                  owner->child ? owner->child->Full() : owner->writer.InputData().count == kMaxRows;
+			if (owner->ordinal == kSetupLimit || full) {
 				if (owner->child)
 					owner->child->Overflow();
 				owner->capped = true;
@@ -431,6 +487,12 @@ namespace FramePipeline::Lighting
 			owner->dispatch = nullptr;
 			if (!Capturing(*owner) || !owner->accepted || owner->draws != 1)
 				return;
+			if (owner->sceneIndex) {
+				auto& capture = *owner->sceneIndex;
+				if (capture.writer.InputData().Append(capture.candidate))
+					scenes.observations.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
 			const auto& candidate = owner->candidate;
 			if (owner->child) {
 				owner->child->Record(candidate, childEarlier, owner->Lean());
@@ -458,6 +520,35 @@ namespace FramePipeline::Lighting
 					owner.child->InvalidateWorld();
 				owner.queue.CancelBefore(owner.stamp.frame + 1);
 				return false;
+			}
+			if (owner.sceneIndex) {
+				auto& capture = *owner.sceneIndex;
+				const auto epoch = Sources::CpuSourceEpoch();
+				if (!epoch) {
+					scenes.missingSource.fetch_add(1, std::memory_order_relaxed);
+					return false;
+				}
+				const Serial context = capture.generation.context + (owner.context != ctx);
+				const SceneIndex::Generation next{ stamp.scene, stamp.device, epoch, context };
+				if (capture.generation != next)
+					capture.exchange.CancelBefore(stamp.frame);
+				capture.generation = next;
+				owner.stamp = stamp;
+				owner.context = ctx;
+				owner.ordinal = 0;
+				owner.capped = false;
+				if (auto reader = capture.exchange.TryAcquire(stamp.frame - 1); reader) {
+					if (reader.OutputData().generation == next)
+						scenes.Record(reader.OutputData());
+				}
+				capture.writer = capture.exchange.BeginWrite(stamp.frame);
+				if (!capture.writer) {
+					scenes.noSlot.fetch_add(1, std::memory_order_relaxed);
+					return false;
+				}
+				capture.writer.InputData().Begin(next, stamp.frame);
+				scenes.worlds.fetch_add(1, std::memory_order_relaxed);
+				return true;
 			}
 			const bool reset = stamp.scene != owner.stamp.scene || stamp.device != owner.stamp.device ||
 				stamp.arena != owner.stamp.arena || ctx != owner.context || stamp.frame != owner.stamp.frame + 1;
@@ -536,12 +627,16 @@ namespace FramePipeline::Lighting
 				if (world->child)
 					world->child->InvalidateWorld();
 				world->writer.Cancel();
+				if (world->sceneIndex)
+					world->sceneIndex->writer.Cancel();
 				world->accepted = false;
 				if (world->materialProbe)
 					MaterialProbe::EndWorld();
 				return originalWorld(camera, acc, flags);
 			}
-			if (!camera || !acc || flags != kWorldFlags || !globals::state->inWorld ||
+			const bool flagsSupported = flags == kWorldFlags ||
+				(owner->sceneIndex && sceneAlternateWorldFlags && flags == (kWorldFlags | kWorldPreviousUsesCurrent));
+			if (!camera || !acc || !flagsSupported || !globals::state->inWorld ||
 				acc->GetRuntimeData().renderMode != RE::BSShaderAccumulator::RENDER_MODE::kNormal ||
 				!Code::Installed() || !Ready(*owner, globals::d3d::context, frameStamp()))
 				return originalWorld(camera, acc, flags);
@@ -569,6 +664,12 @@ namespace FramePipeline::Lighting
 				owner->accumulator = nullptr;
 				owner->pending = {};
 				owner->pendingChild = nullptr;
+				if (owner->sceneIndex) {
+					auto& writer = owner->sceneIndex->writer;
+					if (writer && writer.Commit())
+						scenes.sealed.fetch_add(1, std::memory_order_relaxed);
+					writer.Cancel();
+				}
 				if (owner->remaining && owner->writer && owner->writer.InputData().count && owner->writer.Commit())
 					counts.published.fetch_add(1, std::memory_order_relaxed);
 				owner->writer.Cancel();
@@ -614,7 +715,7 @@ namespace FramePipeline::Lighting
 	std::size_t Reserve() noexcept
 	{
 		return Requested() && REL::Module::get().version() == SKSE::RUNTIME_SSE_1_5_97 ?
-			kTrampoline + (ChildRequested() ? kChildTrampoline : 0) : 0;
+			kTrampoline + (ChildRequested() && !SceneRequested() ? kChildTrampoline : 0) : 0;
 	}
 
 	bool Install(FrameStampFn stamp, ResolveSourceFn source) noexcept try
@@ -623,6 +724,10 @@ namespace FramePipeline::Lighting
 			return false;
 		if (frameStamp)
 			return Code::Installed();
+		if (SceneRequested() && !Sources::Requested()) {
+			status.store("scene-index-source-marker");
+			return false;
+		}
 		if (!stamp || REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97) {
 			status.store("runtime-or-stamp");
 			return false;
@@ -644,6 +749,10 @@ namespace FramePipeline::Lighting
 			return false;
 		}
 
+		// The native world call ORs its previous-transform selector into the main flags.
+		sceneAlternateWorldFlags = SceneRequested() &&
+			REL::verify_code(image + kWorldCall - 23, REL::make_pattern<
+				"F6 DB 45 1B C0 41 83 E0 10 41 83 C8 41 49 8B D6 48 8B 88 28 01 00 00">());
 		shapeVtable = REL::Relocation<std::uintptr_t>{ RE::VTABLE_BSTriShape[0] }.address();
 		propertyVtable = REL::Relocation<std::uintptr_t>{ RE::VTABLE_BSLightingShaderProperty[0] }.address();
 		materialVtable = REL::Relocation<std::uintptr_t>{ RE::VTABLE_BSLightingShaderMaterial[0] }.address();
@@ -660,7 +769,7 @@ namespace FramePipeline::Lighting
 			reinterpret_cast<std::uintptr_t>(&SetupThunk), reinterpret_cast<std::uintptr_t>(&DrawThunk) };
 		continuations = { Util::VersionedRelocation::GetCallTarget(image + kWorldCall),
 			Util::VersionedRelocation::GetCallTarget(image + kSetupCall), Util::VersionedRelocation::GetCallTarget(image + kDrawCall) };
-		if (ChildRequested()) {
+		if (ChildRequested() && !SceneRequested()) {
 			if (trampoline.free_size() < kChildTrampoline) {
 				childState.store("trampoline-full");
 			} else if (!Code::ChildInstalled(false)) {
@@ -691,7 +800,15 @@ namespace FramePipeline::Lighting
 			return existing->tid == GetCurrentThreadId();
 		try {
 			auto owner = std::make_unique<Owner>(GetCurrentThreadId());
-			owner->materialProbe = MaterialProbe::Requested();
+			if (SceneRequested()) {
+				auto capture = std::make_unique<SceneCapture>();
+				if (!capture->exchange.Start()) {
+					status.store("scene-index-worker-start");
+					return false;
+				}
+				owner->sceneIndex = std::move(capture);
+			}
+			owner->materialProbe = !owner->sceneIndex && MaterialProbe::Requested();
 			if (originalBatch && Code::ChildInstalled(true)) {
 				auto schedule = std::make_unique<Child::Schedule>();
 				if (schedule->Start()) {
@@ -703,7 +820,7 @@ namespace FramePipeline::Lighting
 					childState.store("worker-start");
 				}
 			}
-			if (!owner->child && !owner->queue.Start()) {
+			if (!owner->sceneIndex && !owner->child && !owner->queue.Start()) {
 				status.store("worker-start");
 				return false;
 			}
@@ -730,6 +847,8 @@ namespace FramePipeline::Lighting
 			owner->child->Stop();
 			childState.store("stopped");
 		}
+		if (owner->sceneIndex)
+			owner->sceneIndex->exchange.Stop();
 		owner->queue.Stop();
 		if (owner->materialProbe)
 			MaterialProbe::Reset();
@@ -743,6 +862,14 @@ namespace FramePipeline::Lighting
 			counts.planHits.load(), counts.planMisses.load(), counts.setups.load(), counts.indexed.load(),
 			counts.observed.load(), counts.exact.load(), counts.early.load(), counts.earlyConfirmed.load(),
 			counts.packed.load(), counts.resident.load(), counts.unsupported.load(), counts.limited.load() };
+	}
+
+	SceneIndex::Status SceneIndex::ReadStatus() noexcept
+	{
+		return { scenes.worlds.load(), scenes.observations.load(), scenes.sealed.load(), scenes.ready.load(),
+			scenes.missingSource.load(), scenes.noSlot.load(), scenes.added.load(), scenes.materialChanges.load(),
+			scenes.basisHits.load(), scenes.retired.load(), scenes.ambiguous.load(), scenes.rejected.load(),
+			scenes.saturated.load(), scenes.resets.load() };
 	}
 
 	Child::Status Child::ReadStatus() noexcept
@@ -777,6 +904,20 @@ namespace FramePipeline::Lighting
 		if (vb.get() != native.vb || ib.get() != native.ib || stride != native.stride || vertexOffset || indexOffset ||
 			format != DXGI_FORMAT_R16_UINT)
 			return;
+		if (owner->sceneIndex) {
+			auto& capture = *owner->sceneIndex;
+			const auto source = Sources::IdentifyCpuDraw({ native.source, vb.get(), ib.get(), native.vertexDesc,
+				stride, count, first, base, vertexOffset, indexOffset, static_cast<Word>(format) });
+			if (!source || source.deviceEpoch != capture.generation.sources) {
+				scenes.missingSource.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+			const auto& material = native.scalar;
+			capture.candidate = { { source, native.pose.current, material.technique, material.rawTechnique, material.renderFlags },
+				{ material.scalarBits, material.alphaTestRequest }, native.pose.origin, native.pose.mxcsr, native.ordinal };
+			owner->accepted = true;
+			return;
+		}
 		ctx->IAGetInputLayout(layout.put());
 		auto* const lean = owner->Lean();
 		const auto ordinary = [owner, lean](auto&& query) {

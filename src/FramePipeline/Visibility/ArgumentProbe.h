@@ -23,6 +23,8 @@ namespace FramePipeline::Visibility
 		Timeline::Ticket ticket{};
 		Serial frame{}, lastSuccessfulPresent{}, token{};
 		Word effectiveFlags{};
+		Serial planFrame{}, depthEpoch{};
+		Word prepareOrdinal{};
 	};
 
 	enum class ArgumentPhase : Word { Idle, Pending, Ready, Invalid, Expired, Cancelled, Failed };
@@ -37,6 +39,8 @@ namespace FramePipeline::Visibility
 		Serial frame{}, present{}, token{};
 		Word effectiveFlags{}, copyBytes{}, usefulBytes{}, polls{};
 		ArgumentTotals totals{};
+		Serial planFrame{}, depthEpoch{};
+		Word prepareOrdinal{};
 	};
 
 	// Bounded diagnostics only. The caller holds the certified native section for Enqueue and Poll.

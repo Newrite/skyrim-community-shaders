@@ -46,6 +46,7 @@ namespace UtilityQueryObserver
 	{
 	public:
 		explicit DrawGuard(ID3D11DeviceContext1*) noexcept;
+		DrawGuard(ID3D11DeviceContext1*, IndexedCall expected, bool ownerInput) noexcept;
 		~DrawGuard();
 		DrawGuard(const DrawGuard&) = delete;
 		DrawGuard& operator=(const DrawGuard&) = delete;
@@ -63,6 +64,8 @@ namespace UtilityQueryObserver
 
 	private:
 		enum class Capability { Utility, Atlas, OwnerInput, Replay };
+		DrawGuard(ID3D11DeviceContext1*, IndexedCall expected, Capability) noexcept;
+		[[nodiscard]] static bool CapabilityIntact(Capability capability) noexcept;
 		[[nodiscard]] bool Check(Capability) const noexcept;
 		[[nodiscard]] bool MatchesOriginal(IndexedCall) const noexcept;
 

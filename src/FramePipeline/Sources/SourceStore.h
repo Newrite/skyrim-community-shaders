@@ -2,6 +2,7 @@
 
 #include "StaticSources.h"
 #include "ResourceWriteFilter.h"
+#include "RendererPublicationFilter.h"
 
 #include <algorithm>
 #include <atomic>
@@ -69,8 +70,10 @@ namespace FramePipeline::Sources
 		using Draft = std::shared_ptr<StaticSource>;
 		enum class PublishFailure { InvalidPayload, Retired };
 
-		explicit Store(std::size_t byteLimit = MaxSourceBytes, std::size_t countLimit = MaxSources, bool compactPositions = false) :
-			byteLimit_(byteLimit), countLimit_((std::min)(countLimit, MaxSources)), compactPositions_(compactPositions) {}
+		explicit Store(std::size_t byteLimit = MaxSourceBytes, std::size_t countLimit = MaxSources,
+			bool compactPositions = false, bool filterRendererMisses = false) :
+			byteLimit_(byteLimit), countLimit_((std::min)(countLimit, MaxSources)),
+			compactPositions_(compactPositions), filterRendererMisses_(filterRendererMisses) {}
 
 		std::uint64_t Open() noexcept
 		{
@@ -155,6 +158,8 @@ namespace FramePipeline::Sources
 					*failure = PublishFailure::Retired;
 				return false;
 			}
+			if (filterRendererMisses_)
+				renderers_.Publish(renderer);
 			entry->second.source = std::move(draft);
 			++report_.published;
 			return true;
@@ -195,11 +200,29 @@ namespace FramePipeline::Sources
 			}
 		}
 
-		Snapshot Acquire(const void* renderer) const noexcept
+		Snapshot Acquire(const void* renderer, bool* negative = nullptr) const noexcept
 		{
+			if (negative)
+				*negative = false;
+			if (filterRendererMisses_ && !renderers_.MayContain(renderer)) {
+				if (negative)
+					*negative = true;
+				return {};
+			}
 			std::scoped_lock lock(mutex_);
 			const auto entry = entries_.find(renderer);
 			return entry == entries_.end() ? Snapshot{} : entry->second.source;
+		}
+
+		[[nodiscard]] SourceId IdentifyCpuDraw(const DrawWitness& draw) const noexcept
+		{
+			std::scoped_lock lock(mutex_);
+			const auto entry = entries_.find(draw.renderer);
+			if (entry == entries_.end() || !entry->second.source ||
+			    entry->second.native.vb != draw.vb || entry->second.native.ib != draw.ib ||
+			    !MatchesWholeShape(draw, entry->second.source->mesh))
+				return {};
+			return entry->second.id;
 		}
 
 		bool Current(const Snapshot& snapshot, const DrawWitness& draw) const noexcept
@@ -259,11 +282,13 @@ namespace FramePipeline::Sources
 		const std::size_t byteLimit_;
 		const std::size_t countLimit_;
 		const bool compactPositions_;
+		const bool filterRendererMisses_;
 		const std::shared_ptr<Budget> budget_ = std::make_shared<Budget>();
 		mutable std::mutex mutex_;
 		std::unordered_map<const void*, Entry> entries_;
 		std::unordered_map<const void*, const void*> buffers_;
 		ResourceWriteFilter writeFilter_;
+		RendererPublicationFilter renderers_;
 		std::uint64_t nextEpoch_{}, nextSerial_{};
 		std::atomic_uint64_t epoch_{};
 		std::atomic_bool hasEntries_{};

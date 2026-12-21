@@ -1,6 +1,7 @@
 #include "PacketBridge.h"
 
 #include "Runtime.h"
+#include "Parity/ProjectedCrop.h"
 
 #include <bit>
 
@@ -93,7 +94,7 @@ namespace FramePipeline::Detail
 
 			[[nodiscard]] bool Current() const noexcept
 			{
-				return proof.Current() && proof.guard.ReplayReady(proof.original);
+				return proof.Current(Authority::Capability::Replay);
 			}
 
 			[[nodiscard]] bool SameRaster() const noexcept
@@ -181,7 +182,9 @@ namespace FramePipeline::Detail
 			Shot shot{ proof, key, draws, pins, packet, {} };
 			if (!shot.Current() || !shot.AllMembers() || !SameLive(proof, draws.back(), key))
 				return false;
+			std::array<Parity::CropOwner, kPrivatePacket.owners> owners{};
 			for (Word i = 0; i < draws.size(); ++i) {
+				owners[i] = { pins[i].source.get(), &draws[i].world };
 				const auto& binding = pins[i].binding;
 				shot.replay[i] = { binding.layout.Get(), binding.vertex.Get(), binding.index.Get(),
 					binding.stride, binding.count, draws[i].world };
@@ -202,8 +205,13 @@ namespace FramePipeline::Detail
 				Shot::Recheck, &shot
 			};
 			const ScratchScope scratch(trial.privateState);
+			Parity::ProjectionWords view{};
+			const bool focus = !key.cameraFirst && UtilityFrame::ReadProjection(
+				context, proof.binding.frame.Get(), key.cameraEpoch, view);
+			const Parity::PacketCrop crop{ std::span<const Parity::CropOwner>(owners.data(), draws.size()), view };
 			const bool queued = trial.oracle.TryComparePacket(context, proof.binding.count, lease,
-				{ Shot::Reference, &shot, Shot::Candidate, &shot, static_cast<UINT>(draws.size()), indices, true });
+				{ Shot::Reference, &shot, Shot::Candidate, &shot, static_cast<UINT>(draws.size()), indices, true,
+					focus ? &crop : nullptr });
 			report.parity = trial.oracle.Status();
 			totals.referenceDraws += report.parity.privateNativeDraws;
 			const auto reason = report.parity.reason;
@@ -226,6 +234,10 @@ namespace FramePipeline::Detail
 				return false;
 			}
 			++totals.privatePairs;
+			if (report.parity.region.focused)
+				++totals.projectedCrops;
+			else
+				++totals.fallbackCrops;
 			report.packet.pendingOwners = static_cast<Word>(draws.size());
 			report.packet.pendingIndices = indices;
 			trial.pendingParity = trial.submitted = true;
@@ -246,7 +258,7 @@ namespace FramePipeline::Detail
 			return false;
 		};
 		if (!trial.resources->packetReplay || !draw.bucket || !actualOrdinal || proof.index >= plan.size.instances ||
-		    !proof.Current() || !proof.guard.ReplayReady(proof.original))
+		    !proof.Current(Authority::Capability::Replay))
 			return reject();
 		const Word packet = plan.packetFor[proof.index];
 		if (packet >= plan.size.packets)
@@ -267,14 +279,14 @@ namespace FramePipeline::Detail
 		}
 		RasterState raster;
 		const auto key = LiveKey(proof, draw, raster);
-		if (!key.Valid() || !proof.Current() || !proof.guard.ReplayReady(proof.original))
+		if (!key.Valid() || !proof.Current(Authority::Capability::Replay))
 			return reject();
 
 		// Once the stock command has issued every return consumes this owner.
 		// In particular no failure in page preparation or private replay causes a second stock draw.
 		proof.original(proof.record.context, proof.binding.count, 0, 0);
 		++trial.output.totals.original;
-		if (!proof.Current() || !proof.guard.ReplayReady(proof.original)) {
+		if (!proof.Current(Authority::Capability::Replay)) {
 			reject();
 			return true;
 		}
@@ -301,7 +313,7 @@ namespace FramePipeline::Detail
 				reject();
 				return true;
 			}
-			if (!proof.Current() || !proof.guard.ReplayReady(proof.original)) {
+			if (!proof.Current(Authority::Capability::Replay)) {
 				reject();
 				return true;
 			}

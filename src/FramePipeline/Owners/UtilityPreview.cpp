@@ -268,6 +268,8 @@ namespace FramePipeline::Owners
 			std::array<Candidate, kMaxInstances> candidates;
 			const Residency::Atlas* atlas{};
 			PreviewCounts counts{};
+			std::array<Address, 2048> missingRenderers{};
+			bool sourceWideStride{};
 			Bucket bucket{};
 			Loop loop{};
 			Address sharedTarget{};
@@ -276,6 +278,45 @@ namespace FramePipeline::Owners
 		};
 		thread_local std::unique_ptr<Frame> frame;
 		thread_local const char* beginStatus{};
+
+		void ObserveSourceMiss(Frame& out, const Geometry& geometry, bool hadReceipt) noexcept
+		{
+			auto& counts = out.counts;
+			const auto mesh = geometry.mesh;
+			const auto stride = mesh.Stride();
+			if (hadReceipt)
+				++counts.sourceMeshMismatch;
+			else if (!(mesh.descriptor & (std::uint64_t{ 1 } << 44)))
+				++counts.sourcePositionMissing;
+			else if (stride < 16 || (!out.sourceWideStride && stride != 28 && stride != 32 && stride != 40))
+				++counts.sourceStrideUnsupported;
+			else if (mesh.vertexCount < 3 || mesh.vertexCount > 65535 ||
+			         mesh.indexCount < 3 || mesh.indexCount > 3u * 65535 || mesh.indexCount % 3)
+				++counts.sourceCountsUnsupported;
+			else if (mesh.Bytes() > Sources::MaxMeshBytes)
+				++counts.sourceMeshOversize;
+			else {
+				++counts.sourceQualifiedMissing;
+				counts.sourceMissingWithin6144 += mesh.indexCount <= 6144;
+				counts.sourceMissingWithin12288 += mesh.indexCount <= 12288;
+			}
+			// Count approximate diagnostic reach within this observer frame only.
+			// A repeated renderer address is one observation, not an authority receipt.
+			const auto key = geometry.renderer;
+			const auto mask = out.missingRenderers.size() - 1;
+			const auto first = ((key >> 4) ^ (key >> 11) ^ (key >> 19)) & mask;
+			for (std::size_t offset = 0; offset < 8; ++offset) {
+				auto& prior = out.missingRenderers[(first + offset) & mask];
+				if (prior == key)
+					return;
+				if (!prior) {
+					prior = key;
+					++counts.sourceMissingDistinct;
+					return;
+				}
+			}
+			++counts.sourceMissingDistinctClipped;
+		}
 
 		bool Preview(Frame& out, Address head) noexcept
 		{
@@ -334,6 +375,8 @@ namespace FramePipeline::Owners
 							    out.predictions.Append(proxy))
 								row.prediction = out.predictions.count - 1;
 						}
+					} else {
+						ObserveSourceMiss(out, row.geometry, static_cast<bool>(source));
 					}
 				}
 
@@ -498,6 +541,8 @@ namespace FramePipeline::Owners
 		frame->sharedTarget = sharedNow;
 		frame->loop = loopNow;
 		frame->counts = {};
+		frame->missingRenderers.fill(0);
+		frame->sourceWideStride = Sources::Read().wideStride;
 		frame->used = 0;
 		frame->predictions.Begin(generation);
 		beginStatus = "armed";

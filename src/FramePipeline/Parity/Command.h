@@ -48,12 +48,16 @@ namespace FramePipeline::Parity
 		bool accepted{};
 	};
 
+	struct CropProjection;
+	struct PacketCrop;
+
 	struct Candidate
 	{
 		Result (*issue)(void*, const PrivateDraw&) noexcept{};
 		void* cookie{};
 		// Attest the actual prepared command has no earlier-depth dependency and covers only this owner.
 		bool depthIndependentSingleOwner{};
+		const CropProjection* crop{}; // synchronous private use only
 	};
 
 	struct PacketComparison
@@ -65,5 +69,6 @@ namespace FramePipeline::Parity
 		UINT ownerCount{}, indices{};
 		// The prepared packet and native replay cover the same ordered owners, with culling disabled.
 		bool exactUnculled{};
+		const PacketCrop* crop{}; // synchronous private use only
 	};
 }

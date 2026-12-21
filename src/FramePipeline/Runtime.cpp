@@ -38,6 +38,7 @@ namespace FramePipeline::Detail
 
 	void Trial::DiscardProofs() noexcept
 	{
+		proofHeads.fill(0);
 		while (proofCount)
 			proofs[--proofCount] = {};
 		output.proof = output.verified = 0;
@@ -45,10 +46,18 @@ namespace FramePipeline::Detail
 		certified = {};
 	}
 
+	bool Trial::HasSourceProof(Sources::SourceId source) const noexcept
+	{
+		for (auto n = proofHeads[ProofSlot(source)]; n; n = proofNext[n - 1])
+			if (proofs[n - 1].slice.source == source)
+				return true;
+		return false;
+	}
+
 	bool Trial::HasProof(const Binding& binding, const Slice& candidate) const noexcept
 	{
-		for (Word i = 0; i < proofCount; ++i)
-			if (proofs[i].Matches(binding, candidate))
+		for (auto n = proofHeads[ProofSlot(candidate.source)]; n; n = proofNext[n - 1])
+			if (proofs[n - 1].Matches(binding, candidate))
 				return true;
 		return false;
 	}
@@ -105,7 +114,7 @@ namespace FramePipeline::Detail
 			}
 			if (resources && (!resources->config.SameResources(options) || resources->epoch != sources.epoch)) {
 				// Never replace resources while a previous command may still consume them.
-				if (!resources->pool.Collect(resources->atlas) || !resources->pool.Schedule().Drained()) {
+				if (!resources->pool.Collect(resources->atlas, frame) || !resources->pool.Schedule().Drained()) {
 					output.reason = "waitingForRetirement";
 					return false;
 				}
@@ -182,6 +191,9 @@ namespace FramePipeline::Detail
 			scene = { frame, world, sources.epoch, resources->atlas.Borrow().arena };
 			// A new controller arm cannot inherit the prior arm's last-frame predictions.
 			worker->CancelBefore(frame);
+			resources->pool.StartOverlap(options.id);
+			if (const auto* overlap = resources->pool.Overlap())
+				output.overlap = *overlap;
 		} else {
 			scene = { frame, world, 0, 0 };
 		}
@@ -214,7 +226,10 @@ namespace FramePipeline::Detail
 				++output.totals.authority;
 				return;
 			}
-			if (!gpu.pool.Collect(gpu.atlas) || !gpu.atlas.BeginFrame(scene.frame)) {
+			const bool collected = gpu.pool.Collect(gpu.atlas, scene.frame);
+			if (const auto* overlap = gpu.pool.Overlap())
+				output.overlap = *overlap;
+			if (!collected || !gpu.atlas.BeginFrame(scene.frame)) {
 				Abort("gpuRetirement");
 				return;
 			}
@@ -244,7 +259,8 @@ namespace FramePipeline::Detail
 			else
 				++output.totals.busy;
 		}
-		Owners::BeginFrame(scene, Settings().UsesGpu() ? &resources->atlas : nullptr);
+		if (Settings().UsesPreview())
+			Owners::BeginFrame(scene, Settings().UsesGpu() ? &resources->atlas : nullptr);
 		depthEpoch = epoch;
 		capturing = true;
 	}
@@ -267,9 +283,12 @@ namespace FramePipeline::Detail
 		if (!capturing || owner != GetCurrentThreadId())
 			return;
 		const bool valid = epoch == depthEpoch && UtilityWorldCapture::thread.depthEpoch == depthEpoch && Active() && !busy;
+		if (valid && Settings().visibility == Cull::HiZ && !attempted)
+			++output.totals.hizNoAttemptScopes;
 		capturing = false;
 		packetBridge.Reset();
-		const auto preview = Owners::EndFrame();
+		const auto preview = Settings().UsesPreview() ? Owners::EndFrame() :
+		                                                Owners::PreviewReport{ .status = "single-owner" };
 		output.owners = preview.status;
 		output.preview = preview.counts;
 		output.totals.earlySlots += preview.counts.slots;
@@ -278,9 +297,11 @@ namespace FramePipeline::Detail
 		if (ticket) {
 			const auto use = ticket;
 			ticket = {};
-			if (!resources->pool.Seal(use))
+			if (!resources->pool.Seal(use, scene.frame))
 				Abort("eventSeal");
 			output.retirement = resources->pool.Schedule().Status();
+			if (const auto* overlap = resources->pool.Overlap())
+				output.overlap = *overlap;
 			output.atlas = resources->atlas.Status();
 		}
 		reader.Reset();
@@ -357,7 +378,10 @@ namespace FramePipeline::Detail
 		    pending.original.vs && UtilityIdentity::Matches(pending.original.vs.Get()) &&
 		    UtilityIdentity::Generation() == pending.original.shaderEpoch && resources->atlas.Validate(pending.slice) &&
 		    proofCount < proofs.size()) {
-			proofs[proofCount++] = std::move(pending);
+			auto& head = proofHeads[ProofSlot(pending.slice.source)];
+			proofNext[proofCount] = head;
+			proofs[proofCount] = std::move(pending);
+			head = ++proofCount;
 			certified = Settings();
 			output.proof = certified.id;
 			output.verified = proofCount;

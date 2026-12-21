@@ -33,6 +33,7 @@ namespace FramePipeline::Sources
 		bool compactPositions{};
 		std::array<std::uint64_t, EnrollmentNames.size()> enrollment{};
 		bool wideStride{};
+		std::size_t payloadLimit{};
 	};
 
 	struct LayoutReport
@@ -44,7 +45,10 @@ namespace FramePipeline::Sources
 	bool Requested() noexcept;
 	bool Install() noexcept;
 	Report Read() noexcept;
-	Snapshot Acquire(const void* renderer) noexcept;
+	Snapshot Acquire(const void* renderer, bool* negative = nullptr) noexcept;
+	// CPU discovery only. A returned historical identity grants no live draw or upload authority.
+	[[nodiscard]] SourceId IdentifyCpuDraw(const DrawWitness&) noexcept;
+	[[nodiscard]] std::uint64_t CpuSourceEpoch() noexcept;
 	bool ValidateDraw(const Snapshot&, const DrawWitness&, const UtilityQueryObserver::DrawGuard&) noexcept;
 	constexpr std::size_t LayoutReserve() noexcept { return 64; }
 	bool LayoutMatches(ID3D11InputLayout*, const UtilityQueryObserver::DrawGuard&) noexcept;

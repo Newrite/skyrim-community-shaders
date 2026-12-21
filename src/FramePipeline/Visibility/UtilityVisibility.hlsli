@@ -79,7 +79,8 @@ float2 VisibilityQuotient(float2 range, float2 positiveW)
 	return float2(min(lo.x, lo.y), max(hi.x, hi.y));
 }
 
-bool VisibilityOcclusion(float2 clipX, float2 clipY, float2 clipZ, float2 clipW)
+bool VisibilityOcclusion(float2 clipX, float2 clipY, float2 clipZ, float2 clipW,
+	float2 clipFarResidual)
 {
 	if (clipW.x <= 0.0f || VisibilityMipCount == 0u || any(VisibilityTarget == 0u) ||
 		(VisibilityDirection != VisibilityForward && VisibilityDirection != VisibilityReversed))
@@ -102,13 +103,19 @@ bool VisibilityOcclusion(float2 clipX, float2 clipY, float2 clipZ, float2 clipW)
 	const uint2 tileLo = uint2(clamp(floor(minPx), 0.0f, targetLast)) >> 2u;
 	const uint2 tileHi = uint2(clamp(floor(maxPx), 0.0f, targetLast)) >> 2u;
 	const uint2 size = tileHi - tileLo + 1u;
-	// A level at least as wide as the rectangle touches at most 2x2 blocks.
+	// Try the finer aligned footprint first. Coarsening it once is sufficient
+	// when either dimension spans three cells. Both paths still read at most 2x2.
 	const uint longest = max(size.x, size.y);
-	const uint level = uint(firstbithigh((longest - 1u) | 1u)) + (longest > 1u ? 1u : 0u);
+	uint level = uint(firstbithigh((longest - 1u) | 1u));
+	uint2 lo = tileLo >> level;
+	uint2 hi = tileHi >> level;
+	if (any(hi - lo > 1u)) {
+		++level;
+		lo >>= 1u;
+		hi >>= 1u;
+	}
 	if (level >= VisibilityMipCount)
 		return false;
-	const uint2 lo = tileLo >> level;
-	const uint2 hi = tileHi >> level;
 	const float4 samples = float4(VisibilityPyramid.Load(int3(lo, level)),
 		VisibilityPyramid.Load(int3(hi.x, lo.y, level)),
 		VisibilityPyramid.Load(int3(lo.x, hi.y, level)),
@@ -117,7 +124,14 @@ bool VisibilityOcclusion(float2 clipX, float2 clipY, float2 clipZ, float2 clipW)
 		return false;
 
 	const float2 depth = VisibilityQuotient(clipZ, clipW);
-	const float2 device = VisibilityDepthRange.x + depth * (VisibilityDepthRange.y - VisibilityDepthRange.x);
+	// The separate z and w intervals lose perspective correlation. Bound
+	// z/w = 1 + (z - w)/w with the existing clip-plane error allowance and
+	// intersect the two valid enclosures before applying the device-depth bias.
+	precise float2 anchored = 1.0f + VisibilityQuotient(clipFarResidual, clipW);
+	const float2 tightDepth = float2(max(depth.x, anchored.x), min(depth.y, anchored.y));
+	if (!all(isfinite(depth)) || !all(isfinite(anchored)) || tightDepth.x > tightDepth.y)
+		return false;
+	const float2 device = VisibilityDepthRange.x + tightDepth * (VisibilityDepthRange.y - VisibilityDepthRange.x);
 	// Covers division, viewport depth mapping and quantized depth comparison.
 	if (VisibilityDirection == VisibilityForward) {
 		const float farthest = max(max(samples.x, samples.y), max(samples.z, samples.w));
@@ -140,12 +154,8 @@ bool IsHidden(float3 low, float3 high, UtilityWorldRecord world)
 
 	const float4 extent = float4(max(abs(low), abs(high)), 1.0f);
 	precise float4 w = ComposeRow(CameraRow3, world);
-	precise float4 z = ComposeRow(CameraRow2, world);
 	const float wm = VisibilityMass(CameraRow3, world, extent);
-	const float zm = VisibilityMass(CameraRow2, world, extent);
-	precise float4 farPlane = z - w;
-	if (!VisibilityNegative(-w, low, high, wm) || !VisibilityNegative(-z, low, high, zm) ||
-		!VisibilityNegative(farPlane, low, high, zm + wm))
+	if (!VisibilityNegative(-w, low, high, wm))
 		return false;
 
 	precise float4 guardedW = VisibilityGuard * w;
@@ -154,7 +164,7 @@ bool IsHidden(float3 low, float3 high, UtilityWorldRecord world)
 	[branch] if (VisibilityFlags & VisibilitySide) {
 		precise float4 left = guardedW + x;
 		precise float4 right = guardedW - x;
-		if (VisibilityNegative(left, low, high, wm + xm) || VisibilityNegative(right, low, high, wm + xm))
+		if (VisibilityNegative(left, low, high, VisibilityGuard * wm + xm) || VisibilityNegative(right, low, high, VisibilityGuard * wm + xm))
 			return true;
 	}
 
@@ -163,14 +173,23 @@ bool IsHidden(float3 low, float3 high, UtilityWorldRecord world)
 	[branch] if (VisibilityFlags & VisibilitySide) {
 		precise float4 bottom = guardedW + y;
 		precise float4 top = guardedW - y;
-		if (VisibilityNegative(bottom, low, high, wm + ym) || VisibilityNegative(top, low, high, wm + ym))
+		if (VisibilityNegative(bottom, low, high, VisibilityGuard * wm + ym) || VisibilityNegative(top, low, high, VisibilityGuard * wm + ym))
 			return true;
 	}
-	bool hidden = false;
-	[branch] if (VisibilityFlags & VisibilityDepth)
-		hidden = VisibilityOcclusion(VisibilityInterval(x, low, high, xm), VisibilityInterval(y, low, high, ym),
-			VisibilityInterval(z, low, high, zm), VisibilityInterval(w, low, high, wm));
-	return hidden;
+	// XY rejection does not need the z clip interval. The depth path still
+	// needs the whole expanded box strictly inside both z planes.
+	[branch] if (VisibilityFlags & VisibilityDepth) {
+		precise float4 z = ComposeRow(CameraRow2, world);
+		const float zm = VisibilityMass(CameraRow2, world, extent);
+		precise float4 farPlane = z - w;
+		if (!VisibilityNegative(-z, low, high, zm) ||
+			!VisibilityNegative(farPlane, low, high, zm + wm))
+			return false;
+		return VisibilityOcclusion(VisibilityInterval(x, low, high, xm), VisibilityInterval(y, low, high, ym),
+			VisibilityInterval(z, low, high, zm), VisibilityInterval(w, low, high, wm),
+			VisibilityInterval(farPlane, low, high, zm + wm));
+	}
+	return false;
 }
 
 #endif

@@ -70,8 +70,53 @@ namespace UtilityWorldCapture
 	// remains observable for the rest of the process.
 	class ResourceLedger
 	{
+		struct Slot
+		{
+			std::atomic_uintptr_t key{};
+			ResourceEpoch epoch;
+		};
+
 	public:
+		// This borrows a process-lifetime ledger slot, not the D3D resource.
+		// The actual writer still updates the same ResourceEpoch in that slot.
+		class Borrow
+		{
+		public:
+			Borrow() = default;
+			[[nodiscard]] explicit operator bool() const noexcept { return slot_ != nullptr; }
+			[[nodiscard]] bool Contains(const ResourceEpoch* epoch) const noexcept
+			{
+				return slot_ && &slot_->epoch == epoch;
+			}
+			[[nodiscard]] bool Current(std::uintptr_t resource, std::uint64_t generation) const noexcept
+			{
+				return slot_ && !ledger_->Revoked() &&
+				       slot_->key.load(std::memory_order_acquire) == resource && slot_->epoch.Current(generation);
+			}
+
+		private:
+			friend class ResourceLedger;
+			Borrow(const ResourceLedger* ledger, const Slot* slot) noexcept : ledger_(ledger), slot_(slot) {}
+			const ResourceLedger* ledger_{};
+			const Slot* slot_{};
+		};
+
+		[[nodiscard]] Borrow FindBorrow(std::uintptr_t resource, bool enroll = false) noexcept
+		{
+			return Borrow(this, FindSlot(resource, enroll));
+		}
+
 		[[nodiscard]] ResourceEpoch* Find(std::uintptr_t resource, bool enroll = false) noexcept
+		{
+			auto* slot = FindSlot(resource, enroll);
+			return slot ? &slot->epoch : nullptr;
+		}
+
+		void Revoke() noexcept { revoked_.store(true, std::memory_order_release); }
+		[[nodiscard]] bool Revoked() const noexcept { return revoked_.load(std::memory_order_acquire); }
+
+	private:
+		[[nodiscard]] Slot* FindSlot(std::uintptr_t resource, bool enroll) noexcept
 		{
 			if (!resource || Revoked())
 				return nullptr;
@@ -82,7 +127,7 @@ namespace UtilityWorldCapture
 				if (enroll && !key)
 					slot.key.compare_exchange_strong(key, resource, std::memory_order_acq_rel);
 				if (key == resource || (enroll && !key))
-					return &slot.epoch;
+					return &slot;
 				if (!key)
 					return nullptr;
 			}
@@ -91,16 +136,7 @@ namespace UtilityWorldCapture
 			return nullptr;
 		}
 
-		void Revoke() noexcept { revoked_.store(true, std::memory_order_release); }
-		[[nodiscard]] bool Revoked() const noexcept { return revoked_.load(std::memory_order_acquire); }
-
-	private:
 		static constexpr std::size_t kSlots = 64;
-		struct Slot
-		{
-			std::atomic_uintptr_t key{};
-			ResourceEpoch epoch;
-		};
 		std::array<Slot, kSlots> slots_{};
 		std::atomic_bool revoked_{};
 	};

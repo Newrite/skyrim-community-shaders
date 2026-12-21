@@ -31,7 +31,8 @@ namespace FramePipeline::Detail
 		const auto mode = path == Path::Tagged ? ArgumentMode::Compact :
 		                  path == Path::Native ? ArgumentMode::NativePosition : ArgumentMode::ResidentPosition;
 		const PreparedArgs args{ buffer, mode, &trial.reader.OutputData(), trial.upload.get(), index, trial.ticket,
-			trial.scene.frame, trial.serial, trial.Settings().id, flags };
+			trial.scene.frame, trial.serial, trial.Settings().id, flags,
+			trial.reader.OutputData().stamp.frame, trial.depthEpoch, trial.ordinal };
 		const ArgumentAuthority authority{
 			[](void* data, ID3D11DeviceContext1* c) noexcept {
 				const auto& proof = *static_cast<const Authority*>(data);

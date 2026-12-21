@@ -2,6 +2,7 @@
 #include "Request.h"
 #include "Lifecycle.h"
 #include "Lighting/RigidLighting.h"
+#include "Lighting/SceneIndex.h"
 #include "Lighting/ChildSchedule.h"
 #include "Lighting/MaterialProbe.h"
 #include "Transport/StackObserver.h"
@@ -67,7 +68,7 @@ namespace FramePipeline::Detail
 					{ "retired", sources.retired }, { "written", sources.written }, { "byteCapped", sources.byteCapped },
 					{ "countCapped", sources.countCapped }, { "serialCapped", sources.serialCapped },
 					{ "positionScratchMiss", sources.positionScratchMiss }, { "compactPositions", sources.compactPositions }, { "capped", sources.capped },
-					{ "aliases", sources.aliases }, { "entries", sources.entries }, { "leasedBytes", sources.leasedBytes },
+					{ "aliases", sources.aliases }, { "entries", sources.entries }, { "leasedBytes", sources.leasedBytes }, { "payloadLimit", sources.payloadLimit },
 					{ "leasedSources", sources.leasedSources }, { "wideStride", sources.wideStride },
 					{ "enrollment", Histogram(sources.enrollment, [](auto n) { return Sources::EnrollmentNames[n]; }) }
 				} },
@@ -109,6 +110,7 @@ namespace FramePipeline::Detail
 		Json LightingStatus()
 		{
 			const auto lighting = Lighting::GetStatus();
+			const auto index = Lighting::SceneIndex::ReadStatus();
 			const auto child = Lighting::Child::ReadStatus();
 			const auto nativeCopies = Lighting::Child::leanNativeCopies.load();
 			const auto sourceRecompares = Lighting::Child::leanSourceRecompares.load();
@@ -133,6 +135,13 @@ namespace FramePipeline::Detail
 				{ "exact", lighting.exact }, { "early", lighting.early }, { "earlyConfirmed", lighting.earlyConfirmed },
 				{ "packed", lighting.packed }, { "resident", lighting.resident }, { "unsupported", lighting.unsupported },
 				{ "limited", lighting.limited }, { "childState", child.state }, { "children", std::move(children) },
+				{ "sceneIndex", {
+					{ "worlds", index.worlds }, { "observations", index.observations }, { "sealed", index.sealed },
+					{ "ready", index.ready }, { "missingSource", index.missingSource }, { "noSlot", index.noSlot },
+					{ "added", index.added }, { "materialChanges", index.materialChanges }, { "basisHits", index.basisHits },
+					{ "retired", index.retired }, { "ambiguous", index.ambiguous }, { "rejected", index.rejected },
+					{ "saturated", index.saturated }, { "resets", index.resets }
+				} },
 				{ "lean", {
 					{ "worlds", Lighting::Child::leanWorlds.load() },
 					{ "nativePayloadCopies", nativeCopies },
@@ -185,7 +194,7 @@ namespace FramePipeline::Detail
 				{ "frames", t.frames }, { "depth", t.depth }, { "sealed", t.sealed }, { "busy", t.busy },
 				{ "drawEntries", t.drawEntries }, { "records", t.records }, { "rejected", t.rejected },
 				{ "scanned", t.scanned }, { "guarded", t.guarded }, { "authority", t.authority },
-				{ "missingSource", t.missingSource }, { "badSource", t.badSource }, { "badLayout", t.badLayout },
+				{ "missingSource", t.missingSource }, { "filteredSource", t.filteredSource }, { "unprovedSource", t.unprovedSource }, { "badSource", t.badSource }, { "badLayout", t.badLayout },
 				{ "unavailable", t.unavailable }, { "appended", t.appended }, { "workerHit", t.workerHit },
 				{ "workerMiss", t.workerMiss }, { "planned", t.planned }, { "grouped", t.grouped },
 				{ "collisions", t.collisions }, { "stale", t.stale }, { "full", t.full }, { "saturated", t.saturated },
@@ -193,6 +202,13 @@ namespace FramePipeline::Detail
 				{ "pageCalls", t.pageCalls }, { "dispatched", t.dispatched }, { "uploadedBytes", t.uploadedBytes },
 				{ "rebased", t.rebased }, { "noCull", t.noCull }, { "side", t.side }, { "hiz", t.hiz },
 				{ "pyramidBuilds", t.pyramidBuilds }, { "pyramidSkips", t.pyramidSkips },
+				{ "pyramidCopies", t.pyramidCopies }, { "pyramidDispatches", t.pyramidDispatches },
+				{ "hizDeferredOwners", t.hizDeferredOwners }, { "hizNoAttemptScopes", t.hizNoAttemptScopes },
+				{ "projectedCrops", t.projectedCrops }, { "fallbackCrops", t.fallbackCrops },
+				{ "visibilityResource", t.visibilityResource }, { "visibilityViewport", t.visibilityViewport },
+				{ "visibilitySamples", t.visibilitySamples }, { "depthClipOff", t.depthClipOff },
+				{ "depthBias", t.depthBias }, { "slopeBias", t.slopeBias }, { "biasClamp", t.biasClamp },
+				{ "unsupportedDepthBias", t.unsupportedDepthBias },
 				{ "admissionDrops", t.admissionDrops }, { "proofMiss", t.proofMiss }, { "privatePairs", t.privatePairs },
 				{ "passed", t.passed }, { "noCoverage", t.noCoverage }, { "changedPixels", t.changedPixels },
 				{ "differentPixels", t.differentPixels }, { "draws", t.draws }, { "original", t.original },
@@ -232,7 +248,7 @@ namespace FramePipeline::Detail
 			Json out{
 				{ "requested", Requested() }, { "capture", UtilityWorldCapture::Enabled() },
 				{ "queued", status.queued }, { "rendering", status.rendering }, { "active", status.active },
-				{ "terminal", status.terminal },
+				{ "terminal", status.terminal }, { "pyramidReason", s.pyramidReason },
 				{ "reason", s.reason }, { "proof", s.proof }, { "verified", s.verified }, { "next", s.next },
 				{ "visibilityStatus", s.visibilityStatus }, { "tickHz", s.tickHz },
 				{ "id", o.id }, { "mode", kModes[static_cast<Word>(o.mode)] },
@@ -240,7 +256,7 @@ namespace FramePipeline::Detail
 				{ "visibility", kCull[static_cast<Word>(o.visibility)] }, { "seal", kSeal[static_cast<Word>(o.seal)] },
 				{ "async", o.background }, { "maxFrames", o.frames }, { "frames", s.totals.frames },
 				{ "scans", o.scans }, { "indexLimit", o.indexLimit }, { "cursor", o.cursor }, { "readback", o.readback },
-				{ "hoist", o.hoist }, { "packet", o.packet },
+				{ "hizMinOrdinal", o.hizMinOrdinal }, { "hoist", o.hoist }, { "packet", o.packet }, { "preview", o.UsesPreview() }, { "prefilter", o.prefilter },
 				{ "stamp", { { "frame", s.stamp.frame }, { "scene", s.stamp.scene }, { "device", s.stamp.device },
 					{ "arena", s.stamp.arena } } },
 				{ "totals", Statistics(s.totals) },
@@ -266,11 +282,35 @@ namespace FramePipeline::Detail
 					{ "outcomes", Histogram(s.atlas.outcomes, [](auto i) { return admissions[i]; }) }
 				} }
 			};
+			if (const auto& g = s.overlap; g.arm) {
+				const auto mean = [](Serial total, Serial samples) {
+					return samples ? static_cast<double>(total) / static_cast<double>(samples) : 0.0;
+				};
+				out["gpu"]["overlap"] = {
+					{ "arm", g.arm }, { "ageUnit", "ownerPrimaryPresentBoundaries" },
+					{ "ageBuckets", { "0", "1", "2", "3+" } },
+					{ "sealed", g.sealed }, { "retired", g.retired },
+					{ "inheritedRetired", g.inheritedRetired }, { "inheritedAtStart", g.inheritedAtStart },
+					{ "pending", g.pending }, { "depthSamples", g.depthSamples }, { "maxDepth", g.maxDepth },
+					{ "meanDepthBeforePoll", mean(g.depthSum, g.depthSamples) },
+					{ "ageSamples", g.ageSamples }, { "maxAgeBeforePoll", g.maxAge },
+					{ "meanAgeBeforePoll", mean(g.ageSum, g.ageSamples) },
+					{ "firstPollAge", g.firstPollAge }, { "retireAge", g.retireAge },
+					{ "readyWithoutPendingAge", g.readyWithoutPendingAge },
+					{ "readyAfterPendingAge", g.readyAfterPendingAge }, { "lastPendingAge", g.lastPendingAge },
+					{ "sealedAfterPendingPoll", g.sealedAfterPendingPoll }, { "invalidSamples", g.invalidSamples }
+				};
+			}
 			out["owners"] = {
 				{ "status", s.owners },
 				{ "buckets", s.preview.buckets }, { "empty", s.preview.empty }, { "denied", s.preview.denied },
 				{ "nested", s.preview.nested }, { "clipped", s.preview.clipped }, { "slots", s.preview.slots },
 				{ "shape", s.preview.shape }, { "source", s.preview.source }, { "knownResident", s.preview.knownResident },
+				{ "sourceMeshMismatch", s.preview.sourceMeshMismatch }, { "sourcePositionMissing", s.preview.sourcePositionMissing },
+				{ "sourceStrideUnsupported", s.preview.sourceStrideUnsupported }, { "sourceCountsUnsupported", s.preview.sourceCountsUnsupported },
+				{ "sourceMeshOversize", s.preview.sourceMeshOversize }, { "sourceQualifiedMissing", s.preview.sourceQualifiedMissing },
+				{ "sourceMissingWithin6144", s.preview.sourceMissingWithin6144 }, { "sourceMissingWithin12288", s.preview.sourceMissingWithin12288 },
+				{ "sourceMissingDistinct", s.preview.sourceMissingDistinct }, { "sourceMissingDistinctClipped", s.preview.sourceMissingDistinctClipped },
 				{ "setup", s.preview.setup }, { "changed", s.preview.changed }, { "matching", s.preview.matching },
 				{ "confirmed", s.preview.confirmed }, { "unmatched", s.preview.unmatched },
 				{ "exactWorld", s.preview.exactWorld }, { "earlySource", s.preview.earlySource },
@@ -314,7 +354,7 @@ namespace FramePipeline::Detail
 					{ "maxIndices", parity.ticket.maxIndices }, { "readbackPresents", parity.ticket.readbackPresents }
 				} },
 				{ "region", {
-					{ "x", parity.region.x }, { "y", parity.region.y }, { "side", parity.region.side },
+					{ "x", parity.region.x }, { "y", parity.region.y }, { "side", parity.region.side }, { "focused", parity.region.focused },
 					{ "shiftedViewport", {
 						{ "x", parity.region.shifted.x }, { "y", parity.region.shifted.y },
 						{ "width", parity.region.shifted.width }, { "height", parity.region.shifted.height },
@@ -326,6 +366,8 @@ namespace FramePipeline::Detail
 				{ "phase", static_cast<Word>(s.arguments.phase) }, { "reason", static_cast<Word>(s.arguments.reason) },
 				{ "frame", s.arguments.frame }, { "present", s.arguments.present }, { "token", s.arguments.token },
 				{ "effectiveFlags", s.arguments.effectiveFlags }, { "copyBytes", s.arguments.copyBytes },
+				{ "planFrame", s.arguments.planFrame }, { "depthEpoch", s.arguments.depthEpoch },
+				{ "prepareOrdinal", s.arguments.prepareOrdinal },
 				{ "usefulBytes", s.arguments.usefulBytes }, { "polls", s.arguments.polls },
 				{ "plannedOwners", s.arguments.totals.plannedOwners },
 				{ "residentOwners", s.arguments.totals.residentOwners },
@@ -381,6 +423,8 @@ namespace FramePipeline
 			const auto options = Parse(args);
 			if (!options)
 				return { { "error", "Unknown or malformed frame pipeline options" } };
+			if (options->preview && !Owners::Requested())
+				return { { "error", "Owner preview needs FramePipelineUtilityOwners.enable" } };
 			if (options->packet && !Owners::Requested())
 				return { { "error", "Packet verification needs FramePipelineUtilityOwners.enable" } };
 			if (const auto* error = Requests().Start(*options, now, generation.load(), snapshot))

@@ -3,6 +3,7 @@
 #include "Shaders/Bytecode.h"
 #include "Utils/D3D.h"
 
+#include <filesystem>
 #include <new>
 
 namespace FramePipeline
@@ -328,21 +329,28 @@ namespace FramePipeline
 		device_ = device;
 		context_ = context;
 		owner = GetCurrentThreadId();
+		std::error_code error;
+		observeOverlap = std::filesystem::is_regular_file(
+			"Data/SKSE/Plugins/CommunityShaders/FramePipelineUtilityOverlap.observe", error);
 		return true;
 	}
 
-	bool GpuPool::Collect(Residency::Atlas& atlas) noexcept
+	bool GpuPool::Collect(Residency::Atlas& atlas, Timeline::Serial boundary) noexcept
 	{
 		if (!owner || GetCurrentThreadId() != owner || current)
 			return false;
+		if (observeOverlap && timeline.Healthy())
+			overlap.Collect(boundary);
 		const auto completed = timeline.Status().completed;
 		if (!timeline.Collect([&](Timeline::Ticket ticket) noexcept {
 			BOOL done = FALSE;
 			const auto result = context_->GetData(events[ticket.slot].Get(), &done, sizeof(done),
 				D3D11_ASYNC_GETDATA_DONOTFLUSH);
-			if (result == S_FALSE || (result == S_OK && !done))
-				return Timeline::Poll::Pending;
-			return result == S_OK ? Timeline::Poll::Ready : Timeline::Poll::Error;
+			const auto poll = result == S_FALSE || (result == S_OK && !done) ? Timeline::Poll::Pending :
+			                  result == S_OK ? Timeline::Poll::Ready : Timeline::Poll::Error;
+			if (observeOverlap)
+				overlap.Observe(ticket, boundary, poll);
+			return poll;
 		}))
 			return false;
 		return completed == timeline.Status().completed || atlas.Reclaim(timeline.Status().completed);
@@ -375,14 +383,17 @@ namespace FramePipeline
 		return page.get();
 	}
 
-	bool GpuPool::Seal(Timeline::Ticket ticket) noexcept
+	bool GpuPool::Seal(Timeline::Ticket ticket, Timeline::Serial boundary) noexcept
 	{
 		if (!owner || GetCurrentThreadId() != owner || !ticket || current != ticket)
 			return false;
 		current = {};
 		return timeline.Finish(ticket, [&](Timeline::Ticket issued) noexcept {
 			context_->End(events[issued.slot].Get());
-			return device_->GetDeviceRemovedReason() == S_OK;
+			const bool accepted = device_->GetDeviceRemovedReason() == S_OK;
+			if (observeOverlap && accepted)
+				overlap.Seal(issued, boundary);
+			return accepted;
 		});
 	}
 }

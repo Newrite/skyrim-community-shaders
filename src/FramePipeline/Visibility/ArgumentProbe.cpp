@@ -85,6 +85,9 @@ namespace FramePipeline::Visibility
 		report_.present = request.lastSuccessfulPresent;
 		report_.token = request.token;
 		report_.effectiveFlags = request.effectiveFlags;
+		report_.planFrame = request.planFrame;
+		report_.depthEpoch = request.depthEpoch;
+		report_.prepareOrdinal = request.prepareOrdinal;
 		if (!request.source || !request.plan || !request.upload || !request.ticket || !request.frame || !request.token ||
 			request.lastSuccessfulPresent < lastPoll_ || !authority.current || !authority.scope)
 			return Reject(ArgumentReason::Request);

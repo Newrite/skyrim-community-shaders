@@ -50,6 +50,7 @@ namespace UtilityFrame
 		struct Local
 		{
 			Sequence sequence;
+			Words projection;
 			ID3D11DeviceContext* context{};
 			ID3D11Resource* resource{};
 			const void* returnSlot{};
@@ -328,7 +329,6 @@ namespace UtilityFrame
 		const bool eligible = returnSlot && reinterpret_cast<std::uintptr_t>(returnPC) == image + kMapReturn &&
 		                      type == D3D11_MAP_WRITE_DISCARD && !flags && MatchingCall(context, resource, subresource) &&
 		                      !local.sequence.InFlight();
-		Words projection{};
 		if (eligible) {
 			if (!ProducerIntact()) {
 				Disable("producerChanged");
@@ -344,13 +344,13 @@ namespace UtilityFrame
 				return 0;
 			}
 			const auto stackSource = reinterpret_cast<std::uintptr_t>(returnSlot) + kProjectionFromReturnSlot;
-			std::memcpy(projection.data(), reinterpret_cast<const void*>(stackSource), sizeof(projection));
+			std::memcpy(local.projection.data(), reinterpret_cast<const void*>(stackSource), sizeof(local.projection));
 			lastResource.store(resource, std::memory_order_release);
 			local.context = context;
 			local.resource = resource;
 			local.returnSlot = returnSlot;
 		}
-		return local.sequence.BeginMap(change, eligible, eligible && Finite(projection));
+		return local.sequence.BeginMap(change, eligible, eligible && Finite(local.projection));
 	}
 
 	void AfterMap(std::uint64_t ticket, ID3D11DeviceContext* context, ID3D11Resource* resource, bool mapped) noexcept
@@ -402,6 +402,15 @@ namespace UtilityFrame
 			return false;
 		const auto epoch = Epoch();
 		return local.sequence.Matches(epoch) && MatchingCall(context, buffer, 0) && Epoch() == epoch;
+	}
+
+	bool ReadProjection(ID3D11DeviceContext* context, ID3D11Buffer* frame, std::uint64_t epoch,
+		Words& out) noexcept
+	{
+		if (!epoch || Epoch() != epoch || !Matches(context, frame))
+			return false;
+		out = local.projection;
+		return Epoch() == epoch;
 	}
 
 	std::uint64_t Epoch() noexcept { return generation.load(std::memory_order_acquire); }

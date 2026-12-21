@@ -32,10 +32,7 @@ bool PacketRootOutside(uint packet, uint4 range)
 	// even when signed terms cancel to a small world-space endpoint in this root.
 	const float4 m = float4(root.mass, 1.0f);
 	const float wm = dot(abs(CameraRow3), m);
-	const float zm = dot(abs(CameraRow2), m);
-	if (!VisibilityNegative(-CameraRow3, root.low, root.high, wm) ||
-		!VisibilityNegative(-CameraRow2, root.low, root.high, zm) ||
-		!VisibilityNegative(CameraRow2 - CameraRow3, root.low, root.high, zm + wm))
+	if (!VisibilityNegative(-CameraRow3, root.low, root.high, wm))
 		return false;
 
 	precise float4 guarded = VisibilityGuard * CameraRow3;
@@ -52,9 +49,15 @@ bool PacketRootOutside(uint packet, uint4 range)
 			return true;
 	}
 	[branch] if (VisibilityFlags & VisibilityDepth) {
+		const float zm = dot(abs(CameraRow2), m);
+		precise float4 farPlane = CameraRow2 - CameraRow3;
+		if (!VisibilityNegative(-CameraRow2, root.low, root.high, zm) ||
+			!VisibilityNegative(farPlane, root.low, root.high, zm + wm))
+			return false;
 		return VisibilityOcclusion(VisibilityInterval(CameraRow0, root.low, root.high, xm),
 			VisibilityInterval(CameraRow1, root.low, root.high, ym), VisibilityInterval(CameraRow2, root.low, root.high, zm),
-			VisibilityInterval(CameraRow3, root.low, root.high, wm));
+			VisibilityInterval(CameraRow3, root.low, root.high, wm),
+			VisibilityInterval(farPlane, root.low, root.high, zm + wm));
 	}
 	return false;
 }
