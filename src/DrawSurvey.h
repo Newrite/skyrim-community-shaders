@@ -1,5 +1,7 @@
 #pragma once
 
+#include "FramePipeline/Transport/StackObserver.h"
+
 #include <atomic>
 #include <nlohmann/json_fwd.hpp>
 
@@ -10,8 +12,11 @@ namespace DrawSurvey
 	bool EnabledAtStartup();
 	bool Installed() noexcept;
 	bool WaterInstalled() noexcept;
+	FramePipeline::Transport::StackObserver::Profile StackProfile() noexcept;
+	void ObserveStack(FramePipeline::Transport::StackObserver::Stage stage, ID3D11DeviceContext* context,
+		std::int32_t providerResult = FramePipeline::Transport::StackObserver::kUnknownResult) noexcept;
 	void Install(ID3D11DeviceContext* ctx);
-	bool InstallIndexed(ID3D11DeviceContext* ctx);
+	bool InstallIndexed(ID3D11DeviceContext* ctx, bool utilityOnly = false, bool bridgeWater = false);
 	bool Busy() noexcept;
 	void EndFrame();
 	void BeginFrame();

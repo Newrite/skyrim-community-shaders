@@ -921,6 +921,13 @@ namespace WaterBatch
 	bool Busy() noexcept { return Automatic() || busy.load(std::memory_order_acquire) || request.load(std::memory_order_acquire) != Run::Off; }
 	bool Active() noexcept { return run != Run::Off; }
 
+	bool UtilityDisjoint(Context* context) noexcept
+	{
+		return !WaterNative::scopeDepth && !consumed.count && !auditDraws && !internal &&
+		       !queries && !mirror.count && !gridAudit && !Proof() && run != Run::ProofZero &&
+		       (!Active() || context == immediate);
+	}
+
 	void BeginFrame(Context* c)
 	{
 		if (!c)

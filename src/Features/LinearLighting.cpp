@@ -264,7 +264,9 @@ void LinearLighting::ModifySharedLighting(SharedLighting& lighting)
 {
 	if (!IsLinearLightingActive())
 		return;
-	lighting.directional.color = LightColorToWorking(lighting.directionalLight);
+	// State has already copied the known directional light before the load can replace it.
+	if (!lighting.directionalColorInWorkingSpace)
+		lighting.directional.color = SRGBToWorking(lighting.directional.color);
 	lighting.sun.color = SRGBToWorking(lighting.sun.color);
 	for (auto* moon : { &lighting.masser, &lighting.secunda }) {
 		moon->color = SRGBToWorking(moon->color);
@@ -327,12 +329,22 @@ RE::NiColor LinearLighting::LightColorToWorking(const RE::NiLight* light, bool e
 
 bool LinearLighting::IsSunlightOverridden(const RE::NiLight* light) const
 {
-	return light && light == workingSunlight && light->GetLightRuntimeData().diffuse == workingSunlightColor;
+	return light && light == workingSunlight && IsSunlightOverridden(light, light->GetLightRuntimeData().diffuse);
+}
+
+bool LinearLighting::IsSunlightOverridden(const RE::NiLight* light, const RE::NiColor& diffuse) const
+{
+	return light && light == workingSunlight && diffuse == workingSunlightColor;
 }
 
 float LinearLighting::GetSunlightScale(const RE::NiLight* light) const
 {
-	if (IsSunlightOverridden(light))
+	return GetSunlightScale(IsSunlightOverridden(light));
+}
+
+float LinearLighting::GetSunlightScale(bool overridden) const
+{
+	if (overridden)
 		return 1.0f;
 	const auto* imageSpaceManager = globals::game::imageSpaceManager;
 	return imageSpaceManager ? imageSpaceManager->GetRuntimeData().data.baseData.hdr.sunlightScale : 1.0f;

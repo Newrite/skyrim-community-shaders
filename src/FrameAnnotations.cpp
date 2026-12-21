@@ -1,6 +1,8 @@
 #include "FrameAnnotations.h"
 
 #include "DrawSurvey.h"
+#include "UtilityWorldCapture.h"
+#include "FramePipeline/Owners/UtilityPreview.h"
 #include "State.h"
 #include "Util.h"
 
@@ -45,7 +47,14 @@ namespace FrameAnnotations
 				globals::state->BeginPerfEvent(passName);
 			}
 
-			func(shader, pass, renderFlags);
+			if constexpr (ShaderType == RE::BSShader::Type::Utility) {
+				const UtilityWorldCapture::Setup capture(shader, pass, _ReturnAddress());
+				if (UtilityWorldCapture::thread.depthEpoch)
+					FramePipeline::Owners::Setup(shader, pass, renderFlags, _ReturnAddress());
+				func(shader, pass, renderFlags);
+			} else {
+				func(shader, pass, renderFlags);
+			}
 		}
 
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -56,10 +65,15 @@ namespace FrameAnnotations
 	{
 		static void thunk(RE::BSShader* shader, RE::BSRenderPass* pass, uint32_t renderFlags)
 		{
+			if constexpr (ShaderType == RE::BSShader::Type::Utility)
+				UtilityWorldCapture::Restore();
 			func(shader, pass, renderFlags);
 
-			if constexpr (ShaderType == RE::BSShader::Type::Utility)
+			if constexpr (ShaderType == RE::BSShader::Type::Utility) {
+				if (UtilityWorldCapture::thread.depthEpoch)
+					FramePipeline::Owners::Restored(pass, _ReturnAddress());
 				DrawSurvey::EndUtilityTag(pass);
+			}
 
 			if (globals::state->AnnotateDraws()) {
 				globals::state->EndPerfEvent();
@@ -343,7 +357,7 @@ namespace FrameAnnotations
 
 	void OnPostPostLoad()
 	{
-		if (globals::state->frameAnnotations || DrawSurvey::EnabledAtStartup()) {
+		if (UtilityWorldCapture::Install() || globals::state->frameAnnotations || DrawSurvey::EnabledAtStartup()) {
 			stl::write_vfunc<0x6, BSShader_SetupGeometry<RE::BSShader::Type::Utility>>(RE::VTABLE_BSUtilityShader[0]);
 			stl::write_vfunc<0x7, BSShader_RestoreGeometry<RE::BSShader::Type::Utility>>(RE::VTABLE_BSUtilityShader[0]);
 		}

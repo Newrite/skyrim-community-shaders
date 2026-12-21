@@ -4,18 +4,94 @@
 #include <cmath>
 #include <dxgi.h>
 #include <dxgi1_3.h>
+#include <filesystem>
 
 #include "../../Deferred.h"
+#include "../../DrawSurvey.h"
 #include "../../Hooks.h"
 #include "../../State.h"
 #include "../../Util.h"
+#include "../Effects11.h"
 #include "../Upscaling.h"
+#include "../PostProcessing/RasterPass.h"
 #include "DX12SwapChain.h"
 #include "Utils/Logging.h"
 
 namespace
 {
 	constexpr UINT NVIDIA_VENDOR_ID = 0x10DE;
+
+	bool DirectDLSSAtStartup()
+	{
+		static const bool enabled = [] {
+			if (REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97)
+				return false;
+			try {
+				std::error_code error;
+				return std::filesystem::exists("Data/SKSE/Plugins/CommunityShaders/DLSSDirectColor.enable", error) && !error;
+			} catch (...) {
+				return false;
+			}
+		}();
+		return enabled;
+	}
+
+	bool ViewsColor(ID3D11View* view, ID3D11Resource* color)
+	{
+		if (!view)
+			return false;
+		winrt::com_ptr<ID3D11Resource> resource;
+		view->GetResource(resource.put());
+		return resource.get() == color;
+	}
+
+	bool CanBindDLSSColor(ID3D11DeviceContext* context, ID3D11Resource* color, UINT uavCount)
+	{
+		winrt::com_ptr<ID3D11Predicate> predicate;
+		context->GetPredication(predicate.put(), nullptr);
+		if (predicate)
+			return false;
+		const auto stageAliases = [&](auto get) {
+			std::array<ID3D11ShaderResourceView*, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> views{};
+			(context->*get)(0, static_cast<UINT>(views.size()), views.data());
+			bool alias = false;
+			for (auto* view : views) {
+				if (view) {
+					alias = alias || ViewsColor(view, color);
+					view->Release();
+				}
+			}
+			return alias;
+		};
+		if (stageAliases(&ID3D11DeviceContext::VSGetShaderResources) ||
+			stageAliases(&ID3D11DeviceContext::HSGetShaderResources) ||
+			stageAliases(&ID3D11DeviceContext::DSGetShaderResources) ||
+			stageAliases(&ID3D11DeviceContext::GSGetShaderResources) ||
+			stageAliases(&ID3D11DeviceContext::PSGetShaderResources) ||
+			stageAliases(&ID3D11DeviceContext::CSGetShaderResources))
+			return false;
+
+		std::array<ID3D11UnorderedAccessView*, D3D11_1_UAV_SLOT_COUNT> uavs{};
+		context->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, uavCount, uavs.data());
+		bool alias = false;
+		for (auto*& view : uavs) {
+			if (view) {
+				alias = true;
+				view->Release();
+				view = nullptr;
+			}
+		}
+		if (alias)
+			return false;
+		context->CSGetUnorderedAccessViews(0, uavCount, uavs.data());
+		for (auto* view : uavs) {
+			if (view) {
+				alias = alias || ViewsColor(view, color);
+				view->Release();
+			}
+		}
+		return !alias;
+	}
 }
 
 void LoggingCallback(sl::LogType type, const char* msg)
@@ -356,7 +432,7 @@ bool Streamline::CheckFrameConstants(sl::ViewportHandle p_viewport)
 	auto& upscaling = globals::features::upscaling;
 	auto jitter = upscaling.jitter;
 	slConstants.jitterOffset = { -jitter.x, -jitter.y };
-	slConstants.reset = globals::state->ShouldResetHistory() ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+	slConstants.reset = (globals::state->ShouldResetHistory() || resetDLSSAfterDirectFailure) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 
 	slConstants.mvecScale = { 1.0f, 1.0f };
 	slConstants.motionVectors3D = sl::Boolean::eFalse;
@@ -397,7 +473,7 @@ bool Streamline::IsRTXAndBelow40Series(IDXGIAdapter* a_adapter)
 	return false;
 }
 
-void Streamline::SetDLSSOptions(sl::ViewportHandle p_viewport, uint32_t width)
+bool Streamline::SetDLSSOptions(sl::ViewportHandle p_viewport, uint32_t width)
 {
 	sl::DLSSOptions dlssOptions{};
 
@@ -479,17 +555,19 @@ void Streamline::SetDLSSOptions(sl::ViewportHandle p_viewport, uint32_t width)
 
 	if (SL_FAILED(result, slDLSSSetOptions(p_viewport, dlssOptions))) {
 		logger::critical("[Streamline] Could not enable DLSS");
+		return false;
 	}
+	return true;
 }
 
-void Streamline::EvaluateDLSS(sl::ViewportHandle vp,
+Streamline::DLSSResult Streamline::EvaluateDLSS(sl::ViewportHandle vp,
 	ID3D11Resource* colorIn, ID3D11Resource* colorOut, ID3D11Resource* depth,
 	ID3D11Resource* mvec, ID3D11Resource* reactiveMask, ID3D11Resource* transparencyMask,
-	const sl::Extent& extentIn, const sl::Extent& extentOut, uint32_t outputWidth)
+	const sl::Extent& extentIn, const sl::Extent& extentOut, uint32_t outputWidth, bool requireValidTags)
 {
 	// Minimizing the window shrinks the engine's targets to 8x8, which NGX rejects (eErrorNGXFailed)
 	if (extentIn.width < 16 || extentIn.height < 16 || extentOut.width < 16 || extentOut.height < 16)
-		return;
+		return DLSSResult::NotIssued;
 
 	auto context = globals::d3d::context;
 
@@ -501,7 +579,7 @@ void Streamline::EvaluateDLSS(sl::ViewportHandle vp,
 	sl::Resource transparencyMaskRes = { sl::ResourceType::eTex2d, transparencyMask, 0 };
 
 	if (!CheckFrameConstants(vp))
-		return;
+		return DLSSResult::NotIssued;
 
 	const bool emitPCLMarkers =
 		globals::features::upscaling.settings.reflexUseMarkersToOptimize &&
@@ -523,7 +601,9 @@ void Streamline::EvaluateDLSS(sl::ViewportHandle vp,
 		}
 	};
 
-	SetDLSSOptions(vp, outputWidth);
+	const bool optionsSet = SetDLSSOptions(vp, outputWidth);
+	if (requireValidTags && !optionsSet)
+		return DLSSResult::NotIssued;
 
 	sl::ResourceTag tags[] = {
 		{ &colorInRes, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eOnlyValidNow, &extentIn },
@@ -534,7 +614,9 @@ void Streamline::EvaluateDLSS(sl::ViewportHandle vp,
 		{ &transparencyMaskRes, sl::kBufferTypeTransparencyHint, sl::ResourceLifecycle::eValidUntilPresent, &extentIn }
 	};
 
-	slSetTag(vp, tags, _countof(tags), context);
+	const auto tagged = slSetTag(vp, tags, _countof(tags), context);
+	if (requireValidTags && tagged != sl::Result::eOk)
+		return DLSSResult::NotIssued;
 
 	sl::ViewportHandle view(vp);
 	const sl::BaseStructure* inputs[] = { &view };
@@ -545,6 +627,8 @@ void Streamline::EvaluateDLSS(sl::ViewportHandle vp,
 
 	emitPCLMarker(sl::PCLMarker::eRenderSubmitStart, "DLSS-EvaluateStart", 0);
 	sl::Result evalResult = slEvaluateFeature(sl::kFeatureDLSS, *frameToken, inputs, _countof(inputs), context);
+	DrawSurvey::ObserveStack(FramePipeline::Transport::StackObserver::Stage::Evaluate, context,
+		static_cast<std::int32_t>(evalResult));
 	emitPCLMarker(sl::PCLMarker::eRenderSubmitEnd, "DLSS-EvaluateEnd", 1);
 
 	if (state->frameAnnotations)
@@ -554,10 +638,90 @@ void Streamline::EvaluateDLSS(sl::ViewportHandle vp,
 		static Util::OnceFlag evalErrorLogged;
 		if (evalErrorLogged.First())
 			logger::error("[Streamline] slEvaluateFeature failed result={}", (int)evalResult);
+		return DLSSResult::Failed;
 	}
+	resetDLSSAfterDirectFailure = false;
+	return DLSSResult::Succeeded;
 }
 
-void Streamline::Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_reactiveMask, ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_motionVectors)
+const char* Streamline::CheckDirectColor(ID3D11Texture2D* main, ID3D11RenderTargetView* targetView, ID3D11UnorderedAccessView* outputView,
+	const sl::Extent& input, const sl::Extent& output)
+{
+	constexpr uint64_t kInputByteLimit = 32u * 1024u * 1024u;
+	if (!main || !targetView || !outputView || input.width < 16 || input.height < 16 ||
+		input.width > output.width || input.height > output.height ||
+		(input.width == output.width && input.height == output.height) ||
+		uint64_t(input.width) * input.height * 8u > kInputByteLimit)
+		return "extent or missing MAIN view";
+
+	auto* context = globals::d3d::context;
+	D3D11_TEXTURE2D_DESC desc{};
+	main->GetDesc(&desc);
+	constexpr UINT kNativeBindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+	const bool typedColor = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+	                        desc.Format == DXGI_FORMAT_R11G11B10_FLOAT || desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM;
+	if (desc.Width != output.width || desc.Height != output.height || !typedColor ||
+		desc.MipLevels != 1 || desc.ArraySize != 1 || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality != 0 ||
+		desc.Usage != D3D11_USAGE_DEFAULT || desc.MiscFlags != 0 || desc.CPUAccessFlags != 0 ||
+		(desc.BindFlags & kNativeBindFlags) != kNativeBindFlags)
+		return "MAIN texture layout";
+	D3D11_RENDER_TARGET_VIEW_DESC targetDesc{};
+	D3D11_UNORDERED_ACCESS_VIEW_DESC outputDesc{};
+	targetView->GetDesc(&targetDesc);
+	outputView->GetDesc(&outputDesc);
+	if (targetDesc.Format != desc.Format || targetDesc.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || targetDesc.Texture2D.MipSlice != 0 ||
+		outputDesc.Format != desc.Format || outputDesc.ViewDimension != D3D11_UAV_DIMENSION_TEXTURE2D || outputDesc.Texture2D.MipSlice != 0 ||
+		!ViewsColor(targetView, main) || !ViewsColor(outputView, main))
+		return "MAIN view identity or format";
+
+	winrt::com_ptr<ID3D11Device> device;
+	winrt::com_ptr<ID3D11Device> mainDevice;
+	context->GetDevice(device.put());
+	main->GetDevice(mainDevice.put());
+	if (!device || mainDevice.get() != device.get() || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+		return "device or context owner";
+	const UINT uavCount = device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1 ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
+	if (!CanBindDLSSColor(context, main, uavCount))
+		return "predication or occupied MAIN binding";
+
+	try {
+		if (!directColorRecoveryPS)
+			directColorRecoveryPS.attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data/Shaders/ISBasicCopy.hlsl", { { "PSHADER", "" } }, "ps_5_0")));
+		if (!directColorRecoveryPS || !globals::features::upscaling.GetUpscaleVS() ||
+			!globals::features::upscaling.upscaleRasterizerState || !globals::deferred->linearSampler) {
+			directColorDisabled = true;
+			return "recovery graphics state unavailable";
+		}
+		if (!directColorInput || directColorInput->desc.Width != input.width ||
+			directColorInput->desc.Height != input.height || directColorInput->desc.Format != desc.Format) {
+			const D3D11_TEXTURE2D_DESC inputDesc{
+				.Width = input.width,
+				.Height = input.height,
+				.MipLevels = 1,
+				.ArraySize = 1,
+				.Format = desc.Format,
+				.SampleDesc = { 1, 0 },
+				.Usage = D3D11_USAGE_DEFAULT,
+				.BindFlags = D3D11_BIND_SHADER_RESOURCE
+			};
+			auto texture = std::make_unique<Texture2D>(inputDesc, "Upscaling::DLSSDirectInput");
+			D3D11_SHADER_RESOURCE_VIEW_DESC viewDesc{};
+			viewDesc.Format = desc.Format;
+			viewDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+			viewDesc.Texture2D.MipLevels = 1;
+			texture->CreateSRV(viewDesc);
+			directColorInput = std::move(texture);
+		}
+	} catch (...) {
+		directColorDisabled = true;
+		return "private input allocation failed";
+	}
+	winrt::com_ptr<ID3D11Device> stagedDevice;
+	directColorInput->resource->GetDevice(stagedDevice.put());
+	return stagedDevice.get() == device.get() ? nullptr : "private input device";
+}
+
+bool Streamline::Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_reactiveMask, ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_motionVectors)
 {
 	auto renderer = globals::game::renderer;
 	auto& depthTexture = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
@@ -565,19 +729,86 @@ void Streamline::Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_r
 	float2 screenSize{ (float)globals::game::graphicsState->screenWidth, (float)globals::game::graphicsState->screenHeight };
 	auto renderSize = Util::ConvertToDynamic(screenSize);
 
-	// DLSS input and output must not alias. Always write to the intermediate texture,
-	// then either sharpen or copy the result back to kMAIN.
 	auto& upscaling = globals::features::upscaling;
-	ID3D11Resource* colorOut =
-		upscaling.sharpenerTexture ? upscaling.sharpenerTexture->resource.get() : a_upscalingTexture;
-
 	sl::Extent extentIn{ 0, 0, (uint)renderSize.x, (uint)renderSize.y };
 	sl::Extent extentOut{ 0, 0, (uint)screenSize.x, (uint)screenSize.y };
+	ID3D11Texture2D* nativeColor = nullptr;
+	ID3D11RenderTargetView* nativeRTV = nullptr;
+	bool directColor = false;
+	if (DirectDLSSAtStartup() && !directColorDisabled) {
+		auto& main = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
+		nativeColor = REX::W32::AsReal(main.texture);
+		nativeRTV = REX::W32::AsReal(main.RTV);
+		++directColorChecks;
+		const bool routeOK = a_upscalingTexture == nativeColor && a_motionVectors && a_motionVectors != nativeColor &&
+		                     a_reactiveMask && a_reactiveMask != nativeColor &&
+		                     a_transparencyCompositionMask && a_transparencyCompositionMask != nativeColor &&
+		                     depthTexture.texture && REX::W32::AsReal(depthTexture.texture) != nativeColor &&
+		                     !(upscaling.settings.sharpnessEnabledDLSS && upscaling.settings.sharpnessDLSS > 0.0f) &&
+		                     !upscaling.IsFrameGenerationDx12PathActive() && !upscaling.ShouldUseFrameGenerationThisFrame() &&
+		                     !globals::features::effects11.loaded &&
+		                     !globals::state->permutationData.RenderToUI && !globals::state->IsMainOrLoadingMenuOpen();
+		const char* reason = routeOK ?
+		                         CheckDirectColor(nativeColor, nativeRTV, REX::W32::AsReal(main.UAV), extentIn, extentOut) :
+		                         "caller, resource identity, sharpening, FG, Effects11 or menu";
+		directColor = !reason;
+		if (reason) {
+			++directColorDenials;
+			if (directColorDenials == 1 || directColorChecks % 512 == 0 || directColorDisabled)
+				logger::info("DLSSDirectColor checks={} denials={} reason={}", directColorChecks, directColorDenials, reason);
+		}
+	}
+	if (directColor) {
+		auto* context = globals::d3d::context;
+		context->OMSetRenderTargets(0, nullptr, nullptr);
+		globals::game::stateUpdateFlags->set(RE::BSGraphics::ShaderFlags::DIRTY_RENDERTARGET);
+		const D3D11_BOX crop{ 0, 0, 0, extentIn.width, extentIn.height, 1 };
+		context->CopySubresourceRegion(directColorInput->resource.get(), 0, 0, 0, 0, nativeColor, 0, &crop);
+		const auto result = EvaluateDLSS(viewport,
+			directColorInput->resource.get(), nativeColor, REX::W32::AsReal(depthTexture.texture),
+			a_motionVectors, a_reactiveMask, a_transparencyCompositionMask, extentIn, extentOut, extentOut.width, true);
+		if (result == DLSSResult::Succeeded) {
+			if (++directColorSuccesses == 1 || directColorSuccesses % 512 == 0) {
+				logger::info("DLSSDirectColor checks={} denials={} nativeOutputs={} failedEvaluations={} format={} input={}x{} output={}x{}",
+					directColorChecks, directColorDenials, directColorSuccesses, directColorFailures,
+					static_cast<uint32_t>(directColorInput->desc.Format), extentIn.width, extentIn.height, extentOut.width, extentOut.height);
+			}
+			return true;
+		}
+		directColorDisabled = true;
+		if (result == DLSSResult::Failed) {
+			++directColorFailures;
+			resetDLSSAfterDirectFailure = true;
+			logger::warn("DLSSDirectColor nativeOutputs={} failedEvaluations={}. Resolving the current frame with linear sampling and returning to the original route.",
+				directColorSuccesses, directColorFailures);
+			PostProcessingRaster::RasterPass pass(context, 1, 1);
+			auto* source = directColorInput->srv.get();
+			auto* sampler = globals::deferred->linearSampler;
+			context->SetPredication(nullptr, FALSE);
+			context->RSSetState(upscaling.upscaleRasterizerState.get());
+			context->PSSetShaderResources(0, 1, &source);
+			context->PSSetSamplers(0, 1, &sampler);
+			pass.SetTargets({ nativeRTV }, static_cast<float>(extentOut.width), static_cast<float>(extentOut.height));
+			pass.SetShaders(upscaling.GetUpscaleVS(), directColorRecoveryPS.get());
+			pass.Draw();
+			return true;
+		}
+		logger::warn("DLSSDirectColor evaluation was not issued. Using the original output route.");
+	}
 
+	// Keep distinct input/output resources for the ordinary resolve and RCAS paths.
+	ID3D11Resource* colorOut = upscaling.sharpenerTexture ? upscaling.sharpenerTexture->resource.get() : a_upscalingTexture;
 	EvaluateDLSS(viewport,
 		a_upscalingTexture, colorOut,
 		REX::W32::AsReal(depthTexture.texture), a_motionVectors, a_reactiveMask, a_transparencyCompositionMask,
 		extentIn, extentOut, (uint)screenSize.x);
+	return false;
+}
+
+void Streamline::ReleaseDirectColorResources()
+{
+	directColorInput.reset();
+	directColorRecoveryPS = nullptr;
 }
 
 void Streamline::UpdateReflex()
@@ -664,6 +895,7 @@ void Streamline::UpdateReflex()
  */
 void Streamline::DestroyDLSSResources()
 {
+	ReleaseDirectColorResources();
 	sl::DLSSOptions dlssOptions{};
 	dlssOptions.mode = sl::DLSSMode::eOff;
 

@@ -3,6 +3,7 @@
 #include "ShaderCache.h"
 #include "Globals.h"
 #include "ShaderFileWatcher.h"
+#include "UtilityIdentity.h"
 #include "Util.h"
 
 #ifdef DEVBENCH_BRIDGE_ENABLED
@@ -2429,8 +2430,48 @@ namespace SIE
 		return nullptr;
 	}
 
+	namespace
+	{
+		bool ObservesUtilityDepth(RE::BSShader::Type type, uint32_t descriptor) noexcept
+		{
+			return type == RE::BSShader::Type::Utility &&
+			       descriptor == UtilityIdentity::OrdinaryDepthDescriptor;
+		}
+
+		class UtilityIdentityInvalidation
+		{
+		public:
+			UtilityIdentityInvalidation(std::mutex& mutex, bool enabled) : mutex_(mutex), enabled_(enabled)
+			{
+				if (enabled_) {
+					std::lock_guard lock(mutex_);
+					UtilityIdentity::BeginInvalidation();
+				}
+			}
+
+			~UtilityIdentityInvalidation()
+			{
+				if (enabled_) {
+					std::lock_guard lock(mutex_);
+					UtilityIdentity::EndInvalidation();
+				}
+			}
+
+			UtilityIdentityInvalidation(const UtilityIdentityInvalidation&) = delete;
+			UtilityIdentityInvalidation& operator=(const UtilityIdentityInvalidation&) = delete;
+
+		private:
+			std::mutex& mutex_;
+			bool enabled_;
+		};
+	}
+
 	ShaderCache::~ShaderCache()
 	{
+		{
+			std::lock_guard lock(vertexShadersMutex);
+			UtilityIdentity::Stop();
+		}
 		Clear();
 		StopFileWatcher();
 		// Signal management thread to stop dispatching; pool workers observe the same
@@ -2466,6 +2507,7 @@ namespace SIE
 
 	void ShaderCache::Clear()
 	{
+		UtilityIdentityInvalidation utilityIdentity(vertexShadersMutex, true);
 		auto* state = globals::state;
 		if (globals::game::currentVertexShader && *globals::game::currentVertexShader == state->customVertexShader)
 			*globals::game::currentVertexShader = nullptr;
@@ -2557,6 +2599,11 @@ namespace SIE
 			hlslToShaderMap.erase(it);
 		}
 
+		const bool invalidatesUtilityIdentity = std::any_of(entries.begin(), entries.end(), [](const auto& entry) {
+			return entry.shaderClass == ShaderClass::Vertex && ObservesUtilityDepth(entry.type, entry.descriptor);
+		});
+		UtilityIdentityInvalidation utilityIdentity(vertexShadersMutex, invalidatesUtilityIdentity);
+
 		// Step 2: Process the copied entries without holding hlslMapMutex
 		for (auto& entry : entries) {
 			// Remove shader key from shaderMap
@@ -2607,6 +2654,7 @@ namespace SIE
 
 	void ShaderCache::Clear(RE::BSShader::Type a_type)
 	{
+		UtilityIdentityInvalidation utilityIdentity(vertexShadersMutex, a_type == RE::BSShader::Type::Utility);
 		logger::debug("Clearing cache for {}", magic_enum::enum_name(a_type));
 		ResetActiveShaderTracking();
 		std::lock_guard lockGuardV(vertexShadersMutex);
@@ -3116,8 +3164,12 @@ namespace SIE
 	}
 
 	RE::BSGraphics::VertexShader* ShaderCache::MakeAndAddVertexShader(const RE::BSShader& shader,
-		uint32_t descriptor)
+		uint32_t descriptor, std::uint64_t utilityGeneration)
 	{
+		const bool observesUtility = ObservesUtilityDepth(shader.shaderType.get(), descriptor);
+		if (observesUtility && utilityGeneration == 0) {
+			utilityGeneration = UtilityIdentity::Generation();
+		}
 		if (const auto shaderBlob =
 				SShaderCache::CompileShader(ShaderClass::Vertex, shader, descriptor, isDiskCache, dependencyTracker.get())) {
 			auto device = globals::d3d::device;
@@ -3138,11 +3190,20 @@ namespace SIE
 					WaterZeroPass::CertifyVertexShader(REX::W32::AsReal(newShader->shader),
 						{ static_cast<const std::byte*>(shaderBlob->GetBufferPointer()), shaderBlob->GetBufferSize() });
 				}
+				const bool exactUtility = observesUtility && UtilityIdentity::ExactBytecode(
+					shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize());
 				std::lock_guard lockGuard(vertexShadersMutex);
 				auto& entry = vertexShaders[static_cast<size_t>(shader.shaderType.get())][descriptor];
+				if (observesUtility) {
+					UtilityIdentity::Unpublish();
+				}
 				if (entry && entry->shader)
 					entry->shader->Release();
 				entry = std::move(newShader);
+				if (observesUtility) {
+					auto* identity = globals::d3d::device == device ? REX::W32::AsReal(entry->shader) : nullptr;
+					UtilityIdentity::Publish(utilityGeneration, identity, exactUtility);
+				}
 				return entry.get();
 			}
 		}
@@ -3722,6 +3783,10 @@ namespace SIE
 		shaderClass(aShaderClass),
 		shader(aShader), descriptor(aDescriptor),
 		cachedPriority(ComputePriority(aShaderClass, aShader, aDescriptor)),
+		utilityIdentityGeneration(aShaderClass == ShaderClass::Vertex &&
+		                                  ObservesUtilityDepth(aShader.shaderType.get(), aDescriptor) ?
+		                              UtilityIdentity::Generation() :
+		                              0),
 		precompile(a_precompile)
 	{}
 
@@ -3736,7 +3801,7 @@ namespace SIE
 #endif
 
 		if (shaderClass == ShaderClass::Vertex) {
-			ShaderCache::Instance().MakeAndAddVertexShader(shader, descriptor);
+			ShaderCache::Instance().MakeAndAddVertexShader(shader, descriptor, utilityIdentityGeneration);
 		} else if (shaderClass == ShaderClass::Pixel) {
 			ShaderCache::Instance().MakeAndAddPixelShader(shader, descriptor);
 		} else if (shaderClass == ShaderClass::Compute) {

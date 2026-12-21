@@ -12,7 +12,11 @@
 #include "NativeMenu/NativeMenu.h"
 #include "ShaderCache.h"
 #include "State.h"
+#include "UtilityWorldCapture.h"
+#include "FramePipeline/Pipeline.h"
+#include "FramePipeline/PixelRuns/PixelRuns.h"
 #include "Utils/EditorIDCache.h"
+#include "WorldPack/WorldPack.h"
 
 std::list<std::string> errors;
 
@@ -60,7 +64,8 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 		Plugin::BUILD_HASH.empty() ? "unknown" : Plugin::BUILD_HASH,
 		Plugin::BUILD_DIRTY ? " (dirty)" : "");
 	// Keep the existing budget available after the six optional light queue calls.
-	SKSE::AllocTrampoline((1 << 10) + 6 * 14);
+	SKSE::AllocTrampoline((1 << 10) + 6 * 14 + WorldPack::Reserve() + UtilityWorldCapture::Reserve() +
+		FramePipeline::Reserve() + PixelRuns::Reserve());
 	return Load();
 }
 
@@ -87,6 +92,7 @@ void MessageHandler(SKSE::MessagingInterface::Message* message)
 	case SKSE::MessagingInterface::kPreLoadGame:
 	case SKSE::MessagingInterface::kNewGame:
 		{
+			FramePipeline::InvalidateScene();
 			OfflineBatches::Reset();
 			LodBatches::Reset();
 			AdvancedSettingsRenderer::ResetDevelopmentConditionsState();
@@ -132,6 +138,7 @@ void MessageHandler(SKSE::MessagingInterface::Message* message)
 				globals::OnDataLoaded();
 				EngineFix::InstallOnDataLoadedFixes();
 				FrameAnnotations::OnDataLoaded();
+				FramePipeline::DataLoaded();
 				OfflineBatches::DataLoaded();
 				LodBatches::DataLoaded();
 

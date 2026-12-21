@@ -2,6 +2,7 @@
 #include "LabPresentHealth.h"
 #include "OfflineBatches.h"
 #include "DrawSurvey.h"
+#include "UtilityQueryObserver.h"
 #include "LabShadow.h"
 #include "LabDepth.h"
 #include "LabIndirect.h"
@@ -11,6 +12,11 @@
 #include "LiveStream.h"
 #include "WaterBatch.h"
 #include "LabTransforms.h"
+#include "WorldPack/WorldPack.h"
+#include "UtilityTrial/UtilityTrial.h"
+#include "FramePipeline/Pipeline.h"
+#include "FramePipeline/Lighting/RigidLighting.h"
+#include "FramePipeline/PixelRuns/PixelRuns.h"
 #include "TechniqueLab.h"
 #include "LightWalk.h"
 #include "LabTriangleUpload.h"
@@ -35,6 +41,7 @@
 #include "VanillaBinding.h"
 
 #include "CSEditor/SceneManager/WeatherTransition.h"
+#include "Features/DeveloperTools.h"
 #include "Features/Effects11.h"
 #include "Features/ExtendedHorizon.h"
 #include "Features/GrassLighting.h"
@@ -54,6 +61,7 @@
 #include "Features/Upscaling.h"
 #include "Features/VolumetricLighting.h"
 
+#include <fstream>
 #include <unordered_map>
 
 namespace
@@ -542,7 +550,9 @@ struct IDXGISwapChain_Present
 		LiveStream::EndFrame(globals::d3d::context);
 		LabInstances::EndFrame();
 		DrawSurvey::EndFrame();
-		LabShadow::EndFrame();
+		const bool primaryShadowPresent = This == globals::d3d::swapChain && (Flags & DXGI_PRESENT_TEST) == 0;
+		if (primaryShadowPresent)
+			LabShadow::EndFrame();
 		LabDepth::EndFrame();
 		Deferred::DiscardLabPrepass();
 		LabGpuReplay::OnPresent();
@@ -557,6 +567,7 @@ struct IDXGISwapChain_Present
 
 		if (retval == S_OK && (Flags & DXGI_PRESENT_TEST) == 0) {
 			LabPresentHealth::succeeded.fetch_add(1, std::memory_order_relaxed);
+			DrawSurvey::ObserveStack(FramePipeline::Transport::StackObserver::Stage::Present, globals::d3d::context);
 		} else if (FAILED(retval) && retval != DXGI_ERROR_WAS_STILL_DRAWING) {
 			uint32_t expected = 0;
 			if (LabPresentHealth::firstFailure.compare_exchange_strong(expected, static_cast<uint32_t>(retval))) {
@@ -578,9 +589,18 @@ struct IDXGISwapChain_Present
 		LabInstances::BeginFrame(globals::d3d::context);
 		const bool gameplay = !globals::state->IsMainOrLoadingMenuOpen();
 		LabTransforms::BeginFrame(gameplay);
+		if (This == globals::d3d::swapChain && (Flags & DXGI_PRESENT_TEST) == 0)
+			WorldPack::Frame(gameplay, retval == S_OK);
+		if (This == globals::d3d::swapChain && (Flags & DXGI_PRESENT_TEST) == 0) {
+			UtilityTrial::Frame(gameplay, retval == S_OK);
+			FramePipeline::Frame(gameplay, retval == S_OK);
+			if (PixelRuns::Enabled() && retval != DXGI_ERROR_WAS_STILL_DRAWING)
+				PixelRuns::Frame(gameplay, retval == S_OK);
+		}
 		TechniqueLab::Frame(gameplay);
 		LightWalk::Frame(gameplay);
-		LabShadow::BeginFrame(globals::d3d::context);
+		if (primaryShadowPresent && retval == S_OK)
+			LabShadow::BeginFrame(globals::d3d::context);
 		LiveStream::BeginFrame(globals::d3d::context);
 		WaterBatch::BeginFrame(globals::d3d::context);
 		DrawSurvey::BeginFrame();
@@ -651,12 +671,19 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChain(
 		pFeatureLevel,
 		ppImmediateContext);
 
+	if (SUCCEEDED(ret))
+		UtilityQueryObserver::NativeFactoryReturned(UtilityQueryObserver::Route::Vanilla,
+			reinterpret_cast<const void*>(ptrD3D11CreateDeviceAndSwapChain), ppDevice ? *ppDevice : nullptr,
+			ppImmediateContext ? *ppImmediateContext : nullptr, Flags);
 	return ret;
 }
 
 void Hooks::BSGraphics_SetDirtyStates::thunk(bool isCompute)
 {
+	const bool tracked = PixelRuns::Enabled() && PixelRuns::Enter(isCompute, _ReturnAddress());
 	func(isCompute);
+	if (tracked)
+		PixelRuns::Leave();
 	globals::state->Draw();
 	if (!isCompute)
 		VanillaBinding::BindDrawResources();
@@ -833,8 +860,13 @@ namespace Hooks
 
 			globals::InstallD3DHooks(globals::d3d::context);
 			DrawSurvey::Install(globals::d3d::context);
+			const bool utilityIndexed = UtilityQueryObserver::Requested() && DrawSurvey::InstallIndexed(globals::d3d::context, true);
+			if (FramePipeline::Lighting::Requested() && !UtilityQueryObserver::Requested())
+				(void)DrawSurvey::InstallIndexed(globals::d3d::context, false);
 
 			globals::menu->Init();
+			UtilityQueryObserver::ClaimRenderer(globals::d3d::device, globals::d3d::context, utilityIndexed);
+			DrawSurvey::ObserveStack(FramePipeline::Transport::StackObserver::Stage::Renderer, globals::d3d::context);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -1441,10 +1473,26 @@ namespace Hooks
 
 		stl::write_thunk_call<BSLightingShader_SetupGeometry_GeometrySetupConstantPointLights>(REL::RelocationID(100565, 107300).address() + Util::VersionedRelocation::Select(0x523, 0xB0E, 0xB30));
 		LabTransforms::Install();
+		PixelRuns::Install();
+		WorldPack::Install();
 	}
 
 	void InstallEarlyHooks()
 	{
+		FramePipeline::Transport::StackObserver::Configure(
+			REL::Module::get().version() == SKSE::RUNTIME_SSE_1_5_97 &&
+			bool(std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\FramePipelineStackObserver.enable)")));
+		if (FramePipeline::Requested() || std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\UtilityWorldCapture.enable)")) {
+			const bool competing = REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97 ||
+				DrawSurvey::EnabledAtStartup() ||
+				(globals::features::developerTools.loaded && globals::features::renderDoc.enableRenderDocCapture) ||
+				GetModuleHandleW(L"renderdoc.dll") != nullptr ||
+				(bool(std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\WaterBatch.enable)")) &&
+				 !UtilityQueryObserver::WaterBridgeRequested()) ||
+				bool(std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\GrassQueryObserver.enable)"));
+			UtilityQueryObserver::Configure(true, competing);
+		}
+		FramePipeline::BeforeDevice();
 		if (!globals::features::upscaling.loaded) {
 			logger::info("Hooking D3D11CreateDeviceAndSwapChain");
 			*(uintptr_t*)&ptrD3D11CreateDeviceAndSwapChain = SKSE::PatchIAT(hk_D3D11CreateDeviceAndSwapChain, "d3d11.dll", "D3D11CreateDeviceAndSwapChain");

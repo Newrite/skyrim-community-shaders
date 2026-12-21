@@ -25,11 +25,126 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <format>
 
 namespace
 {
+	using DirectClock = std::chrono::steady_clock;
+	using DirectResult = Composite::DirectGradedResult;
+
+	struct DirectGradedTrial
+	{
+		enum class Mode { Off, Observe, Apply };
+		static constexpr uint kCallLimit = 4096;
+		static constexpr auto kWallLimit = std::chrono::seconds(180);
+
+		Mode mode = Mode::Off;
+		DirectClock::time_point deadline{};
+		uint calls = 0;
+		uint route = 0;
+		uint carrier = 0;
+		bool ended = false;
+		std::array<uint, static_cast<size_t>(DirectResult::Count)> results{};
+
+		bool Begin()
+		{
+			if (mode == Mode::Off || ended)
+				return false;
+			const auto now = DirectClock::now();
+			if (!calls) {
+				deadline = now + kWallLimit;
+				logger::info("DirectGradedOutput armed mode={} limitCalls={} limitSeconds={} caller=Main_HDRTonemapBlendCinematic_Render",
+					mode == Mode::Apply ? "apply" : "observe", kCallLimit, kWallLimit.count());
+			}
+			if (calls == kCallLimit || now >= deadline) {
+				ended = true;
+				Report("expired");
+				return false;
+			}
+			++calls;
+			return true;
+		}
+
+		void Record(DirectResult result, RE::RENDER_TARGET callerInput, RE::RENDER_TARGET target,
+			bool refraction, uint width, uint height)
+		{
+			auto& count = results[static_cast<size_t>(result)];
+			++count;
+			if ((result == DirectResult::Eligible || result == DirectResult::Submitted) && count == 1) {
+				logger::info("DirectGradedOutput first {} callerInput={} carrier={} refraction={} format=RGBA16F size={}x{}",
+					result == DirectResult::Submitted ? "submitted" : "eligible",
+					static_cast<uint>(callerInput), static_cast<uint>(target), refraction, width, height);
+			}
+		}
+
+		void Report(const char* label) const
+		{
+			const auto count = [&](DirectResult result) { return results[static_cast<size_t>(result)]; };
+			logger::info("DirectGradedOutput {} calls={} route={} carrier={} unavailable={} source={} predication={} bindings={} deadline={} eligible={} submitted={}",
+				label, calls, route, carrier, count(DirectResult::Unavailable), count(DirectResult::Source),
+				count(DirectResult::Predication), count(DirectResult::Bindings), count(DirectResult::Deadline),
+				count(DirectResult::Eligible) + count(DirectResult::Submitted), count(DirectResult::Submitted));
+		}
+	};
+
+	DirectGradedTrial& GetDirectGradedTrial()
+	{
+		static DirectGradedTrial trial = [] {
+			DirectGradedTrial result;
+			if (REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97)
+				return result;
+			try {
+				std::error_code error;
+				const bool observe = std::filesystem::exists("Data/SKSE/Plugins/CommunityShaders/DirectGradedOutput.observe", error);
+				if (error)
+					return result;
+				const bool apply = std::filesystem::exists("Data/SKSE/Plugins/CommunityShaders/DirectGradedOutput.enable", error);
+				if (!error && observe != apply)
+					result.mode = apply ? DirectGradedTrial::Mode::Apply : DirectGradedTrial::Mode::Observe;
+			} catch (...) {
+				return result;
+			}
+			return result;
+		}();
+		return trial;
+	}
+
+	bool CheckDirectTexture(ID3D11Texture2D* texture, ID3D11Device* device, const D3D11_TEXTURE2D_DESC& scene)
+	{
+		if (!texture)
+			return false;
+		D3D11_TEXTURE2D_DESC desc{};
+		texture->GetDesc(&desc);
+		winrt::com_ptr<ID3D11Device> owner;
+		texture->GetDevice(owner.put());
+		return owner.get() == device && desc.Width == scene.Width && desc.Height == scene.Height &&
+		       desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && desc.MipLevels == 1 && desc.ArraySize == 1 &&
+		       desc.SampleDesc.Count == 1 && desc.SampleDesc.Quality == 0 &&
+		       desc.Usage == D3D11_USAGE_DEFAULT && desc.CPUAccessFlags == 0 && desc.MiscFlags == 0;
+	}
+
+	bool CheckDirectViews(ID3D11Texture2D* texture, ID3D11RenderTargetView* rtv, ID3D11ShaderResourceView* srv)
+	{
+		if (!rtv || !srv)
+			return false;
+		winrt::com_ptr<ID3D11Resource> viewedRT;
+		winrt::com_ptr<ID3D11Resource> viewedSR;
+		rtv->GetResource(viewedRT.put());
+		srv->GetResource(viewedSR.put());
+		D3D11_RENDER_TARGET_VIEW_DESC rt{};
+		D3D11_SHADER_RESOURCE_VIEW_DESC sr{};
+		rtv->GetDesc(&rt);
+		srv->GetDesc(&sr);
+		return viewedRT.get() == texture && viewedSR.get() == texture &&
+		       rt.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && rt.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D &&
+		       rt.Texture2D.MipSlice == 0 &&
+		       sr.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && sr.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D &&
+		       sr.Texture2D.MostDetailedMip == 0 && sr.Texture2D.MipLevels == 1;
+	}
+
 	constexpr std::array kPointerButtons{ ImGuiMouseButton_Left, ImGuiMouseButton_Right, ImGuiMouseButton_Middle };
 	constexpr std::array kActivateKeys{ ImGuiKey_Enter, ImGuiKey_KeypadEnter, ImGuiKey_Space, ImGuiKey_GamepadFaceDown };
 
@@ -767,7 +882,8 @@ std::optional<RE::RENDER_TARGET> PostProcessing::PreProcess(RE::RENDER_TARGET a_
 
 	// The tonemap hook hands us the pass input directly, so no need to probe the bound RTV.
 	// Refraction still routes through kMAIN_COPY without that being reflected in a_input.
-	const bool useMainCopy = isrefraction || a_input == RE::RENDER_TARGETS::kMAIN_COPY;
+	const bool refraction = isrefraction;
+	const bool useMainCopy = refraction || a_input == RE::RENDER_TARGETS::kMAIN_COPY;
 	const auto sceneTarget = useMainCopy ? RE::RENDER_TARGETS::kMAIN_COPY : RE::RENDER_TARGETS::kMAIN;
 	isrefraction = false;
 
@@ -824,11 +940,56 @@ std::optional<RE::RENDER_TARGET> PostProcessing::PreProcess(RE::RENDER_TARGET a_
 	bool borderDrawn = false;
 	bool outputConverted = false;
 	bool exposureResolved = !linear || globals::state->preExposure == 1.0f;
+	auto& directTrial = GetDirectGradedTrial();
+	const bool trackDirect = directTrial.Begin();
 	for (auto& pipe : pipeline) {
 		if (canDraw(pipe) && !pipe->DrawAfterColorGrading()) {
 			auto* input = lastTexColor.tex;
 			if (pipe == composite) {
-				const auto output = static_cast<Composite*>(pipe.get())->Draw(lastTexColor, fusedGrading, fusedConversion);
+				std::optional<RenderTargetCopy> directAlternate;
+				std::optional<Texture2D> directTexture;
+				std::optional<Composite::DirectGradedTarget> direct;
+				if (trackDirect && fusedGrading && !fusedGrading->settings.skipLUT && !sceneOutput &&
+					!inMainLoadingMenu && !upscaling.IsFrameGenerationDx12PathActive() &&
+					!upscaling.ShouldUseFrameGenerationThisFrame() &&
+					(a_input == RE::RENDER_TARGETS::kMAIN || a_input == RE::RENDER_TARGETS::kMAIN_COPY) &&
+					std::ranges::none_of(pipeline, [&](const auto& later) {
+						return later != grading && canDraw(later) &&
+						       (&later > &composite || later->DrawAfterColorGrading());
+					})) {
+					++directTrial.route;
+					auto* main = REX::W32::AsReal(gameTexMain.texture);
+					auto* alternate = REX::W32::AsReal(gameTexMainAlt.texture);
+					auto* rtv = REX::W32::AsReal(gameTexMain.RTV);
+					auto* srv = REX::W32::AsReal(gameTexMain.SRV);
+					auto* context = globals::d3d::context;
+					winrt::com_ptr<ID3D11Device> device;
+					context->GetDevice(device.put());
+					if (device.get() == globals::d3d::device && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE &&
+						main != alternate && CheckDirectTexture(main, device.get(), sceneColorDesc) &&
+						CheckDirectTexture(alternate, device.get(), sceneColorDesc) && CheckDirectViews(main, rtv, srv)) {
+						directAlternate = PrepareRenderTargetCopy(alternate, { main, srv }, CopyCB{});
+						if (directAlternate && !directAlternate->scratch) {
+							++directTrial.carrier;
+							winrt::com_ptr<ID3D11Texture2D> retained;
+							retained.copy_from(main);
+							directTexture.emplace(retained.detach());
+							directTexture->rtv.copy_from(rtv);
+							directTexture->srv.copy_from(srv);
+							direct.emplace(*directTexture, directTrial.deadline, directTrial.mode == DirectGradedTrial::Mode::Apply);
+						}
+					}
+				}
+				const auto output = static_cast<Composite*>(pipe.get())->Draw(lastTexColor, fusedGrading, fusedConversion, direct ? &*direct : nullptr);
+				if (direct) {
+					directTrial.Record(direct->result, a_input, sceneTarget, refraction, directTexture->desc.Width, directTexture->desc.Height);
+					if (direct->result == DirectResult::Submitted) {
+						CopyToRenderTarget(*directAlternate);
+						if (directTrial.calls % 256 == 0)
+							directTrial.Report("sample");
+						return std::nullopt;
+					}
+				}
 				exposureResolved |= lastTexColor.tex != input;
 				colorGraded = output == Composite::Output::Graded;
 				outputConverted = output == Composite::Output::Converted;
@@ -847,6 +1008,9 @@ std::optional<RE::RENDER_TARGET> PostProcessing::PreProcess(RE::RENDER_TARGET a_
 			}
 		}
 	}
+
+	if (trackDirect && directTrial.calls % 256 == 0)
+		directTrial.Report("sample");
 
 	for (auto& pipe : pipeline) {
 		if (exposureResolved && canDraw(pipe) && pipe->DrawAfterColorGrading()) {

@@ -88,6 +88,13 @@ public:
 	ReflexOptionsCache reflexOptionsCache{};
 	uint32_t lastReflexSleepFrame = UINT32_MAX;
 
+	enum class DLSSResult
+	{
+		NotIssued,
+		Failed,
+		Succeeded
+	};
+
 	/**
 	 * @brief Executes DLSS evaluation for a single viewport with the given resources.
 	 * @param vp The viewport handle identifying the DLSS instance.
@@ -101,10 +108,10 @@ public:
 	 * @param extentOut Output resolution extent.
 	 * @param outputWidth Target output width for DLSS options.
 	 */
-	void EvaluateDLSS(sl::ViewportHandle vp,
+	DLSSResult EvaluateDLSS(sl::ViewportHandle vp,
 		ID3D11Resource* colorIn, ID3D11Resource* colorOut, ID3D11Resource* depth,
 		ID3D11Resource* mvec, ID3D11Resource* reactiveMask, ID3D11Resource* transparencyMask,
-		const sl::Extent& extentIn, const sl::Extent& extentOut, uint32_t outputWidth);
+		const sl::Extent& extentIn, const sl::Extent& extentOut, uint32_t outputWidth, bool requireValidTags = false);
 
 	// Cached DLL version info for Streamline plugin directory
 	static std::vector<std::pair<std::string, std::string>> dllVersions;
@@ -142,7 +149,7 @@ public:
 	 * @param p_viewport The viewport handle to configure.
 	 * @param width The target output width.
 	 */
-	void SetDLSSOptions(sl::ViewportHandle p_viewport, uint32_t width);
+	bool SetDLSSOptions(sl::ViewportHandle p_viewport, uint32_t width);
 
 	/**
 	 * @brief Dispatches DLSS upscaling for the current frame.
@@ -151,10 +158,23 @@ public:
 	 * @param a_transparencyCompositionMask Mask for transparency handling.
 	 * @param a_motionVectors Per-pixel motion vectors for temporal reprojection.
 	 */
-	void Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_reactiveMask, ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_motionVectors);
+	bool Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_reactiveMask, ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_motionVectors);
+	void ReleaseDirectColorResources();
 	/** @brief Updates Reflex latency reduction state and performs the Reflex sleep call. */
 	void UpdateReflex();
 
 	/** @brief Frees DLSS viewport resources through the Streamline SDK. */
 	void DestroyDLSSResources();
+
+private:
+	const char* CheckDirectColor(ID3D11Texture2D* main, ID3D11RenderTargetView* targetView, ID3D11UnorderedAccessView* outputView,
+		const sl::Extent& input, const sl::Extent& output);
+	std::unique_ptr<Texture2D> directColorInput;
+	winrt::com_ptr<ID3D11PixelShader> directColorRecoveryPS;
+	bool directColorDisabled = false;
+	bool resetDLSSAfterDirectFailure = false;
+	uint32_t directColorChecks = 0;
+	uint32_t directColorDenials = 0;
+	uint32_t directColorSuccesses = 0;
+	uint32_t directColorFailures = 0;
 };

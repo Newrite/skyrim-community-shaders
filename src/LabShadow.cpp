@@ -27,7 +27,7 @@ namespace LabShadow
 
 		struct TimestampPair
 		{
-			ComPtr<ID3D11Query> begin, end;
+			ComPtr<ID3D11Query> begin, end, activity;
 		};
 
 		struct Slot
@@ -41,6 +41,7 @@ namespace LabShadow
 		std::mutex reportMutex;
 		std::atomic<Phase> phase{ Phase::Idle };
 		uint32_t requested{};
+		bool requestedActivity{};
 		uint32_t sequence{};
 		std::optional<Report> completed;
 
@@ -49,6 +50,7 @@ namespace LabShadow
 		std::array<Slot, 6> slots;
 		ComPtr<ID3D11DeviceContext> context;
 		thread_local Frame* currentFrame{};
+		thread_local Frame* closedFrame{};
 		thread_local Slot* currentSlot{};
 		thread_local std::optional<uint32_t> currentCascade;
 		thread_local Clock::time_point cpuStart;
@@ -60,12 +62,15 @@ namespace LabShadow
 			context->GetDevice(device.GetAddressOf());
 			const D3D11_QUERY_DESC disjoint{ D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
 			const D3D11_QUERY_DESC stamp{ D3D11_QUERY_TIMESTAMP, 0 };
+			const D3D11_QUERY_DESC stats{ D3D11_QUERY_PIPELINE_STATISTICS, 0 };
 			for (auto& slot : slots) {
 				if (FAILED(device->CreateQuery(&disjoint, slot.disjoint.GetAddressOf())))
 					return false;
 				for (auto& pair : slot.stamps) {
 					if (FAILED(device->CreateQuery(&stamp, pair.begin.GetAddressOf())) ||
 						FAILED(device->CreateQuery(&stamp, pair.end.GetAddressOf())))
+						return false;
+					if (report.activityRequested && FAILED(device->CreateQuery(&stats, pair.activity.GetAddressOf())))
 						return false;
 				}
 			}
@@ -86,43 +91,65 @@ namespace LabShadow
 			if (!slot.frame)
 				return;
 			auto& frame = report.frames[slot.frame - 1];
+			const auto finish = [&](HRESULT result) {
+				if (result == S_FALSE && ++slot.age <= queryTimeoutFrames)
+					return;
+				if (result != S_OK) {
+					frame.invalidGpu = true;
+					slot = {};  // Never reuse a pending or failed query slot.
+				} else {
+					slot.frame = 0;
+				}
+			};
+
 			D3D11_QUERY_DATA_TIMESTAMP_DISJOINT data{};
 			auto result = context->GetData(slot.disjoint.Get(), &data, sizeof(data), D3D11_ASYNC_GETDATA_DONOTFLUSH);
-			if (result == S_OK && !data.Disjoint && data.Frequency) {
-				const auto toMs = 1000.0 / static_cast<double>(data.Frequency);
-				std::array<double, maxScopes> timings{};
-				for (size_t i = 0; i < frame.scopes.size(); ++i) {
-					UINT64 begin{}, end{};
-					result = context->GetData(slot.stamps[i].begin.Get(), &begin, sizeof(begin), D3D11_ASYNC_GETDATA_DONOTFLUSH);
-					if (result != S_OK)
-						break;
-					result = context->GetData(slot.stamps[i].end.Get(), &end, sizeof(end), D3D11_ASYNC_GETDATA_DONOTFLUSH);
-					if (result != S_OK)
-						break;
-					if (end < begin) {
-						result = E_FAIL;
-						break;
-					}
-					timings[i] = static_cast<double>(end - begin) * toMs;
-				}
-				if (result == S_OK) {
-					for (size_t i = 0; i < frame.scopes.size(); ++i)
-						frame.scopes[i].gpuMs = timings[i];
-				}
-			}
-			if (result == S_FALSE && ++slot.age <= queryTimeoutFrames)
+			if (result != S_OK) {
+				finish(result);
 				return;
-			frame.invalidGpu = result != S_OK || data.Disjoint || !data.Frequency;
-			if (result == S_FALSE) {
-				// Don't reuse a slot whose previous commands remain in flight.
-				slot = {};
-			} else {
-				slot.frame = 0;
 			}
+			if (data.Disjoint || !data.Frequency) {
+				frame.invalidGpu = true;
+				slot.frame = 0;  // The disjoint query completed, but its clock was unusable.
+				return;
+			}
+			const auto toMs = 1000.0 / static_cast<double>(data.Frequency);
+			std::array<double, maxScopes> timings{};
+			std::array<Activity, maxScopes> activity{};
+			for (size_t i = 0; i < frame.scopes.size(); ++i) {
+				UINT64 begin{}, end{};
+				result = context->GetData(slot.stamps[i].begin.Get(), &begin, sizeof(begin), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+				if (result != S_OK)
+					break;
+				result = context->GetData(slot.stamps[i].end.Get(), &end, sizeof(end), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+				if (result != S_OK)
+					break;
+				if (end < begin) {
+					result = E_FAIL;
+					break;
+				}
+				timings[i] = static_cast<double>(end - begin) * toMs;
+				if (report.activityRequested) {
+					D3D11_QUERY_DATA_PIPELINE_STATISTICS stats{};
+					result = context->GetData(slot.stamps[i].activity.Get(), &stats, sizeof(stats), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+					if (result != S_OK)
+						break;
+					activity[i] = { stats.IAVertices, stats.IAPrimitives, stats.VSInvocations,
+						stats.PSInvocations, stats.CSInvocations };
+				}
+			}
+			if (result == S_OK) {
+				for (size_t i = 0; i < frame.scopes.size(); ++i) {
+					frame.scopes[i].gpuMs = timings[i];
+					if (report.activityRequested)
+						frame.scopes[i].activity = activity[i];
+				}
+			}
+			finish(result);
 		}
 	}
 
-	bool Arm(uint32_t frames)
+	bool Arm(uint32_t frames, bool activity)
 	{
 		if (!frames || frames > maxFrames)
 			return false;
@@ -130,6 +157,7 @@ namespace LabShadow
 		if (phase.load() != Phase::Idle)
 			return false;
 		requested = frames;
+		requestedActivity = activity;
 		++sequence;
 		phase.store(Phase::Queued);
 		return true;
@@ -162,6 +190,7 @@ namespace LabShadow
 			report = {};
 			report.captureId = sequence;
 			report.requestedFrames = requested;
+			report.activityRequested = requestedActivity;
 			report.frames.reserve(requested);
 			context = deviceContext;
 			report.queryFailure = !AllocateQueries();
@@ -209,7 +238,19 @@ namespace LabShadow
 		if (currentSlot)
 			context->End(currentSlot->disjoint.Get());
 		currentSlot = nullptr;
+		closedFrame = currentFrame;
 		currentFrame = nullptr;
+	}
+
+	void TagPrimaryPresent(uint64_t serial, uint64_t scene, uint64_t qpc, bool eligible) noexcept
+	{
+		if (!closedFrame)
+			return;
+		closedFrame->presentSerial = serial;
+		closedFrame->scene = scene;
+		closedFrame->presentQpc = qpc;
+		closedFrame->eligible = eligible;
+		closedFrame = nullptr;
 	}
 
 	Scope::Scope(uint32_t cascade, const MapState* map, const void* descriptorTransform) :
@@ -230,8 +271,12 @@ namespace LabShadow
 		if (map)
 			sample.map = *map;
 		measuring = true;
-		if (currentSlot)
-			context->End(currentSlot->stamps[sampleIndex].begin.Get());
+		if (currentSlot) {
+			auto& pair = currentSlot->stamps[sampleIndex];
+			context->End(pair.begin.Get());
+			if (pair.activity)
+				context->Begin(pair.activity.Get());
+		}
 		cpuStart = Clock::now();
 	}
 
@@ -241,8 +286,12 @@ namespace LabShadow
 			LiveStream::Flush(globals::d3d::context);
 		if (sampleIndex >= 0) {
 			currentFrame->scopes[sampleIndex].cpuMs = std::chrono::duration<double, std::milli>(Clock::now() - cpuStart).count();
-			if (currentSlot)
-				context->End(currentSlot->stamps[sampleIndex].end.Get());
+			if (currentSlot) {
+				auto& pair = currentSlot->stamps[sampleIndex];
+				if (pair.activity)
+					context->End(pair.activity.Get());
+				context->End(pair.end.Get());
+			}
 			measuring = false;
 		}
 		currentCascade = previous;

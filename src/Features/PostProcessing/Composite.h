@@ -4,6 +4,8 @@
 
 #include "Buffer.h"
 
+#include <chrono>
+
 struct ColorGrading;
 
 struct Composite : public PostProcessFeature
@@ -64,6 +66,26 @@ struct Composite : public PostProcessFeature
 		ID3D11Buffer* constants = nullptr;
 	};
 
+	enum class DirectGradedResult : uint
+	{
+		Unavailable,
+		Source,
+		Predication,
+		Bindings,
+		Deadline,
+		Eligible,
+		Submitted,
+		Count
+	};
+
+	struct DirectGradedTarget
+	{
+		Texture2D& target;
+		std::chrono::steady_clock::time_point deadline;
+		bool apply;
+		DirectGradedResult result = DirectGradedResult::Unavailable;
+	};
+
 	static constexpr uint ShaderIndex(uint flags, Output output) { return static_cast<uint>(output) * FLAG_COUNT + flags; }
 	static constexpr uint kShaderCount = static_cast<uint>(Output::Count) * FLAG_COUNT;
 	// Base variants are prewarmed. Fused variants compile on demand for the active effects.
@@ -82,5 +104,5 @@ struct Composite : public PostProcessFeature
 
 	virtual void Draw(TextureInfo&) override;
 	/// @brief Applies a requested output transform in the composite draw when the fused variant is ready.
-	Output Draw(TextureInfo&, ColorGrading* grading, ConversionTarget conversion);
+	Output Draw(TextureInfo&, ColorGrading* grading, ConversionTarget conversion, DirectGradedTarget* direct = nullptr);
 };

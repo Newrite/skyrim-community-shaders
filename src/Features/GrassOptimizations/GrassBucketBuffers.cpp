@@ -1,8 +1,10 @@
 #include "Features/GrassLighting.h"
 #include "Features/GrassOptimizations.h"
 #include "Features/LinearLighting.h"
+#include "Util.h"
 
 #include <bit>
+#include <fstream>
 
 void GrassOptimizations::SetupResources()
 {
@@ -170,6 +172,8 @@ bool GrassOptimizations::UploadCullBucketConstants(ID3D11DeviceContext* ctx, con
 	}
 
 	auto* slots = static_cast<CullBucketSlot*>(mapped.pData);
+	const bool rotationTrial = GrassBucketStore::RotationTrialRequested();
+	const uint32_t rotationCapacity = bucketStore.DecodedRotationCapacity();
 	uint32_t slot = 0;
 	for (GrassBucket* bucket : visibleBuckets) {
 		bucket->cullSlot = slot;
@@ -229,6 +233,8 @@ bool GrassOptimizations::UploadCullBucketConstants(ID3D11DeviceContext* ctx, con
 		};
 
 		data.cull = cull;
+		if (rotationTrial)
+			data.decodedRotationCapacity = rotationCapacity;
 		CullBucketEntry entry{ .cull = cull };
 		if (adaptive.mode != AdaptiveLodMode::Off) {
 			++adaptive.buckets;
@@ -569,6 +575,14 @@ bool GrassBucketStore::PrepareCullOutputs(std::span<GrassBucket*> visible)
 
 void GrassBucketStore::UploadPending(ID3D11DeviceContext* ctx)
 {
+	// Retire the paired producer and cache on the render thread before publishing a new cull.
+	if (RotationTrialRequested() && decodedRotationInvalidated.exchange(false, std::memory_order_acq_rel)) {
+		decodedRotationCopies = 0;
+		decodedRotation.reset();
+		decodedRotationDispatch.reset();
+		decodedRotationCS = nullptr;
+		decodedRotationInitAttempted = false;
+	}
 	// Failed growth is retried when an allocation next runs out of space.
 	AdoptPoolGrowth(instancePool, instancePoolGrowth, kSourceStride, ctx);
 	AdoptPoolGrowth(groupPool, groupPoolGrowth, sizeof(CullGroup), ctx);
@@ -682,6 +696,119 @@ void GrassBucketStore::UploadNewSlices(ID3D11DeviceContext* ctx)
 		const D3D11_BOX box{ (UINT)copy.stagingOffset, 0, 0, (UINT)(copy.stagingOffset + (uint64_t)copy.count * kSourceStride), 1, 1 };
 		ctx->CopySubresourceRegion(instancePool.buffer->resource.get(), 0, copy.poolOffset * kSourceStride, 0, 0, uploadStaging->resource.get(), 0, &box);
 	}
+	if (!uploadCopies.empty() && RotationTrialRequested())
+		DecodeUploadedRotations(ctx);
+}
+
+bool GrassBucketStore::RotationTrialRequested()
+{
+	static const bool requested = REL::Module::get().version() == REL::Version{ 1, 5, 97, 0 } &&
+	                              std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\GrassDecodedRotation.enable)").good();
+	return requested;
+}
+
+void GrassBucketStore::DecodeUploadedRotations(ID3D11DeviceContext* ctx)
+{
+	if (ctx->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE ||
+		std::ranges::none_of(uploadCopies, [](const auto& copy) { return copy.poolOffset < kDecodedRotationCapacity; }))
+		return;
+
+	winrt::com_ptr<ID3D11Predicate> predicate;
+	BOOL predicateValue = FALSE;
+	ctx->GetPredication(predicate.put(), &predicateValue);
+	if (predicate) {
+		static const bool reported = [] {
+			logger::info("[Grass rotation] predicated upload skips cache publication");
+			return true;
+		}();
+		(void)reported;
+		return;
+	}
+
+	if (!decodedRotationInitAttempted) {
+		decodedRotationInitAttempted = true;
+		try {
+			decodedRotationCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(
+				LR"(Data\Shaders\GrassOptimizations\GrassTransformDecodeCS.hlsl)", {}, "cs_5_0")));
+			if (!decodedRotationCS) {
+				logger::warn("[Grass rotation] decode shader unavailable; use original vertex decoder");
+				return;
+			}
+			decodedRotationDispatch = std::make_unique<ConstantBuffer>(ConstantBufferDesc<std::array<uint32_t, 4>>(false),
+				"GrassOptimizations::DecodeRotationDispatch");
+			auto output = CreateRawBuffer(uint64_t(kDecodedRotationCapacity) * kDecodedRotationStride,
+				D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, 0, "GrassOptimizations::DecodedRotation");
+			D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
+			srv.Format = DXGI_FORMAT_R32_TYPELESS;
+			srv.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+			srv.BufferEx.NumElements = kDecodedRotationCapacity * kDecodedRotationStride / 4;
+			srv.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+			output->CreateSRV(srv);
+			constexpr std::array<UINT, 4> clear{};
+			ctx->ClearUnorderedAccessViewUint(output->uav.get(), clear.data());
+			decodedRotation = std::move(output);
+		} catch (...) {
+			logger::warn("[Grass rotation] resource allocation failed; use original vertex decoder");
+			return;
+		}
+	}
+	if (!decodedRotation)
+		return;
+
+	// Own only unused compute slots. A missed range still decodes in the vertex shader.
+	winrt::com_ptr<ID3D11ComputeShader> activeShader;
+	std::array<ID3D11ClassInstance*, D3D11_SHADER_MAX_INTERFACES> activeClasses{};
+	UINT classCount = static_cast<UINT>(activeClasses.size());
+	winrt::com_ptr<ID3D11ShaderResourceView> activeSource;
+	winrt::com_ptr<ID3D11UnorderedAccessView> activeOutput;
+	winrt::com_ptr<ID3D11Buffer> activeConstants;
+	ctx->CSGetShader(activeShader.put(), activeClasses.data(), &classCount);
+	if (classCount) {
+		for (auto* active : activeClasses) {
+			if (active)
+				active->Release();
+		}
+		return;
+	}
+	ctx->CSGetShaderResources(114, 1, activeSource.put());
+	ctx->CSGetUnorderedAccessViews(0, 1, activeOutput.put());
+	ctx->CSGetConstantBuffers(13, 1, activeConstants.put());
+	if (activeSource || activeOutput || activeConstants) {
+		static const bool reported = [] {
+			logger::info("[Grass rotation] busy compute slots skip cache publication");
+			return true;
+		}();
+		(void)reported;
+		return;
+	}
+
+	auto* source = InstancePoolSRV();
+	auto* output = decodedRotation->uav.get();
+	auto* constants = decodedRotationDispatch->CB();
+	ctx->CSSetShaderResources(114, 1, &source);
+	ctx->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
+	ctx->CSSetConstantBuffers(13, 1, &constants);
+	ctx->CSSetShader(decodedRotationCS.get(), nullptr, 0);
+	const bool first = decodedRotationCopies == 0;
+	uint32_t instances = 0;
+	for (const auto& copy : uploadCopies) {
+		if (copy.poolOffset >= kDecodedRotationCapacity)
+			continue;
+		const uint32_t count = std::min(copy.count, kDecodedRotationCapacity - copy.poolOffset);
+		decodedRotationDispatch->Update(std::array<uint32_t, 4>{ copy.poolOffset, count, 0, 0 });
+		ctx->Dispatch((count + 63) / 64, 1, 1);
+		instances += count;
+		++decodedRotationCopies;
+	}
+	constants = nullptr;
+	output = nullptr;
+	source = nullptr;
+	ctx->CSSetConstantBuffers(13, 1, &constants);
+	ctx->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
+	ctx->CSSetShaderResources(114, 1, &source);
+	ctx->CSSetShader(activeShader.get(), nullptr, 0);
+	if (first)
+		logger::info("[Grass rotation] first decode submitted for {} source instances; capacity={}", instances, kDecodedRotationCapacity);
 }
 
 uint8_t* GrassBucketStore::MapUploadStaging(ID3D11DeviceContext* ctx, uint64_t bytes, uint64_t& offset)

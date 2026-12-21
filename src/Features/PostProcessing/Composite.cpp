@@ -16,6 +16,83 @@
 #include "State.h"
 #include "Util.h"
 
+namespace
+{
+	using DirectResult = Composite::DirectGradedResult;
+
+	bool ViewsResource(ID3D11View* view, ID3D11Resource* texture)
+	{
+		if (!view)
+			return false;
+		winrt::com_ptr<ID3D11Resource> viewed;
+		view->GetResource(viewed.put());
+		return viewed.get() == texture;
+	}
+
+	DirectResult CheckDirectGradedTarget(ID3D11DeviceContext* context, const Texture2D& destination,
+		const PostProcessFeature::TextureInfo& input, const std::array<ID3D11ShaderResourceView*, 16>& inputs)
+	{
+		auto* resource = destination.resource.get();
+		if (!input.tex || input.tex == resource || !ViewsResource(inputs[0], input.tex) ||
+			std::ranges::any_of(inputs, [&](auto* view) { return ViewsResource(view, resource); }))
+			return DirectResult::Source;
+
+		winrt::com_ptr<ID3D11Predicate> predicate;
+		BOOL predicateValue{};
+		context->GetPredication(predicate.put(), &predicateValue);
+		if (predicate)
+			return DirectResult::Predication;
+
+		// RasterPass restores PS t0-t15. The other SRV ranges must remain untouched by the
+		// runtime's automatic read/write conflict unbinding when setting the native RTV.
+		const auto stageAliases = [&](auto get, UINT begin = 0) {
+			std::array<ID3D11ShaderResourceView*, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> views{};
+			const UINT count = static_cast<UINT>(views.size()) - begin;
+			(context->*get)(begin, count, views.data());
+			bool alias = false;
+			for (auto* view : views) {
+				if (view) {
+					alias = alias || ViewsResource(view, resource);
+					view->Release();
+				}
+			}
+			return alias;
+		};
+		if (stageAliases(&ID3D11DeviceContext::VSGetShaderResources) ||
+			stageAliases(&ID3D11DeviceContext::HSGetShaderResources) ||
+			stageAliases(&ID3D11DeviceContext::DSGetShaderResources) ||
+			stageAliases(&ID3D11DeviceContext::GSGetShaderResources) ||
+			stageAliases(&ID3D11DeviceContext::PSGetShaderResources, static_cast<UINT>(inputs.size())) ||
+			stageAliases(&ID3D11DeviceContext::CSGetShaderResources))
+			return DirectResult::Bindings;
+
+		const UINT uavCount = globals::d3d::device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1 ?
+		                         D3D11_1_UAV_SLOT_COUNT :
+		                         D3D11_PS_CS_UAV_REGISTER_COUNT;
+		std::array<ID3D11UnorderedAccessView*, D3D11_1_UAV_SLOT_COUNT> uavs{};
+		context->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, uavCount, uavs.data());
+		bool conflict = false;
+		for (auto*& view : uavs) {
+			if (view) {
+				conflict = true;
+				view->Release();
+				view = nullptr;
+			}
+		}
+		if (conflict)
+			return DirectResult::Bindings;
+
+		context->CSGetUnorderedAccessViews(0, uavCount, uavs.data());
+		for (auto* view : uavs) {
+			if (view) {
+				conflict = conflict || ViewsResource(view, resource);
+				view->Release();
+			}
+		}
+		return conflict ? DirectResult::Bindings : DirectResult::Eligible;
+	}
+}
+
 void Composite::UpdateAutoEnabled()
 {
 	if (!owner)
@@ -96,7 +173,7 @@ void Composite::Draw(TextureInfo& inout_tex)
 	Draw(inout_tex, nullptr, {});
 }
 
-Composite::Output Composite::Draw(TextureInfo& inout_tex, ColorGrading* grading, ConversionTarget conversion)
+Composite::Output Composite::Draw(TextureInfo& inout_tex, ColorGrading* grading, ConversionTarget conversion, DirectGradedTarget* direct)
 {
 	if (!owner)
 		return Output::Composite;
@@ -238,6 +315,13 @@ Composite::Output Composite::Draw(TextureInfo& inout_tex, ColorGrading* grading,
 		srvs[7] = localExposure->GetBlurredLuminanceSRV();
 	}
 
+	if (direct && applyLUT && !grading->saveImagesFlag &&
+		target->desc.Width == direct->target.desc.Width && target->desc.Height == direct->target.desc.Height) {
+		direct->result = std::chrono::steady_clock::now() < direct->deadline ?
+		                     CheckDirectGradedTarget(context, direct->target, inout_tex, srvs) :
+		                     DirectGradedResult::Deadline;
+	}
+
 	uint width = target->desc.Width;
 	uint height = target->desc.Height;
 
@@ -289,9 +373,18 @@ Composite::Output Composite::Draw(TextureInfo& inout_tex, ColorGrading* grading,
 			context->PSSetConstantBuffers(0, 1, &conversion.constants);
 		}
 		context->PSSetShaderResources(0, srvCount, srvs.data());
+		if (direct && direct->result == DirectGradedResult::Eligible) {
+			if (std::chrono::steady_clock::now() >= direct->deadline) {
+				direct->result = DirectGradedResult::Deadline;
+			} else if (direct->apply) {
+				target = &direct->target;
+			}
+		}
 		pass.SetTargets({ target->rtv.get() }, (float)width, (float)height);
 		pass.SetShaders(owner->GetFullscreenVS(), shader);
 		pass.Draw();
+		if (direct && target == &direct->target)
+			direct->result = DirectGradedResult::Submitted;
 
 		// cleanup
 		srvs.fill(nullptr);

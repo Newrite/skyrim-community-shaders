@@ -2,6 +2,7 @@
 #include "LabDepth.h"
 #include "LabGpuReplay.h"
 #include "DrawSurvey.h"
+#include "UtilityWorldCapture.h"
 
 #include "Deferred.h"
 #include "Globals.h"
@@ -263,6 +264,7 @@ void TerrainBlending::Hooks::Main_RenderDepth::thunk(bool a1, bool a2)
 {
 	ZoneScopedS(8);
 	const LabDepth::Scope measure(LabDepth::Stage::Full);
+	const UtilityWorldCapture::ReachWindow reach(_ReturnAddress());
 
 	auto& singleton = globals::features::terrainBlending;
 	auto shaderCache = globals::shaderCache;
@@ -272,7 +274,15 @@ void TerrainBlending::Hooks::Main_RenderDepth::thunk(bool a1, bool a2)
 	if (!singleton.loaded) {
 		const LabDepth::Scope engine(LabDepth::Stage::Engine);
 		const LabDepth::OcclusionDepth occlusion(REX::W32::AsReal(mainDepth.views[0]));
-		func(a1, a2);
+		{
+			const UtilityWorldCapture::Depth capture(_ReturnAddress(), REX::W32::AsReal(mainDepth.views[0]));
+			const auto epoch = UtilityWorldCapture::thread.depthEpoch;
+			if (epoch)
+				FramePipeline::BeginDepth(epoch);
+			func(a1, a2);
+			if (epoch)
+				FramePipeline::EndDepth(epoch);
+		}
 		if (LabGpuReplay::PrepassRequested())
 			Deferred::PublishLabPrepass();
 		return;
@@ -284,6 +294,7 @@ void TerrainBlending::Hooks::Main_RenderDepth::thunk(bool a1, bool a2)
 	singleton.eyePosition = Util::GetEyePosition();
 
 	if (shaderCache->IsEnabled() && singleton.settings.Enabled) {
+		UtilityWorldCapture::Note(UtilityWorldCapture::Reach::Event::BlendActive);
 		mainDepth.depthSRV = REX::W32::AsW32(singleton.blendedDepthTexture->srv.get());
 		zPrepassCopy.depthSRV = REX::W32::AsW32(singleton.blendedDepthTexture->srv.get());
 
@@ -316,7 +327,13 @@ void TerrainBlending::Hooks::Main_RenderDepth::thunk(bool a1, bool a2)
 			ZoneScopedN("Terrain Depth - Game Render");
 			const LabDepth::Scope engine(LabDepth::Stage::Engine);
 			const LabDepth::OcclusionDepth occlusion(REX::W32::AsReal(mainDepth.views[0]));
+			const UtilityWorldCapture::Depth capture(_ReturnAddress(), REX::W32::AsReal(mainDepth.views[0]));
+			const auto epoch = UtilityWorldCapture::thread.depthEpoch;
+			if (epoch)
+				FramePipeline::BeginDepth(epoch);
 			func(a1, a2);
+			if (epoch)
+				FramePipeline::EndDepth(epoch);
 		}
 	}
 	if (LabGpuReplay::PrepassRequested())

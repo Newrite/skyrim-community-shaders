@@ -4,6 +4,9 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <memory>
+#include <new>
+#include <utility>
 #include <vector>
 
 namespace QueueSearch
@@ -42,6 +45,7 @@ namespace QueueSearch
 	struct Stats
 	{
 		std::uint64_t builds{}, copies{}, invalidated{}, changed{}, conflicts{};
+		std::uint64_t victimHeld{}, victimPromoted{}, victimReused{}, victimNodes{};
 	};
 
 	// Storage is reused, identities are valid only in the current queue.
@@ -71,26 +75,72 @@ namespace QueueSearch
 			}
 		};
 
+		static constexpr std::size_t kVictimCount = 16;
 		std::array<Entry, 64> entries{};
+		std::unique_ptr<std::array<Entry, kVictimCount>> victims;
+		bool victimRequested{};
+
+		void EnableVictims() noexcept
+		{
+			if (!victimRequested) {
+				victimRequested = true;
+				victims.reset(new (std::nothrow) std::array<Entry, kVictimCount>{});
+			}
+		}
+
+		[[nodiscard]] static std::size_t BinIndex(Key light) noexcept
+		{
+			return ((light >> 4) * 11400714819323198485ull) >> 58;
+		}
 
 		void Clear() noexcept
 		{
 			for (auto& e : entries)
 				e.Reset();
+			if (victims)
+				for (auto& e : *victims)
+					e.Reset();
 		}
 
 		[[nodiscard]] Entry& Bin(Key light) noexcept
 		{
-			return entries[((light >> 4) * 11400714819323198485ull) >> 58];
+			return entries[BinIndex(light)];
 		}
 
 		void Forget(Key light, Stats& stats) noexcept
 		{
-			auto& e = Bin(light);
-			if (e.light == light) {
-				stats.invalidated += !e.keys.empty();
-				e.Reset();
+			const auto bin = BinIndex(light);
+			auto* e = &entries[bin];
+			if (e->light != light && victims)
+				e = &(*victims)[bin & (kVictimCount - 1)];
+			if (e->light == light) {
+				stats.invalidated += !e->keys.empty();
+				e->Reset();
 			}
+		}
+
+		// Only already built entries are worth keeping in the reserve.
+		// Swap metadata and vector ownership. No list walk or key copy.
+		[[nodiscard]] Entry& Select(Key light, Stats& stats, bool& promoted) noexcept
+		{
+			const auto bin = BinIndex(light);
+			auto& primary = entries[bin];
+			if (!victims || primary.light == light)
+				return primary;
+			auto& victim = (*victims)[bin & (kVictimCount - 1)];
+			if (victim.light == light) {
+				std::swap(primary, victim);
+				// An existing victim may take the place of an empty or
+				// probationary primary. Those entries have no reusable keys.
+				if (victim.keys.empty())
+					victim.Reset();
+				promoted = true;
+				++stats.victimPromoted;
+			} else if (!primary.keys.empty()) {
+				std::swap(primary, victim);
+				++stats.victimHeld;
+			}
+			return primary;
 		}
 
 		template <class Node>
@@ -98,7 +148,8 @@ namespace QueueSearch
 		{
 			if (!first || !last || !shape || !light || n < 64 || n > 16384)
 				return Result::Invalid;
-			auto& e = Bin(light);
+			bool promoted = false;
+			auto& e = Select(light, stats, promoted);
 			const Key head = reinterpret_cast<Key>(first);
 			const Key tail = reinterpret_cast<Key>(last);
 			if (e.light != light || e.head != head || e.tail != tail || e.count != n) {
@@ -111,6 +162,10 @@ namespace QueueSearch
 				e.count = n;
 				e.visits = 1;
 				return Result::Defer;
+			}
+			if (promoted && !e.keys.empty()) {
+				++stats.victimReused;
+				stats.victimNodes += n;
 			}
 			if (e.keys.empty()) {
 				if (++e.visits < 3)

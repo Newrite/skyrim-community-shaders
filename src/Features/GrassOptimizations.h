@@ -17,6 +17,7 @@ public:
 	virtual std::string GetDisplayName() override { return T("feature.grass_optimizations.name", "Grass Optimizations"); }
 	virtual inline std::string GetShortName() override { return "GrassOptimizations"; }
 	virtual inline std::string_view GetShaderDefineName() override { return "GRASS_OPTIMIZATIONS"; }
+	std::vector<std::pair<std::string_view, std::string_view>> GetShaderDefineOptions() override;
 	virtual std::string_view GetCategory() const override { return FeatureCategories::kGrass; }
 
 	/** @brief Returns true only for the Grass shader type. */
@@ -258,7 +259,8 @@ private:
 	struct CullBucketSlot
 	{
 		CullBucketCB cull;
-		std::array<std::byte, 256 - sizeof(CullBucketCB)> cullPadding;
+		uint32_t decodedRotationCapacity;
+		std::array<std::byte, 256 - sizeof(CullBucketCB) - sizeof(uint32_t)> cullPadding;
 		TruePBR::GrassPBRConstants material;
 		std::array<std::byte, 256 - sizeof(TruePBR::GrassPBRConstants)> materialPadding;
 		GrassPerGeometry geometry;
@@ -473,6 +475,7 @@ private:
 	inline static constexpr uint32_t kSlotBytes = sizeof(CullBucketSlot);
 	inline static constexpr uint32_t kSlotMaterialOffset = offsetof(CullBucketSlot, material);
 	static_assert(sizeof(CullBucketSlot) == 768 && offsetof(CullBucketSlot, cull) == 0 &&
+				  offsetof(CullBucketSlot, decodedRotationCapacity) == 96 &&
 				  kSlotMaterialOffset == 256 && offsetof(CullBucketSlot, geometry) == 512);
 
 	std::unique_ptr<ConstantBuffer> vanillaDrawCB;

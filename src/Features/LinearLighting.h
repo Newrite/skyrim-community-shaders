@@ -107,9 +107,11 @@ struct LinearLighting : Feature
 	void SRGBToWorking(float* color) const;
 	RE::NiColor LightColorToWorking(const RE::NiLight* light, bool effect = false) const;
 	bool IsSunlightOverridden(const RE::NiLight* light) const;
+	bool IsSunlightOverridden(const RE::NiLight* light, const RE::NiColor& diffuse) const;
 	/** @brief Whether any light currently carries a working-space sunlight override. */
 	bool HasSunlightOverride() const { return workingSunlight != nullptr; }
 	float GetSunlightScale(const RE::NiLight* light) const;
+	float GetSunlightScale(bool overridden) const;
 	void SetSunlightColor(RE::NiLight* light, RE::NiColor color);
 	void ClearSunlightColor(const RE::NiLight* light);
 

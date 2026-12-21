@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
@@ -76,9 +77,9 @@ public:
 	std::unordered_map<const char*, bool> meshTextureCache;
 	// Keeps every cached key interned so its pointer cannot be recycled.
 	std::vector<RE::BSFixedString> meshTextureKeepAlive;
-	std::atomic<uint32_t> meshTextureGeneration{ 0 };
+	std::atomic<std::uint64_t> meshTextureGeneration{ 0 };
 	const char* lastMeshTextureKey = nullptr;
-	uint32_t lastMeshTextureGeneration = 0;
+	std::uint64_t lastMeshTextureGeneration = 0;
 	bool lastMeshTextureResult = false;
 
 	/**
@@ -94,6 +95,7 @@ public:
 	 * @brief Flags qualifying non-landscape draws so the shader applies stochastic variation.
 	 * @param a_pass The render pass being set up.
 	 */
+	template <bool LocalCache>
 	void BSLightingShader_SetupGeometry(RE::BSRenderPass* a_pass);
 
 	struct Hooks;

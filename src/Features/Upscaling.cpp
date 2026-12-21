@@ -2,6 +2,7 @@
 
 #include "../I18n/I18n.h"
 #include "Deferred.h"
+#include "DrawSurvey.h"
 #include "HDRDisplay.h"
 #include "Hooks.h"
 #include "RenderDoc.h"
@@ -10,6 +11,7 @@
 #include "Upscaling/DX12SwapChain.h"
 #include "Upscaling/FidelityFX.h"
 #include "Upscaling/Streamline.h"
+#include "UtilityQueryObserver.h"
 #include "Utils/DebugSection.h"
 #include "Utils/Game.h"
 #include "Utils/UI.h"
@@ -118,6 +120,7 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChainUpscaling(
 		logger::info("[Frame Generation] Frame Generation enabled, using D3D12 proxy");
 
 		if (upscaling.HasFrameGenModule()) {
+			UtilityQueryObserver::UnsupportedFactory(UtilityQueryObserver::Route::FrameGenProxy);
 			DX::ThrowIfFailed(D3D11CreateDevice(
 				pAdapter,
 				DriverType,
@@ -173,6 +176,18 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChainUpscaling(
 		pFeatureLevel,
 		ppImmediateContext);
 
+	namespace StackObserver = FramePipeline::Transport::StackObserver;
+	if (SUCCEEDED(ret)) {
+		if (StackObserver::Enabled())
+			StackObserver::Factory(reinterpret_cast<const void*>(ptrD3D11CreateDeviceAndSwapChainUpscaling),
+				ppDevice ? *ppDevice : nullptr, ppImmediateContext ? *ppImmediateContext : nullptr, DrawSurvey::StackProfile());
+		if (upscaling.IsBackendInitialized())
+			UtilityQueryObserver::UnsupportedFactory(UtilityQueryObserver::Route::StreamlineBackend);
+		else
+			UtilityQueryObserver::NativeFactoryReturned(UtilityQueryObserver::Route::UpscalingNative,
+				reinterpret_cast<const void*>(ptrD3D11CreateDeviceAndSwapChainUpscaling), ppDevice ? *ppDevice : nullptr,
+				ppImmediateContext ? *ppImmediateContext : nullptr, Flags);
+	}
 	if (upscaling.IsBackendInitialized()) {
 		upscaling.UpgradeBackendInterface((void**)&(*ppDevice));
 		upscaling.UpgradeBackendInterface((void**)&(*ppSwapChain));
@@ -180,6 +195,9 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChainUpscaling(
 		// Feature availability (notably Reflex/PCL) is only reliable after device bind.
 		upscaling.CheckBackendFeatures(pAdapter);
 		upscaling.PostBackendDevice();
+		if (SUCCEEDED(ret) && StackObserver::Needs(StackObserver::Stage::Provider))
+			StackObserver::Observe(StackObserver::Stage::Provider, ppDevice ? *ppDevice : nullptr,
+				ppImmediateContext ? *ppImmediateContext : nullptr, DrawSurvey::StackProfile());
 	}
 
 	return ret;
@@ -1096,6 +1114,7 @@ void Upscaling::ClearShaderCache()
 	depthRefractionUpscalePS = nullptr;  // com_ptr automatically releases
 	underwaterMaskUpscalePS = nullptr;   // com_ptr automatically releases
 	upscaleVS = nullptr;                 // com_ptr automatically releases
+	streamline.ReleaseDirectColorResources();
 }
 
 bool Upscaling::CopySharedD3D12Resources()
@@ -1439,7 +1458,7 @@ Upscaling::BlurResources Upscaling::GetBlurResources() const
 	return {};
 }
 
-void Upscaling::Upscale()
+bool Upscaling::Upscale()
 {
 	ZoneScoped;
 	auto upscaleMethod = GetUpscaleMethod();
@@ -1517,13 +1536,14 @@ void Upscaling::Upscale()
 		globals::profiler->EndPass();
 	}
 
+	bool nativeColorReady = false;
 	{
 		globals::profiler->BeginPass("Upscaling::Upscale");
 		state->BeginPerfEvent("Upscaling");
 		TracyD3D11Zone(globals::state->tracyCtx, "Upscaling Dispatch");
 
 		if (upscaleMethod == UpscaleMethod::kDLSS) {
-			streamline.Upscale(REX::W32::AsReal(main.texture), reactiveMaskTexture->resource.get(), transparencyCompositionMaskTexture->resource.get(), motionVectorCopyTexture->resource.get());
+			nativeColorReady = streamline.Upscale(REX::W32::AsReal(main.texture), reactiveMaskTexture->resource.get(), transparencyCompositionMaskTexture->resource.get(), motionVectorCopyTexture->resource.get());
 		} else if (upscaleMethod == UpscaleMethod::kFSR) {
 			fidelityFX.Upscale(REX::W32::AsReal(main.texture), reactiveMaskTexture->resource.get(), transparencyCompositionMaskTexture->resource.get(), REX::W32::AsReal(motionVector.texture), settings.sharpnessFSR);
 		}
@@ -1531,13 +1551,14 @@ void Upscaling::Upscale()
 		state->EndPerfEvent();
 		globals::profiler->EndPass();
 	}
+	return nativeColorReady;
 }
 
-void Upscaling::PerformUpscaling()
+bool Upscaling::PerformUpscaling()
 {
 	ZoneScoped;
 	TracyD3D11Zone(globals::state->tracyCtx, "Upscaling");
-	Upscale();
+	const bool nativeColorReady = Upscale();
 	UpscaleDepth();
 
 	auto& runtimeData = globals::game::graphicsState->GetRuntimeData();
@@ -1547,6 +1568,12 @@ void Upscaling::PerformUpscaling()
 
 	// Updates the PerFrame constant buffer so that dynamic resolution settings are disabled
 	UpdateCameraData();
+	if (nativeColorReady) {
+		// Match the normal final color resolve's state after UpscaleDepth used its OM targets.
+		globals::d3d::context->OMSetRenderTargets(0, nullptr, nullptr);
+		globals::game::stateUpdateFlags->set(RE::BSGraphics::ShaderFlags::DIRTY_RENDERTARGET);
+	}
+	return nativeColorReady;
 }
 
 void Upscaling::UpscaleDepth()
@@ -1782,10 +1809,9 @@ void Upscaling::Main_PostProcessing::thunk(RE::ImageSpaceManager* a_this, uint32
 	const bool prepareFrameGeneration = upscaling.ShouldPrepareFrameGeneration();
 	upscaling.frameGenerationPrepared = prepareFrameGeneration && upscaling.CopySharedD3D12Resources();
 
-	if (upscaleMethod != UpscaleMethod::kNONE && upscaleMethod != UpscaleMethod::kTAA)
-		upscaling.PerformUpscaling();
-
-	if (upscaleMethod == UpscaleMethod::kDLSS)
+	const bool nativeColorReady =
+		upscaleMethod != UpscaleMethod::kNONE && upscaleMethod != UpscaleMethod::kTAA && upscaling.PerformUpscaling();
+	if (upscaleMethod == UpscaleMethod::kDLSS && !nativeColorReady)
 		upscaling.ApplySharpening();
 
 	Util::SetTemporal(upscaleMethod == UpscaleMethod::kTAA);

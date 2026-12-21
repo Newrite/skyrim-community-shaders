@@ -117,6 +117,10 @@ public:
 
 	/** @brief Packed source records of every bucket, read by culling and the vertex shader. */
 	ID3D11ShaderResourceView* InstancePoolSRV() const { return instancePool.buffer ? instancePool.buffer->srv.get() : nullptr; }
+	static bool RotationTrialRequested();
+	void InvalidateRotationTrial() { decodedRotationInvalidated.store(true, std::memory_order_release); }
+	ID3D11ShaderResourceView* DecodedRotationSRV() const { return decodedRotationCopies ? decodedRotation->srv.get() : nullptr; }
+	uint32_t DecodedRotationCapacity() const { return decodedRotationCopies ? kDecodedRotationCapacity : 0; }
 	/** @brief Shared cull groups read by culling and the vertex shader. */
 	ID3D11ShaderResourceView* GroupPoolSRV() const { return groupPool.buffer ? groupPool.buffer->srv.get() : nullptr; }
 
@@ -208,6 +212,7 @@ private:
 	static uint32_t SelectUploadSlices(const GrassBucket& bucket, uint64_t& budgetBytes, uint64_t& uploadBytes);
 	/** @brief Uploads pending slices within the frame's budget through one staging map, into per-slice pool ranges. */
 	void UploadNewSlices(ID3D11DeviceContext* ctx);
+	void DecodeUploadedRotations(ID3D11DeviceContext* ctx);
 	/** @brief Maps room for `bytes` in the staging ring and outputs its offset; null when it cannot be mapped. */
 	uint8_t* MapUploadStaging(ID3D11DeviceContext* ctx, uint64_t bytes, uint64_t& offset);
 	/** @brief Queues a staging-to-pool copy, extending the previous copy when both ranges continue it. */
@@ -254,6 +259,14 @@ private:
 		uint32_t count;
 	};
 	std::vector<UploadCopy> uploadCopies;
+	static constexpr uint32_t kDecodedRotationCapacity = 1u << 18;
+	static constexpr uint32_t kDecodedRotationStride = 48;
+	std::unique_ptr<Buffer> decodedRotation;
+	std::unique_ptr<ConstantBuffer> decodedRotationDispatch;
+	winrt::com_ptr<ID3D11ComputeShader> decodedRotationCS;
+	uint64_t decodedRotationCopies = 0;
+	bool decodedRotationInitAttempted = false;
+	std::atomic_bool decodedRotationInvalidated{ false };
 
 	GrassPool instancePool;
 	GrassPool groupPool;

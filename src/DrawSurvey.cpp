@@ -4,14 +4,20 @@
 #include "LabIndirect.h"
 #include "LabPreSubmit.h"
 #include "LabTriangleOrder.h"
+#include "UtilityTrial/UtilityTrial.h"
+#include "UtilityWorldCapture.h"
+#include "FramePipeline/Lighting/RigidLighting.h"
+#include "LabGpuReplay.h"
 #include "LabInstances.h"
 #include "LiveStream.h"
 #include "WaterBatch.h"
 #include "Features/ExtendedHorizon/WaterNative.h"
 #include <wrl/client.h>
 #include "ShadowLab.h"
+#include "UtilityQueryObserver.h"
 
 #include "EngineFixes/WaterReflectionCubemapFix.h"
+#include "Features/Upscaling.h"
 #include "Globals.h"
 #include "State.h"
 
@@ -24,6 +30,7 @@
 
 namespace DrawSurvey
 {
+	namespace StackObserver = FramePipeline::Transport::StackObserver;
 	namespace
 	{
 		using Context = ID3D11DeviceContext;
@@ -351,10 +358,25 @@ namespace DrawSurvey
 			return omit;
 		}
 
+		bool UtilityExclusive(Context* context) noexcept
+		{
+			if ((trial != Trial::None && trial != Trial::Water) || phase.load(std::memory_order_relaxed) != Phase::Off)
+				return false;
+			const bool water = WaterInstalled();
+			if (water && (!UtilityQueryObserver::WaterBridgeInstalled(context) || !WaterBatch::UtilityDisjoint(context)))
+				return false;
+			return (water || trial == Trial::None) &&
+			       !LabGpuReplay::PrepassRequested() && !LabDepth::InOcclusionDepth(context);
+		}
+
 		struct Indexed
 		{
 			static void WINAPI thunk(Context* ctx, UINT n, UINT first, INT base)
 			{
+				if (UtilityWorldCapture::thread.depthEpoch && UtilityWorldCapture::Enabled() &&
+					UtilityTrial::Indexed(ctx, _ReturnAddress(), n, first, base,
+					    reinterpret_cast<UtilityTrial::Native>(func.address()), UtilityExclusive(ctx)))
+					return;
 				if (trial == Trial::Water && ctx == immediate && (WaterNative::scopeDepth || WaterBatch::auditDraws) &&
 					WaterBatch::Indexed(ctx, n, first, base, [](Context* c, uint32_t count, uint32_t begin, int32_t offset) {
 						Indexed::func(c, count, begin, offset);
@@ -409,6 +431,8 @@ namespace DrawSurvey
 					default: break;
 					}
 				}
+				if (FramePipeline::Lighting::Requested())
+					FramePipeline::Lighting::ObserveIndexed(ctx, _ReturnAddress(), n, first, base);
 				func(ctx, n, first, base);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
@@ -464,21 +488,26 @@ namespace DrawSurvey
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
+		void WaterQueryBeforeForward(Context* ctx, ID3D11Asynchronous* query, bool begin) noexcept
+		{
+			if (ctx != immediate || !query)
+				return;
+			Microsoft::WRL::ComPtr<ID3D11Query> typed;
+			if (SUCCEEDED(query->QueryInterface(IID_PPV_ARGS(typed.GetAddressOf())))) {
+				D3D11_QUERY_DESC desc{};
+				typed->GetDesc(&desc);
+				if (desc.Query == D3D11_QUERY_OCCLUSION || desc.Query == D3D11_QUERY_OCCLUSION_PREDICATE ||
+				    desc.Query == D3D11_QUERY_PIPELINE_STATISTICS)
+					WaterBatch::Query(ctx, begin);
+			}
+		}
+
 		template <bool Begin>
 		struct HardwareQuery
 		{
 			static void WINAPI thunk(Context* ctx, ID3D11Asynchronous* query)
 			{
-				if (ctx == immediate && query) {
-					Microsoft::WRL::ComPtr<ID3D11Query> typed;
-					if (SUCCEEDED(query->QueryInterface(IID_PPV_ARGS(typed.GetAddressOf())))) {
-						D3D11_QUERY_DESC desc{};
-						typed->GetDesc(&desc);
-						if (desc.Query == D3D11_QUERY_OCCLUSION || desc.Query == D3D11_QUERY_OCCLUSION_PREDICATE ||
-							desc.Query == D3D11_QUERY_PIPELINE_STATISTICS)
-							WaterBatch::Query(ctx, Begin);
-					}
-				}
+				WaterQueryBeforeForward(ctx, query, Begin);
 				func(ctx, query);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
@@ -552,17 +581,47 @@ namespace DrawSurvey
 			cap.error = std::move(why);
 			phase.store(Phase::Error);
 		}
+
+		template <class Hook>
+		StackObserver::Wrapper StackWrapper(unsigned slot) noexcept
+		{
+			return { slot, reinterpret_cast<const void*>(&Hook::thunk),
+				reinterpret_cast<const void*>(Hook::func.address()) };
+		}
+
+		template <unsigned Slot, class Hook>
+		void InstallStackHook(Context* ctx)
+		{
+			const bool observe = StackObserver::Needs(StackObserver::Stage::Renderer);
+			if (observe)
+				StackObserver::BeforeWaterHook(ctx, Slot);
+			stl::detour_vfunc<Slot, Hook>(ctx);
+			if (observe)
+				StackObserver::AfterWaterHook(ctx, StackWrapper<Hook>(Slot));
+		}
 	}
 
-	bool InstallIndexed(Context* ctx)
+	bool InstallIndexed(Context* ctx, bool utilityOnly, bool bridgeWater)
 	{
 		if (!ctx || REL::Module::get().version() != SKSE::RUNTIME_SSE_1_5_97)
 			return false;
 		const auto* vtable = *reinterpret_cast<void* const*>(ctx);
 		if (indexedVtable)
 			return indexedVtable == vtable;
-		stl::detour_vfunc<12, Indexed>(ctx);
-		indexedVtable = vtable;
+		const auto save = [](UtilityQueryObserver::IndexedCall original) noexcept {
+			Indexed::func = reinterpret_cast<std::uintptr_t>(original);
+		};
+		if (!UtilityQueryObserver::InstallIndexed(ctx, &Indexed::thunk, save,
+			    bridgeWater ? &WaterQueryBeforeForward : nullptr)) {
+			// A rejected native trial alone must not install a generic code detour.
+			if (utilityOnly && !std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\UtilityWorldSurvey.enable)"))
+				return false;
+			InstallStackHook<12, Indexed>(ctx);
+			if (!Indexed::func.address())
+				return false;
+		}
+		// A vtable fallback may install a new per-instance table.
+		indexedVtable = *reinterpret_cast<void* const*>(ctx);
 		return true;
 	}
 
@@ -582,6 +641,28 @@ namespace DrawSurvey
 		return waterInstalled.load(std::memory_order_acquire);
 	}
 
+	StackObserver::Profile StackProfile() noexcept
+	{
+		const auto& upscale = globals::features::upscaling;
+		return { upscale.IsBackendInitialized(), upscale.settings.frameGenerationMode != 0,
+			upscale.IsFrameGenerationActive(), upscale.IsFrameGenerationDx12PathActive() };
+	}
+
+	void ObserveStack(StackObserver::Stage stage, Context* ctx, std::int32_t providerResult) noexcept
+	{
+		if (!StackObserver::Needs(stage))
+			return;
+		const auto profile = StackProfile();
+		if (!WaterInstalled()) {
+			StackObserver::Observe(stage, globals::d3d::device, ctx, profile, {}, providerResult);
+			return;
+		}
+		const std::array wrappers{
+			StackWrapper<Indexed>(12), StackWrapper<HardwareQuery<true>>(27), StackWrapper<HardwareQuery<false>>(28)
+		};
+		StackObserver::Observe(stage, globals::d3d::device, ctx, profile, wrappers, providerResult);
+	}
+
 	bool EnabledAtStartup()
 	{
 		static const bool enabled = REL::Module::get().version() == SKSE::RUNTIME_SSE_1_5_97 &&
@@ -594,12 +675,23 @@ namespace DrawSurvey
 		if (!ctx || phase.load() != Phase::Off || WaterInstalled())
 			return;
 		const bool water = bool(std::ifstream(R"(Data\SKSE\Plugins\CommunityShaders\WaterBatch.enable)"));
-		if ((!EnabledAtStartup() && !water) || !InstallIndexed(ctx))
+		const bool bridgeWater = water && UtilityQueryObserver::WaterBridgeRequested();
+		if ((!EnabledAtStartup() && !water) || !InstallIndexed(ctx, false, bridgeWater))
 			return;
 		immediate = ctx;
 		if (water) {
-			stl::detour_vfunc<27, HardwareQuery<true>>(ctx);
-			stl::detour_vfunc<28, HardwareQuery<false>>(ctx);
+			if (UtilityQueryObserver::WaterBridgeInstalled(ctx)) {
+				logger::info("[Water Packets] DrawIndexed and Water query callbacks installed in the native Utility context shadow");
+			} else {
+				if (bridgeWater)
+					UtilityQueryObserver::LegacyWaterFallback(ctx);
+				InstallStackHook<27, HardwareQuery<true>>(ctx);
+				InstallStackHook<28, HardwareQuery<false>>(ctx);
+				if (bridgeWater)
+					logger::info("[Water Packets] Native Utility Water bridge unavailable, installed legacy Water query hooks");
+			}
+			// Query installation can also clone the same instance table.
+			indexedVtable = *reinterpret_cast<void* const*>(ctx);
 			waterInstalled.store(true, std::memory_order_release);
 		}
 		if (!EnabledAtStartup()) {

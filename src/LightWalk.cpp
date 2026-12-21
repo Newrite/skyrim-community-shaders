@@ -29,12 +29,12 @@ namespace LightWalk
 			Calls, Stock, Skipped, Fenced, Short, NoHint, Missing, Hits, Checks, Applied, Errors,
 			Visited, Steps, Reverse, HintMiss, NoHintHit, NoHintSteps, HitSteps, HitReverse,
 			Queues, Nested, LostLock, Erases, Sorted, Nearby, SortedHits, NearbyHits, Deferred,
-			Builds, Copies, Invalidated, Stamp, Conflicts, Idle, Total
+			Builds, Copies, Invalidated, Stamp, Conflicts, Idle, VictimHeld, VictimPromoted, VictimReused, VictimNodes, Total
 		};
 		constexpr std::array names{ "calls", "stock", "skipped", "fenced", "small", "noHint", "missing", "hits",
 			"checks", "applied", "errors", "visited", "steps", "reverse", "hintMiss", "noHintHit", "noHintSteps", "hitSteps", "hitReverse",
 			"queues", "nested", "lostLock", "erases", "sorted", "nearby", "sortedHits", "nearbyHits", "deferred",
-			"builds", "copies", "invalidated", "stamp", "conflicts", "idle" };
+			"builds", "copies", "invalidated", "stamp", "conflicts", "idle", "victimHeld", "victimPromoted", "victimReused", "victimNodes" };
 		static_assert(names.size() == Total);
 
 		struct Session
@@ -59,7 +59,7 @@ namespace LightWalk
 		thread_local Local local;
 		std::mutex guard;
 		Session trial;
-		std::atomic<bool> ready{}, automatic{}, running{}, failed{};
+		std::atomic<bool> ready{}, automatic{}, running{}, failed{}, victimMode{}, victimReady{};
 		uintptr_t attach{};
 		uint64_t body{};
 
@@ -424,6 +424,7 @@ namespace LightWalk
 		body = CodeHash(attach, 0x119);
 		ready = Original::func.address() == REL::ID(98902).address();
 		automatic = ready && opt;
+		victimMode = ready && bool(std::ifstream("Data/SKSE/Plugins/CommunityShaders/LightWalkVictim.enable"));
 		if (automatic) {
 			trial.mode = Mode::Fast;
 			trial.id = 1;
@@ -469,6 +470,7 @@ namespace LightWalk
 		}
 		Json result{
 			{ "available", ready.load() }, { "active", running.load() }, { "failed", failed.load() }, { "automatic", automatic.load() },
+			{ "victimMode", victimMode.load() }, { "victimReady", victimReady.load() },
 			{ "mode", detail::modes[static_cast<size_t>(trial.mode)] }, { "id", trial.id }, { "frames", trial.frames }
 		};
 		for (size_t i = 0; i < names.size(); ++i)
@@ -495,6 +497,10 @@ namespace LightWalk
 			t.sample.counts[Invalidated] = t.stats.invalidated;
 			t.sample.counts[Stamp] = t.stats.changed;
 			t.sample.counts[Conflicts] = t.stats.conflicts;
+			t.sample.counts[VictimHeld] = t.stats.victimHeld;
+			t.sample.counts[VictimPromoted] = t.stats.victimPromoted;
+			t.sample.counts[VictimReused] = t.stats.victimReused;
+			t.sample.counts[VictimNodes] = t.stats.victimNodes;
 			if (t.sample.mode == Mode::Fast && (t.verified >= 4096 || !t.sample.counts[Hits])) {
 				const auto& c = t.sample.counts;
 				t.demand.Observe(c[Hits], c[Checks] - c[HintMiss], c[HitSteps], c[Copies]);
@@ -529,6 +535,10 @@ namespace LightWalk
 			++trial.frames;
 			++trial.counts[Idle];
 			return;
+		}
+		if (victimMode.load(std::memory_order_relaxed) && !t.index.victimRequested) {
+			t.index.EnableVictims();
+			victimReady.store(bool(t.index.victims), std::memory_order_relaxed);
 		}
 		t.stats = {};
 		t.sample = trial;

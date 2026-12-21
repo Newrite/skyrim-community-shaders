@@ -108,6 +108,8 @@ private:
 	DirectX::XMUINT4 reflectionFlags{};
 	std::unique_ptr<Texture2D> reflectionSkySH;
 	winrt::com_ptr<ID3D11ComputeShader> reflectionCS, reflectionSkyCS;
+	std::unique_ptr<Texture2D> reflectionSkyParts;
+	winrt::com_ptr<ID3D11ComputeShader> reflectionSkyPartsCS, reflectionSkyFinishCS;
 	winrt::com_ptr<ID3D11SamplerState> reflectionSampler;
 	bool reflectionShadersRequested = false;
 	uint32_t mediumCompositeFrame = UINT32_MAX;

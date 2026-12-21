@@ -5,8 +5,10 @@
 #include "Menu.h"
 #include "Menu/Fonts.h"
 #include "State.h"
+#include "TerrainMeshTextureCache.h"
 
 #include <cctype>
+#include <filesystem>
 
 #define I18N_KEY_PREFIX "feature.terrain_variation."
 
@@ -94,11 +96,11 @@ void TerrainVariation::DataLoaded()
 
 	const std::unique_lock lock(meshTextureMutex);
 
+	meshTextureGeneration.fetch_add(1, std::memory_order_release);
 	landscapeDiffusePaths.clear();
 	landscapeDiffuseFileNames.clear();
 	meshTextureCache.clear();
 	meshTextureKeepAlive.clear();
-	meshTextureGeneration.fetch_add(1, std::memory_order_release);
 
 	auto addTextureSet = [this](RE::BGSTextureSet* textureSet) {
 		if (textureSet == nullptr) {
@@ -159,6 +161,7 @@ bool TerrainVariation::IsLandscapeDiffuseTexture(const RE::BSFixedString& a_name
 	return it->second;
 }
 
+template <bool LocalCache>
 void TerrainVariation::BSLightingShader_SetupGeometry(RE::BSRenderPass* a_pass)
 {
 	auto& descriptor = globals::state->permutationData.ExtraFeatureDescriptor;
@@ -199,24 +202,32 @@ void TerrainVariation::BSLightingShader_SetupGeometry(RE::BSRenderPass* a_pass)
 	}
 
 	const char* key = baseTexture->name.c_str();
-	const uint32_t generation = meshTextureGeneration.load(std::memory_order_acquire);
-	if (key != lastMeshTextureKey || generation != lastMeshTextureGeneration) {
-		lastMeshTextureResult = IsLandscapeDiffuseTexture(baseTexture->name);
-		lastMeshTextureKey = key;
-		lastMeshTextureGeneration = generation;
+	const auto generation = meshTextureGeneration.load(std::memory_order_acquire);
+	bool varies{};
+	if constexpr (LocalCache) {
+		static thread_local constinit TerrainMeshTextureCache::Recent recent;
+		varies = recent.Get(key, generation, [&] { return IsLandscapeDiffuseTexture(baseTexture->name); });
+	} else {
+		if (key != lastMeshTextureKey || generation != lastMeshTextureGeneration) {
+			lastMeshTextureResult = IsLandscapeDiffuseTexture(baseTexture->name);
+			lastMeshTextureKey = key;
+			lastMeshTextureGeneration = generation;
+		}
+		varies = lastMeshTextureResult;
 	}
-	if (lastMeshTextureResult) {
+	if (varies) {
 		descriptor |= uint(State::ExtraFeatureDescriptors::TVMeshVariation);
 	}
 }
 
 struct TerrainVariation::Hooks
 {
+	template <bool LocalCache>
 	struct BSLightingShader_SetupGeometry
 	{
 		static void thunk(RE::BSShader* This, RE::BSRenderPass* Pass, uint32_t RenderFlags)
 		{
-			globals::features::terrainVariation.BSLightingShader_SetupGeometry(Pass);
+			globals::features::terrainVariation.BSLightingShader_SetupGeometry<LocalCache>(Pass);
 			func(This, Pass, RenderFlags);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -224,7 +235,15 @@ struct TerrainVariation::Hooks
 
 	static void Install()
 	{
-		stl::write_vfunc<0x6, BSLightingShader_SetupGeometry>(RE::VTABLE_BSLightingShader[0]);
+		std::error_code error;
+		const bool localCache = std::filesystem::is_regular_file(
+			"Data/SKSE/Plugins/CommunityShaders/TerrainMeshTextureCache.enable", error);
+		if (localCache) {
+			stl::write_vfunc<0x6, BSLightingShader_SetupGeometry<true>>(RE::VTABLE_BSLightingShader[0]);
+			logger::info("TerrainVariation: Thread-local mesh texture cache enabled");
+		} else {
+			stl::write_vfunc<0x6, BSLightingShader_SetupGeometry<false>>(RE::VTABLE_BSLightingShader[0]);
+		}
 		logger::info("TerrainVariation: Installed hooks - BSLightingShader_SetupGeometry");
 	}
 };

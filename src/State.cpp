@@ -1580,11 +1580,11 @@ void State::UpdateSharedData([[maybe_unused]] bool a_inWorld, [[maybe_unused]] b
 		auto* shadowSceneNode = shaderManager->shadowSceneNode[0];
 		const auto* sunLight = shadowSceneNode ? shadowSceneNode->GetRuntimeData().sunLight : nullptr;
 		if (auto* dirLight = sunLight ? skyrim_cast<RE::NiDirectionalLight*>(sunLight->light.get()) : nullptr) {
-			auto& lightRuntimeData = dirLight->GetLightRuntimeData();
-			lighting.directionalLight = dirLight;
+			const auto& lightRuntimeData = dirLight->GetLightRuntimeData();
+			const auto& linearLighting = globals::features::linearLighting;
 			lighting.directional.color = lightRuntimeData.diffuse;
-			lighting.directional.intensity = lightRuntimeData.fade;
-			lighting.directional.intensity *= globals::features::linearLighting.GetSunlightScale(dirLight);
+			lighting.directionalColorInWorkingSpace = linearLighting.IsSunlightOverridden(dirLight, lighting.directional.color);
+			lighting.directional.intensity = lightRuntimeData.fade * linearLighting.GetSunlightScale(lighting.directionalColorInWorkingSpace);
 			lighting.directional.alpha = lighting.directional.intensity;
 
 			const auto& direction = dirLight->GetWorldDirection();

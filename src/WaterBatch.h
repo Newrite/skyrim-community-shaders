@@ -27,6 +27,7 @@ namespace WaterBatch
 	void RecordPixelReads(ID3D11PixelShader*, ID3D10Blob*);
 	bool Busy() noexcept;
 	bool Active() noexcept;
+	bool UtilityDisjoint(ID3D11DeviceContext*) noexcept;
 	bool ConsumedPass(RE::BSRenderPass*, uint32_t, bool, uint32_t);
 	void BeginFrame(ID3D11DeviceContext*);
 	void EndFrame(ID3D11DeviceContext*);

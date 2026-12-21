@@ -7,6 +7,20 @@
 #include <DirectXTex.h>
 #include <charconv>
 
+namespace
+{
+	bool ImmediateFlowmapCopies() noexcept
+	{
+		static const bool enabled = [] {
+			std::error_code error;
+			return REL::Module::get().version() == SKSE::RUNTIME_SSE_1_5_97 &&
+			       std::filesystem::is_regular_file(
+				       "Data/SKSE/Plugins/CommunityShaders/FramePipelineUtilityImmediateFlowmap.enable", error);
+		}();
+		return enabled;
+	}
+}
+
 bool Flowmap::TryGetFlowmap(RE::NiPointer<RE::NiSourceTexture>& outFlowmapTex) const
 {
 	if (!flowmapTex || !flowmapTex->rendererTexture || !flowmapTex->rendererTexture->texture || !flowmapTex->rendererTexture->resourceView)
@@ -178,8 +192,9 @@ bool Flowmap::GenerateFlowmap(bool useMips)
 		return false;
 	}
 
+	const bool immediateCopies = ImmediateFlowmapCopies() && ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
 	winrt::com_ptr<ID3D11DeviceContext> deferredCtx;
-	if (FAILED(dvc->CreateDeferredContext(0, deferredCtx.put()))) {
+	if (!immediateCopies && FAILED(dvc->CreateDeferredContext(0, deferredCtx.put()))) {
 		logger::error("[Unified Water] [Flowmap] Failed to create deferred context");
 		return false;
 	}
@@ -323,39 +338,50 @@ bool Flowmap::GenerateFlowmap(bool useMips)
 	}
 	Util::SetResourceName(flowmap.get(), "UnifiedWater::Flowmap");
 
-	for (const auto& [x, y, flowTex] : cells) {
-		D3D11_TEXTURE2D_DESC srcDesc{};
-		flowTex->GetDesc(&srcDesc);
+	const auto copyCells = [&](ID3D11DeviceContext* destination) {
+		for (const auto& [x, y, flowTex] : cells) {
+			D3D11_TEXTURE2D_DESC srcDesc{};
+			flowTex->GetDesc(&srcDesc);
 
-		const UINT sx = static_cast<UINT>(x + offsetX);
-		const UINT sy = static_cast<UINT>(y + offsetY);
-		const UINT dstX0 = sx * 64;
+			const UINT sx = static_cast<UINT>(x + offsetX);
+			const UINT sy = static_cast<UINT>(y + offsetY);
+			const UINT dstX0 = sx * 64;
 
-		const UINT maxMipLevel = useMips ? 6u : 1u;
-		for (UINT mipLevel = 0; mipLevel < maxMipLevel; ++mipLevel) {
-			const UINT srcSub = D3D11CalcSubresource(mipLevel, 0, srcDesc.MipLevels);
-			const UINT dstSub = D3D11CalcSubresource(mipLevel, 0, desc.MipLevels);
-			const UINT tileSize = std::max(1u, 64u >> mipLevel);
-			const UINT flowmapHeight = std::max(1u, desc.Height >> mipLevel);
-			const UINT dstX = dstX0 >> mipLevel;
-			const UINT dstY = flowmapHeight - (sy + 1) * tileSize;
+			const UINT maxMipLevel = useMips ? 6u : 1u;
+			for (UINT mipLevel = 0; mipLevel < maxMipLevel; ++mipLevel) {
+				const UINT srcSub = D3D11CalcSubresource(mipLevel, 0, srcDesc.MipLevels);
+				const UINT dstSub = D3D11CalcSubresource(mipLevel, 0, desc.MipLevels);
+				const UINT tileSize = std::max(1u, 64u >> mipLevel);
+				const UINT flowmapHeight = std::max(1u, desc.Height >> mipLevel);
+				const UINT dstX = dstX0 >> mipLevel;
+				const UINT dstY = flowmapHeight - (sy + 1) * tileSize;
 
-			deferredCtx->CopySubresourceRegion(flowmap.get(), dstSub, dstX, dstY, 0, flowTex.get(), srcSub, nullptr);
+				destination->CopySubresourceRegion(flowmap.get(), dstSub, dstX, dstY, 0, flowTex.get(), srcSub, nullptr);
+			}
 		}
-	}
+	};
 
 	winrt::com_ptr<ID3D11CommandList> commandList;
-	if (deferredCtx && FAILED(deferredCtx->FinishCommandList(FALSE, commandList.put()))) {
-		logger::error("[Unified Water] [Flowmap] FinishCommandList failed");
-		return false;
+	if (deferredCtx) {
+		copyCells(deferredCtx.get());
+		if (FAILED(deferredCtx->FinishCommandList(FALSE, commandList.put()))) {
+			logger::error("[Unified Water] [Flowmap] FinishCommandList failed");
+			return false;
+		}
 	}
 
 	{
 		LoadWatchdog::SetStep("submitting the flowmap", "another plugin holds the engine's renderer lock (frame generation, overlays or capture tools)");
 		{
 			const Util::RendererLock lock(*renderer);
-			ctx->ExecuteCommandList(commandList.get(), TRUE);
+			if (immediateCopies) {
+				copyCells(ctx);
+			} else {
+				ctx->ExecuteCommandList(commandList.get(), TRUE);
+			}
 		}
+		if (immediateCopies)
+			logger::info("[Unified Water] [Flowmap] Directly submitted {} texture copies", cells.size() * (useMips ? 6u : 1u));
 
 		LoadWatchdog::SetStep("saving the flowmap", "GPU readback is not completing (driver or frame generation), or the file write is blocked");
 

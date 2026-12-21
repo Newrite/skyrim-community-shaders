@@ -1,4 +1,11 @@
 #include "Globals.h"
+#include "WorldPack/Provider.h"
+
+#include <intrin.h>
+#include "UtilityWorldCapture.h"
+#include "FramePipeline/Sources/StaticSources.h"
+#include "FramePipeline/Lighting/MaterialProbe.h"
+#include "UtilityFrame.h"
 
 #include "CSEditor/SceneManager/SceneManager.h"
 #include "CSEditor/SceneManager/SceneSettingsManager.h"
@@ -305,8 +312,27 @@ namespace globals
 	{
 		static HRESULT thunk(ID3D11DeviceContext* This, ID3D11Resource* pResource, UINT Subresource, D3D11_MAP MapType, UINT MapFlags, D3D11_MAPPED_SUBRESOURCE* pMappedResource)
 		{
+			using namespace WorldPack::Detail;
+			const auto seen = OwnerCall(This) ? mapReturn : 0;
+			const bool nativeVS = seen && reinterpret_cast<std::uintptr_t>(_ReturnAddress()) == seen;
+			const auto ticket = seen ? live.Begin(nativeVS, pResource) : 0;
+			FramePipeline::Sources::ObserveMapWrite(pResource);
+			UtilityWorldCapture::WriteNotice world(pResource);
+			const auto frame = UtilityFrame::BeforeMap(_ReturnAddress(), _AddressOfReturnAddress(),
+				This, pResource, Subresource, MapType, MapFlags);
 			HRESULT hr = func(This, pResource, Subresource, MapType, MapFlags, pMappedResource);
+			if (ticket) {
+				const bool valid = seen == mapReturn && OwnerCall(This) && hr == S_OK && This == globals::d3d::context && !Subresource &&
+				                   MapType == D3D11_MAP_WRITE_DISCARD && !MapFlags && pMappedResource;
+				live.Finish(ticket, pResource, valid ? pMappedResource->pData : nullptr);
+			}
+			UtilityFrame::AfterMap(frame, This, pResource, frame && hr == S_OK && pMappedResource && pMappedResource->pData);
+			UtilityWorldCapture::MapResult(_ReturnAddress(), _AddressOfReturnAddress(), This, pResource,
+				Subresource, MapType, MapFlags, hr, pMappedResource, world.Complete());
 			if (hr == S_OK) {
+				if (pMappedResource && pMappedResource->pData)
+					FramePipeline::Lighting::MaterialProbe::Mapped(_ReturnAddress(), This, pResource,
+						Subresource, MapType, MapFlags, pMappedResource->pData);
 				if (*globals::game::perFrame.get() == pResource)
 					globals::game::mappedFrameBuffer = pMappedResource;
 			}
@@ -324,17 +350,36 @@ namespace globals
 	{
 		static void thunk(ID3D11DeviceContext* This, ID3D11Resource* pResource, UINT Subresource)
 		{
+			if (WorldPack::Detail::OwnerCall(This))
+				WorldPack::Detail::live.Invalidate(pResource);
+			FramePipeline::Sources::ObserveMapWrite(pResource);
+			UtilityWorldCapture::WriteNotice world(pResource);
+			const auto frame = UtilityFrame::BeforeUnmap(_ReturnAddress(), _AddressOfReturnAddress(),
+				This, pResource, Subresource);
 			if (*globals::game::perFrame.get() == pResource && globals::game::mappedFrameBuffer) {
 				CacheFramebuffer();
 			}
+			FramePipeline::Lighting::MaterialProbe::Unmapping(This, pResource, Subresource);
 			func(This, pResource, Subresource);
+			UtilityFrame::AfterUnmap(frame, This, pResource);
+			UtilityWorldCapture::UnmapResult(_ReturnAddress(), _AddressOfReturnAddress(), This, pResource,
+				Subresource, world.Complete());
 		}
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 
 	void InstallD3DHooks(ID3D11DeviceContext* a_context)
 	{
+		WorldPack::Detail::provider.Begin(a_context);
+		UtilityFrame::BeforeInstall(a_context);
 		stl::detour_vfunc<14, ID3D11DeviceContext_Map>(a_context);
 		stl::detour_vfunc<15, ID3D11DeviceContext_Unmap>(a_context);
+		WorldPack::Detail::provider.Finish(
+			{ ID3D11DeviceContext_Map::func.address(), ID3D11DeviceContext_Unmap::func.address() },
+			{ reinterpret_cast<std::uintptr_t>(ID3D11DeviceContext_Map::thunk), reinterpret_cast<std::uintptr_t>(ID3D11DeviceContext_Unmap::thunk) });
+		UtilityFrame::AfterInstall(ID3D11DeviceContext_Map::func.address(), ID3D11DeviceContext_Unmap::func.address(),
+			reinterpret_cast<std::uintptr_t>(ID3D11DeviceContext_Map::thunk),
+			reinterpret_cast<std::uintptr_t>(ID3D11DeviceContext_Unmap::thunk));
+		UtilityWorldCapture::ObserveInstall(a_context);
 	}
 }

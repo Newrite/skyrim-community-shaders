@@ -155,7 +155,8 @@ public:
 
 	void ConfigureTAA();
 	void ConfigureUpscaling(RE::BSGraphics::State* a_state);
-	void Upscale();
+	// Returns true when the DLSS color result is already available in MAIN.
+	bool Upscale();
 
 	// D3D11 textures
 	Texture2D* reactiveMaskTexture = nullptr;
@@ -192,7 +193,7 @@ public:
 	/** @brief Copies depth and motion vectors for frame generation; returns false if its shaders or shared buffers are unavailable. */
 	bool CopySharedD3D12Resources();
 	void PostDisplay();
-	void PerformUpscaling();
+	bool PerformUpscaling();
 	void UpscaleDepth();
 
 	/**

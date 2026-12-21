@@ -254,6 +254,13 @@ void GrassOptimizations::DrawSettings()
 	ImGui::EndDisabled();
 }
 
+std::vector<std::pair<std::string_view, std::string_view>> GrassOptimizations::GetShaderDefineOptions()
+{
+	if (GrassBucketStore::RotationTrialRequested())
+		return { { "GRASS_DECODED_ROTATION", "1" } };
+	return {};
+}
+
 bool GrassOptimizations::HasShaderDefine(RE::BSShader::Type shaderType)
 {
 	return shaderType == RE::BSShader::Type::Grass;
@@ -279,6 +286,8 @@ void GrassOptimizations::ClearShaderCache()
 	adaptiveCullCS = nullptr;
 	adaptiveCullCSFailed = false;
 	bucketStore.meshLibrary.ClearShaderCache();
+	if (GrassBucketStore::RotationTrialRequested())
+		bucketStore.InvalidateRotationTrial();
 }
 
 json GrassOptimizations::Control(const json& args)
@@ -572,6 +581,10 @@ void GrassOptimizations::DrawBucket(GrassBucket& b)
 	ctx1->VSSetConstantBuffers1(13, 1, &bucketCB, &bucketFirst, &bucketNum);
 
 	bool bindSharedViews = true;
+	auto* decodedRotation = bucketStore.DecodedRotationSRV();
+	winrt::com_ptr<ID3D11ShaderResourceView> previousRotationSlot;
+	if (decodedRotation)
+		ctx->VSGetShaderResources(6, 1, previousRotationSlot.put());
 	for (uint32_t tier = 0; tier < kTierCount; ++tier) {
 		ID3D11Buffer* vertexBuffer = meshVB;
 		ID3D11Buffer* indexBuffer = indexB;
@@ -607,8 +620,14 @@ void GrassOptimizations::DrawBucket(GrassBucket& b)
 		auto offset = (b.cullSlot * kTierCount + tier) * kArgsStride;
 		if (DrawSurvey::detailed.load(std::memory_order_relaxed))
 			DrawSurvey::Grass(bucketStore.arguments->resource.get(), offset, tier, b.drawResources.diffuseTexture->name.c_str());
+		if (decodedRotation)
+			ctx->VSSetShaderResources(6, 1, &decodedRotation);
 		if (!GrassDepthOrder::Draw(ctx, bucketStore.cullOutput, tier, bucketStore.arguments->resource.get(), offset))
 			ctx->DrawIndexedInstancedIndirect(bucketStore.arguments->resource.get(), offset);
+	}
+	if (decodedRotation) {
+		auto* original = previousRotationSlot.get();
+		ctx->VSSetShaderResources(6, 1, &original);
 	}
 }
 

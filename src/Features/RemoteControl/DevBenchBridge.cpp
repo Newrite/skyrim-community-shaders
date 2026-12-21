@@ -33,8 +33,13 @@
 #	include "WaterBatch.h"
 #	include "ShadowLab.h"
 #	include "LabTransforms.h"
+#	include "WorldPack/WorldPack.h"
 #	include "TechniqueLab.h"
 #	include "LightWalk.h"
+#	include "UtilityTrial/UtilityTrial.h"
+#	include "FramePipeline/Pipeline.h"
+#	include "FramePipeline/Motion/Motion.h"
+#	include "FramePipeline/PixelRuns/PixelRuns.h"
 #	include "Features/GrassCollision.h"
 #	include "Features/GrassOptimizations.h"
 #	include "LabDepth.h"
@@ -1004,6 +1009,31 @@ namespace
 		RunHandler("communityshaders.transforms", &LabTransforms::Control, a_argsJson, a_sink, a_write);
 	}
 
+	void WorldPackToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.worldpack", &WorldPack::Control, a_argsJson, a_sink, a_write);
+	}
+
+	void UtilityTrialToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.utilityworld", &UtilityTrial::Control, a_argsJson, a_sink, a_write);
+	}
+
+	void MotionHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.motion", &FramePipeline::Motion::Control, a_argsJson, a_sink, a_write);
+	}
+
+	void FramePipelineHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.framepipeline", &FramePipeline::Control, a_argsJson, a_sink, a_write);
+	}
+
+	void PixelRunsToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
+	{
+		RunHandler("communityshaders.pixelruns", &PixelRuns::Control, a_argsJson, a_sink, a_write);
+	}
+
 	void LightWalkToolHandler(void*, const char* a_argsJson, void* a_sink, DevBenchAPI::WriteFn a_write)
 	{
 		RunHandler("communityshaders.lightwalk", &LightWalk::Control, a_argsJson, a_sink, a_write);
@@ -1111,7 +1141,7 @@ namespace
 	{
 		RunHandler("communityshaders.cascades", [](const json& args) -> json {
 			if (args.value("action", "status") == "capture")
-				return { { "queued", LabShadow::Arm(args.value("frames", 90u)) } };
+				return { { "queued", LabShadow::Arm(args.value("frames", 90u), args.value("activity", false)) } };
 			if (LabShadow::Busy())
 				return { { "busy", true } };
 			auto report = LabShadow::Read();
@@ -1124,6 +1154,9 @@ namespace
 					json row = { { "cascade", p.cascade }, { "cpuMs", p.cpuMs } };
 					if (p.gpuMs)
 						row["gpuMs"] = *p.gpuMs;
+					if (p.activity)
+						row["activity"] = { { "iaVertices", p.activity->iaVertices }, { "iaPrimitives", p.activity->iaPrimitives },
+							{ "vs", p.activity->vs }, { "ps", p.activity->ps }, { "cs", p.activity->cs } };
 					if (p.map) {
 						row["matrix"] = p.map->lightTransform;
 						row["viewport"] = p.map->viewport;
@@ -1132,9 +1165,10 @@ namespace
 					}
 					s.push_back(std::move(row));
 				}
-				frames.push_back({ { "frame", f.number }, { "skipped", f.omittedScopes }, { "unavailable", f.noQuerySlot || f.invalidGpu }, { "scopes", std::move(s) } });
+				frames.push_back({ { "frame", f.number }, { "presentSerial", f.presentSerial }, { "scene", f.scene },
+					{ "presentQpc", f.presentQpc }, { "eligible", f.eligible }, { "skipped", f.omittedScopes }, { "unavailable", f.noQuerySlot || f.invalidGpu }, { "scopes", std::move(s) } });
 			}
-			return { { "busy", false }, { "ready", true }, { "id", report->captureId }, { "failed", report->queryFailure }, { "frames", std::move(frames) } };
+			return { { "busy", false }, { "ready", true }, { "id", report->captureId }, { "failed", report->queryFailure }, { "activity", report->activityRequested }, { "frames", std::move(frames) } };
 		}, a_argsJson, a_sink, a_write);
 	}
 
@@ -1365,6 +1399,21 @@ namespace DevBenchBridge
 		static constexpr const char* transformsDesc =
 			R"({"description":"Finite per-frame transform reuse audit on SE 1.5.97. Requires Transforms.enable.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status"]},"frames":{"type":"integer","minimum":1,"maximum":300},"mode":{"type":"string","enum":["stock","observe","cache"]}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.transforms", transformsDesc, &TransformsToolHandler, nullptr);
+		static constexpr const char* worldPackDesc =
+			R"({"description":"Bounded SE Lighting 3x4 packing trial. Requires WorldPack.enable. Check runs the native reference on a mirror. Stop requires the current id.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","status","stop"]},"mode":{"type":"string","enum":["stock","check","fast"]},"id":{"type":"integer","minimum":1},"frames":{"type":"integer","minimum":1,"maximum":1800}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.worldpack", worldPackDesc, &WorldPackToolHandler, nullptr);
+		static constexpr const char* utilityTrialDesc =
+			R"({"description":"Bounded Utility depth trial. Verify a nonempty depth pair before a single-mesh pilot.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","status","stop"]},"id":{"type":"integer","minimum":1},"mode":{"type":"string","enum":["stock","survey","qualify","verify","pilot"]},"proof":{"type":"integer","minimum":1},"frames":{"type":"integer","minimum":1,"maximum":900},"scans":{"type":"integer","minimum":1,"maximum":128},"seek":{"type":"integer","minimum":0,"maximum":100000},"cursor":{"type":"integer","minimum":0,"maximum":8}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.utilityworld", utilityTrialDesc, &UtilityTrialToolHandler, nullptr);
+		static constexpr const char* motionDesc =
+			R"({"description":"Bounded primary Present recording of the player and attached camera with per-frame trial counters. Use stop with the current id before paged read.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status","read"]},"id":{"type":"integer","minimum":1},"duration_seconds":{"type":"integer","minimum":1,"maximum":60},"max_samples":{"type":"integer","minimum":1,"maximum":32768},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":256}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.motion", motionDesc, &MotionHandler, nullptr);
+		static constexpr const char* framePipelineDesc =
+			R"({"description":"Bounded SE Utility frame pipeline. Requires FramePipelineUtilitySources.enable and a certified immediate context. Pilot requires current verified single-owner depth evidence. Packet verification is tagged and unculled and never grants pilot proof.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","stop","status"]},"id":{"type":"integer","minimum":1},"mode":{"type":"string","enum":["stock","warm","prepare","verify","pilot"]},"frames":{"type":"integer","minimum":1,"maximum":1800},"proof":{"type":"integer","minimum":1},"visibility":{"type":"string","enum":["none","side","hiz"]},"indexLimit":{"type":"integer","minimum":3,"maximum":12288},"scans":{"type":"integer","minimum":1,"maximum":4096},"cursor":{"type":"integer","minimum":0,"maximum":8},"path":{"type":"string","enum":["tagged","native","resident"]},"packing":{"type":"string","enum":["structured","replica","typed"]},"async":{"type":"boolean"},"readback":{"type":"boolean"},"hoist":{"type":"boolean"},"packet":{"type":"boolean","description":"Private multi-owner comparison for verify, tagged, visibility none. Keeps all original draws."},"seal":{"type":"string","enum":["depth","present"]}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.framepipeline", framePipelineDesc, &FramePipelineHandler, nullptr);
+		static constexpr const char* pixelRunsDesc =
+			R"({"description":"Bounded SE PS resource commit trial. Requires PixelRuns.enable. Use census, check, pilot and measure in order.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","status","stop"]},"id":{"type":"integer","minimum":1},"mode":{"type":"string","enum":["stock","census","check","pilot","measure"]},"frames":{"type":"integer","minimum":1,"maximum":1800}},"required":["action"]}})";
+		dvb->RegisterTool("communityshaders.pixelruns", pixelRunsDesc, &PixelRunsToolHandler, nullptr);
 		static constexpr const char* lightWalkDesc =
 			R"({"description":"SE 1.5.97 live light membership. LightWalk.enable allows 90 second trials. LightWalkAuto.enable allows status only.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["start","status","stop"]},"mode":{"type":"string","enum":["stock","check","fast"]},"id":{"type":"integer","minimum":1}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.lightwalk", lightWalkDesc, &LightWalkToolHandler, nullptr);
@@ -1378,7 +1427,7 @@ namespace DevBenchBridge
 			R"({"description":"Temporary LOD groups. 0 restore, 1 measure, 2 conservative early, 3 all early, 4 complete visible groups, 5 include reflection views, 6 observe complete segments, 7 batch complete segments, 8 index ranges of native BTO (v4 only). Restore before changing worlds.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","set"]},"mode":{"type":"integer","minimum":0,"maximum":8}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.lodbatches", lodDesc, &LodToolHandler, nullptr);
 		static constexpr const char* cascadesDesc =
-			R"({"description":"Measure per-cascade update cadence and CPU/GPU intervals over a finite sequence of Presents.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status"]},"frames":{"type":"integer","minimum":1,"maximum":600}},"required":["action"]}})";
+			R"({"description":"Measure regular cascades over primary Presents. Optional activity adds a separate pipeline-statistics arm.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status"]},"frames":{"type":"integer","minimum":1,"maximum":600},"activity":{"type":"boolean"}},"required":["action"]}})";
 		dvb->RegisterTool("communityshaders.cascades", cascadesDesc, &CascadesToolHandler, nullptr);
 		static constexpr const char* depthDesc =
 			R"({"description":"Measure depth prepass. Timing modes 0 all stages, 1 full only, 2 census. Occlusion capture requires DrawSurvey.enable and 1-360 frames. Probe modes 0 visibility, 1 CPU, 2 GPU, 3 marker control. Retrieve rows with occlusion-status and nextOffset.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["capture","status","occlusion-capture","occlusion-status"]},"frames":{"type":"integer","minimum":1,"maximum":600},"mode":{"type":"integer","minimum":0,"maximum":2},"probeMode":{"type":"integer","minimum":0,"maximum":3},"stride":{"type":"integer","minimum":1,"maximum":32768},"budget":{"type":"integer","minimum":1,"maximum":16},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":512},"id":{"type":"integer","minimum":1}},"required":["action"]}})";

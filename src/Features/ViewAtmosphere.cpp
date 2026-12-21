@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 
 #include "Deferred.h"
 #include "Features/CloudShadows.h"
@@ -20,6 +21,24 @@
 #include "Utils/DebugSection.h"
 
 #define I18N_KEY_PREFIX "feature.view_atmosphere."
+
+namespace
+{
+	constexpr UINT kReflectionSkyPartCount = 8;
+
+	bool SplitReflectionSkyAtStartup()
+	{
+		static const bool enabled = [] {
+			try {
+				std::error_code error;
+				return std::filesystem::exists("Data/SKSE/Plugins/CommunityShaders/ReflectionSkyParallel.enable", error) && !error;
+			} catch (...) {
+				return false;
+			}
+		}();
+		return enabled;
+	}
+}
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	ViewAtmosphere::Settings,
@@ -423,6 +442,41 @@ void ViewAtmosphere::RenderReflection()
 		reflectionCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ViewAtmosphere\\Reflection.cs.hlsl", defines, "cs_5_0")));
 		defines.emplace_back("REFLECTION_SKY_SH", "");
 		reflectionSkyCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ViewAtmosphere\\Reflection.cs.hlsl", defines, "cs_5_0")));
+		if (reflectionSkyCS && SplitReflectionSkyAtStartup()) {
+			try {
+				defines.emplace_back("REFLECTION_SKY_SH_PARTS", "");
+				reflectionSkyPartsCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ViewAtmosphere\\Reflection.cs.hlsl", defines, "cs_5_0")));
+				defines.back() = { "REFLECTION_SKY_SH_FINISH", "" };
+				reflectionSkyFinishCS.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\ViewAtmosphere\\Reflection.cs.hlsl", defines, "cs_5_0")));
+				if (reflectionSkyPartsCS && reflectionSkyFinishCS) {
+					const D3D11_TEXTURE2D_DESC desc{
+						.Width = 4,
+						.Height = kReflectionSkyPartCount,
+						.MipLevels = 1,
+						.ArraySize = 1,
+						.Format = DXGI_FORMAT_R32G32B32A32_FLOAT,
+						.SampleDesc = { 1, 0 },
+						.Usage = D3D11_USAGE_DEFAULT,
+						.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS
+					};
+					auto parts = std::make_unique<Texture2D>(desc, "ViewAtmosphere::ReflectionSkyParts");
+					D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
+					srv.Format = desc.Format;
+					srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+					srv.Texture2D.MipLevels = 1;
+					parts->CreateSRV(srv);
+					D3D11_UNORDERED_ACCESS_VIEW_DESC uav{};
+					uav.Format = desc.Format;
+					uav.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+					parts->CreateUAV(uav);
+					reflectionSkyParts = std::move(parts);
+				}
+			} catch (...) {
+				reflectionSkyParts.reset();
+			}
+			if (!reflectionSkyParts)
+				logger::warn("ReflectionSkyParallel unavailable. Using the original single-group pass.");
+		}
 	}
 	if (!reflectionCS || !reflectionSkyCS)
 		return;
@@ -531,13 +585,32 @@ void ViewAtmosphere::RenderReflection()
 	ID3D11UnorderedAccessView* outputs[] = { reflectionSkySH->uav.get(), nullptr };
 	ID3D11UnorderedAccessView* nullOutputs[2]{};
 	bind(70, nullptr);
+	bool splitSky = false;
+	if (reflectionSkyParts) {
+		winrt::com_ptr<ID3D11Predicate> predicate;
+		context->GetPredication(predicate.put(), nullptr);
+		splitSky = !predicate;
+	}
 	globals::profiler->BeginPass("ViewAtmosphere::ReflectionSkySH");
+	if (splitSky) {
+		ID3D11UnorderedAccessView* partsOutputs[]{ reflectionSkyParts->uav.get(), nullptr };
+		context->CSSetUnorderedAccessViews(0, 2, partsOutputs, nullptr);
+		context->CSSetShader(reflectionSkyPartsCS.get(), nullptr, 0);
+		context->Dispatch(kReflectionSkyPartCount, 1, 1);
+		context->CSSetUnorderedAccessViews(0, 2, nullOutputs, nullptr);
+		bind(77, reflectionSkyParts->srv.get());
+	}
 	context->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
-	context->CSSetShader(reflectionSkyCS.get(), nullptr, 0);
+	context->CSSetShader(splitSky ? reflectionSkyFinishCS.get() : reflectionSkyCS.get(), nullptr, 0);
 	context->Dispatch(1, 1, 1);
 	context->CSSetUnorderedAccessViews(0, 2, nullOutputs, nullptr);
 	globals::profiler->EndPass();
 	bind(77, reflectionSkySH->srv.get());
+	if (splitSky) {
+		static bool firstDispatch = true;
+		if (std::exchange(firstDispatch, false))
+			logger::info("ReflectionSkyParallel submitted {} groups and a final reduction", kReflectionSkyPartCount);
+	}
 	bind(70, CloudDiffuseTransport());
 	const uint32_t previous = reflectionIndex ^ 1u;
 	bind(125, reflectionLum[previous]->srv.get());
@@ -576,6 +649,9 @@ void ViewAtmosphere::ClearShaderCache()
 	mediumShaderRequested = false;
 	reflectionCS = nullptr;
 	reflectionSkyCS = nullptr;
+	reflectionSkyPartsCS = nullptr;
+	reflectionSkyFinishCS = nullptr;
+	reflectionSkyParts.reset();
 	reflectionShadersRequested = false;
 	injectCS = nullptr;
 	integrateCS = nullptr;
