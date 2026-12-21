@@ -1,4 +1,5 @@
 #include "TerrainBlending.h"
+#include "FramePipeline/PassTiming.h"
 #include "LabDepth.h"
 #include "LabGpuReplay.h"
 #include "DrawSurvey.h"
@@ -264,7 +265,15 @@ void TerrainBlending::Hooks::Main_RenderDepth::thunk(bool a1, bool a2)
 {
 	ZoneScopedS(8);
 	const LabDepth::Scope measure(LabDepth::Stage::Full);
-	const UtilityWorldCapture::ReachWindow reach(_ReturnAddress());
+	const auto* caller = _ReturnAddress();
+	const UtilityWorldCapture::ReachWindow reach(caller);
+	const auto renderNativeDepth = [&](const char* label) {
+		Profiler::DiagnosticToken timing;
+		if (reinterpret_cast<std::uintptr_t>(caller) == REL::Module::get().base() + UtilityWorldCapture::kDepth)
+			timing = FramePipeline::PassTiming::Begin(label);
+		func(a1, a2);
+		FramePipeline::PassTiming::End(timing);
+	};
 
 	auto& singleton = globals::features::terrainBlending;
 	auto shaderCache = globals::shaderCache;
@@ -279,7 +288,7 @@ void TerrainBlending::Hooks::Main_RenderDepth::thunk(bool a1, bool a2)
 			const auto epoch = UtilityWorldCapture::thread.depthEpoch;
 			if (epoch)
 				FramePipeline::BeginDepth(epoch);
-			func(a1, a2);
+			renderNativeDepth("FramePipelineGPU::MainDepth");
 			if (epoch)
 				FramePipeline::EndDepth(epoch);
 		}
@@ -305,7 +314,7 @@ void TerrainBlending::Hooks::Main_RenderDepth::thunk(bool a1, bool a2)
 			ZoneScopedN("Terrain Depth - Game Render");
 			const LabDepth::Scope engine(LabDepth::Stage::Engine);
 			const LabDepth::OcclusionDepth occlusion(REX::W32::AsReal(mainDepth.views[0]));
-			func(a1, a2);
+			renderNativeDepth("FramePipelineGPU::MainDepthTerrainRedirect");
 		}
 
 		singleton.renderDepth = false;
@@ -331,7 +340,7 @@ void TerrainBlending::Hooks::Main_RenderDepth::thunk(bool a1, bool a2)
 			const auto epoch = UtilityWorldCapture::thread.depthEpoch;
 			if (epoch)
 				FramePipeline::BeginDepth(epoch);
-			func(a1, a2);
+			renderNativeDepth("FramePipelineGPU::MainDepth");
 			if (epoch)
 				FramePipeline::EndDepth(epoch);
 		}

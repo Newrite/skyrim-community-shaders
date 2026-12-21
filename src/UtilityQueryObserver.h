@@ -42,6 +42,9 @@ namespace UtilityQueryObserver
 	};
 	[[nodiscard]] HiZDeviceReport ReadHiZDevice() noexcept;
 	[[nodiscard]] Report Read() noexcept;
+	// Only the CS profiler's known timestamp object can request this one-shot guarded route.
+	[[nodiscard]] bool EndProfilerTimestamp(ID3D11DeviceContext*, ID3D11Query*) noexcept;
+	[[nodiscard]] bool CanProfileOutsideGuard() noexcept;
 	[[nodiscard]] const char* PhaseName(Phase) noexcept;
 	[[nodiscard]] const char* RouteName(Route) noexcept;
 	[[nodiscard]] const char* ReasonName(Denial) noexcept;

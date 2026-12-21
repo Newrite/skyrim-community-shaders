@@ -96,7 +96,8 @@ namespace FramePipeline::Visibility
 		const auto& suffix = request.suffix;
 		if (suffix.token && (suffix.token != request.token || suffix.frame != request.frame ||
 		    suffix.planFrame != request.planFrame || suffix.depthEpoch != request.depthEpoch ||
-		    suffix.ticket != request.ticket.serial || suffix.cut != request.prepareOrdinal))
+		    suffix.ticket != request.ticket.serial || suffix.cut != request.prepareOrdinal ||
+		    !IsSuffixSelection(suffix.flags, request.effectiveFlags)))
 			return Reject(ArgumentReason::Request);
 		if (!expected_.Capture(*request.plan, *request.upload, request.mode, request.focusOwner, request.effectiveFlags, request.suffix))
 			return Reject(ArgumentReason::Policy);

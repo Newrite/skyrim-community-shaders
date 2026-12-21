@@ -28,6 +28,18 @@ public:
 
 	using PerfEventCallback = std::function<void(std::string_view)>;
 
+	struct DiagnosticToken
+	{
+		uint64_t epoch{};
+		uint32_t slot{};
+		explicit operator bool() const noexcept { return epoch != 0; }
+	};
+
+	// Nested, optional GPU samples using a disjoint interval already open for this frame.
+	// Callers issue EndDiagnosticPass only when the intended commands were actually queued.
+	[[nodiscard]] DiagnosticToken BeginDiagnosticPass(ID3D11DeviceContext*, const char* staticName, bool guarded) noexcept;
+	void EndDiagnosticPass(DiagnosticToken) noexcept;
+
 	/** @brief Circular buffer tracking per-timer timing samples with statistics. */
 	struct RollingHistory
 	{
@@ -78,6 +90,7 @@ public:
 		float cpuP95Ms = 0.0f;
 		float cpuP99Ms = 0.0f;
 		bool valid = false;
+		bool sampledInLatestFrame = false;
 
 		const float* historyBuffer = nullptr;
 		uint32_t historyHead = 0;
@@ -232,9 +245,12 @@ private:
 			std::string name;
 			LARGE_INTEGER cpuBegin{};
 			float cpuMs = 0.0f;
+			const char* diagnosticName{};
+			bool guarded{}, diagnosticComplete{};
 		};
 		std::vector<TimerPair> timers;
 		uint32_t activeCount = 0;
+		uint32_t diagnosticCount = 0;
 		SkipMarks skipped;
 		// A pass began past kMaxTimers, so a marked pass may have run untimed.
 		bool overflowed = false;
@@ -245,6 +261,8 @@ private:
 	FrameQueries frames[kFrameLatency];
 	uint32_t writeFrame = 0;
 	uint32_t readFrame = 0;
+	uint64_t diagnosticEpoch = 0;
+	DWORD frameThread = 0;
 	// Ended frames awaiting collection, oldest at readFrame.
 	uint32_t pendingFrames = 0;
 	bool initialized = false;

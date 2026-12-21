@@ -22,7 +22,7 @@ namespace UtilityQueryObserver
 		Phase phase{ Phase::Disabled };
 		Route route{ Route::Unknown };
 		std::array<std::uint64_t, static_cast<std::size_t>(Denial::Count)> denials{};
-		std::uint64_t begins{}, ends{}, admissions{}, eventEndsInScope{};
+		std::uint64_t begins{}, ends{}, admissions{}, eventEndsInScope{}, profilerEndsInScope{};
 		std::uint32_t activeQueries{};
 		bool indexedAvailable{}, nativeIndexed{};
 		bool waterBridge{};
@@ -95,6 +95,16 @@ namespace UtilityQueryObserver
 				return false;
 			}
 			++report_.admissions;
+			return true;
+		}
+
+		bool ProfilerTimestamp(const void* query, QueryKind type) noexcept
+		{
+			if (!query || type != QueryKind::Instant || report_.phase != Phase::Certified ||
+			    !report_.nativeIndexed || report_.activeQueries)
+				return false;
+			++report_.ends;
+			++report_.profilerEndsInScope;
 			return true;
 		}
 

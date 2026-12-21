@@ -175,6 +175,7 @@ namespace FramePipeline::Detail
 		void Finish(Serial frame, bool healthy);
 		void Reset() noexcept;
 		[[nodiscard]] bool Process(const Record*, ID3D11DeviceContext*, OriginalDraw, bool exclusive, Word& suffix, Word setupNegative);
+		[[nodiscard]] bool SuffixScopeCurrent() const noexcept;
 		[[nodiscard]] bool ForwardSuffix(Word ordinal, ID3D11DeviceContext*, OriginalDraw, UINT, UINT, INT) noexcept;
 		[[nodiscard]] bool HasProof(const Binding&, const Slice&) const noexcept;
 	};

@@ -123,7 +123,7 @@ namespace FramePipeline
 	std::size_t Reserve() noexcept
 	{
 		const auto experiments = Shadows::ReserveCasterPlan() + Lighting::Reserve() +
-		                         (Requested() ? Sources::LayoutReserve() + Owners::Reserve() : 0);
+		                         (Requested() ? Sources::TrampolineReserve() + Owners::Reserve() : 0);
 		return (experiments ? Lifecycle::Reserve() + experiments : 0) +
 		       Shadows::ReserveSourcePlan() + Owners::OrdinaryFast::Reserve();
 	}

@@ -70,7 +70,7 @@ namespace FramePipeline::Detail
 				{ "phase", Q::PhaseName(query.phase) }, { "route", Q::RouteName(query.route) },
 				{ "indexedAvailable", query.indexedAvailable }, { "nativeIndexed", query.nativeIndexed },
 				{ "waterBridge", query.waterBridge }, { "activeQueries", query.activeQueries }, { "begins", query.begins }, { "ends", query.ends },
-				{ "admissions", query.admissions }, { "eventEndsInScope", query.eventEndsInScope },
+				{ "admissions", query.admissions }, { "eventEndsInScope", query.eventEndsInScope }, { "profilerEndsInScope", query.profilerEndsInScope },
 				{ "denials", Histogram(query.denials, [](auto n) { return Q::ReasonName(static_cast<Q::Denial>(n)); }) },
 				{ "sources", {
 					{ "status", sources.status }, { "epoch", sources.epoch }, { "eligibleCreates", sources.eligibleCreates },

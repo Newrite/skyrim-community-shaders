@@ -1,4 +1,5 @@
 #include "Deferred.h"
+#include "FramePipeline/PassTiming.h"
 #include "LabCulling.h"
 #include "LabDepth.h"
 #include "LabDepthSource.h"
@@ -333,6 +334,7 @@ namespace
 	// The first opaque batch can contain no LOD at all. The main opaque
 	// interval ends before blended decals, not at the first batch return.
 	thread_local std::optional<LabIndirect::OpaqueScope> labOpaque;
+	thread_local Profiler::DiagnosticToken gbufferTiming;
 
 	LabDepthPolicy::ViewStamp DepthStamp()
 	{
@@ -629,6 +631,8 @@ void Deferred::EndDeferred()
 	auto& renderTargets = shadowState->GetRuntimeData().renderTargets;
 	auto& stateUpdateFlags = shadowState->GetRuntimeData().stateUpdateFlags;
 
+	FramePipeline::PassTiming::End(gbufferTiming);
+	gbufferTiming = {};
 	// Do not render to our targets past this point
 	for (uint i = 0; i < 4; i++) {
 		renderTargets[i] = forwardRenderTargets[i];
@@ -959,6 +963,7 @@ void Deferred::Hooks::Main_RenderShadowMaps::thunk()
 void Deferred::Hooks::Main_RenderWorld::thunk(bool a1)
 {
 	labOpaque.reset();
+	gbufferTiming = {};
 	auto* const state = globals::state;
 	state->permutationData.ExtraShaderDescriptor |= static_cast<uint32_t>(State::ExtraShaderDescriptors::InWorld);
 	state->inWorld = true;
@@ -966,6 +971,7 @@ void Deferred::Hooks::Main_RenderWorld::thunk(bool a1)
 	func(a1);
 
 	labOpaque.reset();
+	gbufferTiming = {};
 	state->inWorld = false;
 	state->permutationData.ExtraShaderDescriptor &= ~static_cast<uint32_t>(State::ExtraShaderDescriptors::InWorld);
 };
@@ -981,6 +987,8 @@ void Deferred::Hooks::Main_RenderWorld_Start::thunk(RE::BSBatchRenderer* This, u
 		}
 		if (LabIndirect::Active() && !labOpaque)
 			labOpaque.emplace(globals::d3d::context);
+		if (!gbufferTiming && globals::deferred->deferredPass)
+			gbufferTiming = FramePipeline::PassTiming::Begin("FramePipelineGPU::MainGBuffer");
 	}
 
 	func(This, StartRange, EndRanges, RenderFlags, GeometryGroup);  // RenderBatches

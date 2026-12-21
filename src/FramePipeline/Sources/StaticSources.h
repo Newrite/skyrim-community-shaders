@@ -53,6 +53,7 @@ namespace FramePipeline::Sources
 	[[nodiscard]] std::uint64_t CpuSourceEpoch() noexcept;
 	bool ValidateDraw(const Snapshot&, const DrawWitness&, const UtilityQueryObserver::DrawGuard&) noexcept;
 	constexpr std::size_t LayoutReserve() noexcept { return 64; }
+	std::size_t TrampolineReserve() noexcept;
 	bool LayoutMatches(ID3D11InputLayout*, const UtilityQueryObserver::DrawGuard&) noexcept;
 	LayoutReport ReadLayout() noexcept;
 

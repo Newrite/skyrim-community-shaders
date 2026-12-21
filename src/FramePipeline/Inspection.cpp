@@ -30,9 +30,12 @@ namespace FramePipeline::Detail
 		const auto path = trial.Settings().path;
 		const auto mode = path == Path::Tagged ? ArgumentMode::Compact :
 		                  path == Path::Native ? ArgumentMode::NativePosition : ArgumentMode::ResidentPosition;
-		const SuffixKey suffix = trial.Settings().hizSuffix && (flags & HierarchicalDepth) ?
+		const Word requiredSuffixFlags = trial.Settings().RequiredSuffixFlags();
+		const bool suffixViewCurrent = stamp.frame == trial.scene.frame && stamp.depthEpoch == trial.depthEpoch &&
+		                               stamp.projectionGeneration == camera && stamp.depthTarget == binding.depth.Get();
+		const SuffixKey suffix = IsSuffixSelection(requiredSuffixFlags, flags) && suffixViewCurrent ?
 		    SuffixKey{ trial.Settings().id, trial.scene.frame, trial.reader.OutputData().stamp.frame,
-		               trial.depthEpoch, trial.ticket.serial, trial.ordinal } : SuffixKey{};
+		               trial.depthEpoch, trial.ticket.serial, trial.ordinal, requiredSuffixFlags } : SuffixKey{};
 		ComPtr<ID3D11RasterizerState> raster;
 		if (suffix.token)
 			record.context->RSGetState(raster.GetAddressOf());

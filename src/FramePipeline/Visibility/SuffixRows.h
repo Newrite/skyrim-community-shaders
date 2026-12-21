@@ -1,15 +1,22 @@
 #pragma once
 
+#include "UtilityVisibility.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
 
 namespace FramePipeline::Visibility
 {
+	[[nodiscard]] constexpr bool IsSuffixSelection(Word required, Word effective) noexcept
+	{
+		return (required == Side || required == (Side | HierarchicalDepth)) && effective == required;
+	}
+
 	struct SuffixKey
 	{
 		std::uint64_t token{}, frame{}, planFrame{}, depthEpoch{}, ticket{};
-		std::uint32_t cut{};
+		Word cut{}, flags{};
 		bool operator==(const SuffixKey&) const = default;
 	};
 
@@ -31,7 +38,7 @@ namespace FramePipeline::Visibility
 		{
 			Reset();
 			if (!key.token || !key.ticket || !key.cut || !key.planFrame || key.planFrame >= key.frame ||
-			    !key.depthEpoch || !count || count > Capacity)
+			    !key.depthEpoch || !IsSuffixSelection(key.flags, key.flags) || !count || count > Capacity)
 				return false;
 			key_ = key;
 			count_ = count;

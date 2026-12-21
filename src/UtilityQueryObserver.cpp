@@ -167,6 +167,12 @@ namespace UtilityQueryObserver
 		bool setupAttempted{};
 		thread_local bool insideDraw{};
 		thread_local bool insideEndpoint{};
+		struct ProfilerTimestamp
+		{
+			ID3D11Asynchronous* query{};
+			bool issued{};
+		};
+		thread_local ProfilerTimestamp* profilerTimestamp{};
 
 		void Reject(Denial reason) noexcept
 		{
@@ -747,6 +753,20 @@ namespace UtilityQueryObserver
 				return;
 			}
 			if (insideDraw) {
+				if constexpr (!Begin) {
+					if (profilerTimestamp && profilerTimestamp->query == query) {
+						auto& request = *std::exchange(profilerTimestamp, nullptr);
+						const auto info = ClassifyForEndpoint(query);
+						{
+							const std::scoped_lock lock(metadata);
+							if (!policy.ProfilerTimestamp(info.Key(), info.kind))
+								return;
+						}
+						original(context, query);
+						request.issued = true;
+						return;
+					}
+				}
 				// The Oracle owns the native section. End(EVENT) is a native,
 				// verified one-shot and is the only allowed in-scope query call.
 				const auto info = ClassifyForEndpoint(query);
@@ -1242,6 +1262,33 @@ namespace UtilityQueryObserver
 			return false;
 		const std::scoped_lock lock(metadata);
 		return ScopeCurrent(context, false);
+	}
+
+	bool CanProfileOutsideGuard() noexcept
+	{
+		if (insideDraw || insideEndpoint)
+			return false;
+		if (!Requested())
+			return true;
+		const std::scoped_lock lock(metadata);
+		return !policy.Read().activeQueries;
+	}
+
+	bool EndProfilerTimestamp(ID3D11DeviceContext* context, ID3D11Query* query) noexcept
+	{
+		if (!query || !context || !insideDraw || insideEndpoint || profilerTimestamp ||
+		    context != installed.load(std::memory_order_acquire))
+			return false;
+		{
+			const std::scoped_lock lock(metadata);
+			if (!ScopeCurrent(static_cast<ID3D11DeviceContext1*>(context), false))
+				return false;
+		}
+		ProfilerTimestamp request{ query };
+		profilerTimestamp = &request;
+		context->End(query);
+		profilerTimestamp = nullptr;
+		return request.issued;
 	}
 
 	DrawGuard::DrawGuard(ID3D11DeviceContext1* context) noexcept :

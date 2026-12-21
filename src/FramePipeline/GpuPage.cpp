@@ -289,7 +289,9 @@ namespace FramePipeline
 		    offset >= commandBytes || offset % ScenePlan::kArgumentBytes)
 			return { CommandStatus::Unready };
 		Transport::ImmediateDepth state;
-		if (!scope.Current() || !state.BeginDrawOnly(scope.context, scope.original.shader, &scope.original))
+		if (!scope.Current())
+			return { .status = CommandStatus::Scope, .preflightDenied = true };
+		if (!state.BeginDrawOnly(scope.context, scope.original.shader, &scope.original))
 			return { CommandStatus::Scope };
 
 		Transport::DepthBindings bind{

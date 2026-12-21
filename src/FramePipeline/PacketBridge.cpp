@@ -1,6 +1,7 @@
 #include "PacketBridge.h"
 
 #include "Runtime.h"
+#include "PassTiming.h"
 #include "Parity/ProjectedCrop.h"
 
 #include <bit>
@@ -251,9 +252,12 @@ namespace FramePipeline::Detail
 			const bool focus = !full && !key.cameraFirst && UtilityFrame::ReadProjection(
 				context, proof.binding.frame.Get(), key.cameraEpoch, view);
 			const Parity::PacketCrop crop{ std::span<const Parity::CropOwner>(owners.data(), draws.size()), view };
+			const auto timing = PassTiming::Begin(full ? "FramePipelineGPU::PrivatePacketFull" : "FramePipelineGPU::PrivatePacketCrop", true);
 			const bool queued = trial.oracle.TryComparePacket(context, proof.binding.count, lease,
 				{ Shot::Reference, &shot, Shot::Candidate, &shot, static_cast<UINT>(draws.size()), indices, true,
 					focus ? &crop : nullptr });
+			if (queued)
+				PassTiming::End(timing);
 			report.parity = trial.oracle.Status();
 			totals.referenceDraws += report.parity.privateNativeDraws;
 			const auto reason = report.parity.reason;

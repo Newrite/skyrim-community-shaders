@@ -75,7 +75,10 @@ namespace FramePipeline::Visibility
 		focus_ = focusOwner;
 		flags_ = effectiveFlags;
 		mode_ = mode;
-		if (mode == ArgumentMode::Compact && (effectiveFlags & HierarchicalDepth) && suffix_.Begin(suffix, owners_)) {
+		if (suffix.token) {
+			if (mode != ArgumentMode::Compact || !IsSuffixSelection(suffix.flags, effectiveFlags) ||
+			    !suffix_.Begin(suffix, owners_))
+				return false;
 			for (Word i = 0; i < owners_; ++i) {
 				const auto representative = plan.Find(plan.rows[i]);
 				if (representative != i) {

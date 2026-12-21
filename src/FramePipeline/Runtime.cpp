@@ -69,7 +69,7 @@ namespace FramePipeline::Detail
 		limits.maxMeshIndices = options.indexLimit;
 		limits.backgroundPreparation = options.background;
 		if (!atlas.Initialize(device.Get(), context.Get(), deviceEpoch, limits) ||
-		    !pool.Initialize(device.Get(), context.Get(), true) || !owner.AtlasReady() || (hiz && !owner.HiZDeviceReady()))
+		    !pool.Initialize(device.Get(), context.Get(), hiz) || !owner.AtlasReady() || (hiz && !owner.HiZDeviceReady()))
 			return false;
 		config = options;
 		epoch = deviceEpoch;
@@ -363,12 +363,13 @@ namespace FramePipeline::Detail
 			return;
 		const bool valid = epoch == depthEpoch && UtilityWorldCapture::thread.depthEpoch == depthEpoch && Active() && !busy;
 		if (suffixCut.key.token) {
-			resources->arguments->CloseSuffix(suffixCut.key, valid, ordinal, scan.start, scan.total, scan.examined);
+			resources->arguments->CloseSuffix(suffixCut.key, valid && SuffixScopeCurrent(),
+				ordinal, scan.start, scan.total, scan.examined);
 			suffixCut = {};
 		}
 		if (suffixDraw)
 			suffixDraw.reset();
-		if (valid && Settings().visibility == Cull::HiZ && !attempted)
+		if (valid && (Settings().visibility == Cull::HiZ || Settings().RequiredSuffixFlags()) && !attempted)
 			++output.totals.hizNoAttemptScopes;
 		capturing = false;
 		if (output.bindingReuse.enabled)

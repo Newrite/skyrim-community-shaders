@@ -1,6 +1,7 @@
 #include "StaticSources.h"
 
 #include "SourceStore.h"
+#include "FinalDropRoute.h"
 #include "PositionCopy.h"
 #include "LayoutWitness.h"
 #include "UtilityQueryObserver.h"
@@ -54,6 +55,8 @@ namespace FramePipeline::Sources
 		std::uintptr_t image{};
 		Make make{};
 		Drop drop{};
+		Detail::FinalDropRoute finalDrop;
+		std::array<std::uint8_t, MakeBytes> verifiedMake;
 		std::atomic<DropHistory*> history{};
 
 		bool DescribeDrop(std::uintptr_t key, Mesh mesh, DropDescription& d) noexcept;
@@ -153,13 +156,27 @@ namespace FramePipeline::Sources
 			return result == PositionScratch::Result::Copied;
 		}
 
-		std::uint64_t HashCode(std::uintptr_t offset, std::size_t size) noexcept
+		std::uint64_t HashBytes(const std::uint8_t* bytes, std::size_t size) noexcept
 		{
-			const auto* bytes = reinterpret_cast<const std::uint8_t*>(image + offset);
 			std::uint64_t hash = 0xCBF29CE484222325;
 			for (std::size_t at = 0; at != size; ++at)
 				hash = (hash ^ bytes[at]) * 0x100000001B3;
 			return hash;
+		}
+
+		std::uint64_t HashCode(std::uintptr_t offset, std::size_t size) noexcept
+		{
+			return HashBytes(reinterpret_cast<const std::uint8_t*>(image + offset), size);
+		}
+
+		bool FinalDropRequested() noexcept
+		{
+			static const bool requested = [] {
+				std::error_code error;
+				return std::filesystem::is_regular_file(
+					"Data/SKSE/Plugins/CommunityShaders/FramePipelineSourceFinalDrop.enable", error);
+			}();
+			return requested;
 		}
 
 		bool CodeIntact() noexcept
@@ -170,7 +187,8 @@ namespace FramePipeline::Sources
 				std::array<std::uint8_t, 12>{ 0x48, 0x8D, 0x0D, 0xA9, 0x05, 0xD0, 0x01, 0xE9, 0xE4, 0x39, 0xA4, 0xFF }) &&
 				REL::verify_code(image + DropEntry,
 				std::array<std::uint8_t, 12>{ 0x48, 0x8D, 0x0D, 0xD9, 0x04, 0xD0, 0x01, 0xE9, 0x64, 0x43, 0xA4, 0xFF }) &&
-				HashCode(NativeMake, MakeBytes) == MakeHash && HashCode(NativeDrop, DropBytes) == DropHash;
+				(finalDrop.Active() ? REL::verify_code(image + NativeMake, verifiedMake) && finalDrop.Intact() :
+				 HashCode(NativeMake, MakeBytes) == MakeHash && HashCode(NativeDrop, DropBytes) == DropHash);
 		}
 
 		bool DescribeDrop(std::uintptr_t key, Mesh mesh, DropDescription& d) noexcept
@@ -228,11 +246,16 @@ namespace FramePipeline::Sources
 		void* MakeThunk(void*, RE::NiStream*, std::uint64_t, std::uint32_t, std::uint32_t);
 		void DropThunk(void*, void*);
 
-		bool SlotsIntact() noexcept
+		bool FactorySlotsIntact() noexcept
 		{
 			return installed.load(std::memory_order_acquire) &&
 				*reinterpret_cast<const std::uintptr_t*>(image + MakeSlot) == reinterpret_cast<std::uintptr_t>(&MakeThunk) &&
 				*reinterpret_cast<const std::uintptr_t*>(image + DropSlot) == reinterpret_cast<std::uintptr_t>(&DropThunk);
+		}
+
+		bool SlotsIntact() noexcept
+		{
+			return FactorySlotsIntact() && (!finalDrop.Active() || finalDrop.Intact());
 		}
 
 		Outcome Retain(Store& store, std::uint64_t epoch, void* shape, Mesh mesh, ID3D11Device* device)
@@ -293,7 +316,7 @@ namespace FramePipeline::Sources
 			auto outcome = MeshGate(mesh);
 			ID3D11Device* creator{};
 			if (outcome == Outcome::Accepted) {
-				if (!SlotsIntact() || !CodeIntact())
+				if (!FactorySlotsIntact() || !CodeIntact())
 					outcome = Outcome::FactoryCode;
 				else if (!(creator = Detail::CreationDevice()))
 					outcome = Outcome::CreationDevice;
@@ -324,17 +347,35 @@ namespace FramePipeline::Sources
 			return result;
 		}
 
-		void DropThunk(void* provider, void* shape)
+		void Retire(void* shape, bool exactFinal) noexcept
 		{
 			if (auto* store = live.load(std::memory_order_acquire); store && store->HasEntries()) {
 				if (auto* ledger = history.load(std::memory_order_acquire)) {
 					const auto held = store->Acquire(shape);
 					DropDescription value{};
-					if (held && DescribeDrop(reinterpret_cast<std::uintptr_t>(shape), held->mesh, value))
+					if (held && DescribeDrop(reinterpret_cast<std::uintptr_t>(shape), held->mesh, value) &&
+						(!exactFinal || !value.refs)) {
+						// The ledger stores the pre-release count. The native
+						// last-owner edge itself establishes the exact old count.
+						if (exactFinal)
+							value.refs = 1;
 						ledger->Retired(value);
+					}
 				}
 				store->Drop(shape);
 			}
+		}
+
+		void FinalFreeThunk(void* shape, std::uint32_t size) noexcept
+		{
+			Retire(shape, true);
+			finalDrop.Forward()(shape, size);
+		}
+
+		void DropThunk(void* provider, void* shape)
+		{
+			if (!finalDrop.Active() || !finalDrop.Intact())
+				Retire(shape, false);
 			drop(provider, shape);
 		}
 	}
@@ -346,6 +387,11 @@ namespace FramePipeline::Sources
 			return std::filesystem::is_regular_file("Data/SKSE/Plugins/CommunityShaders/FramePipelineUtilitySources.enable", error);
 		}();
 		return requested;
+	}
+
+	std::size_t TrampolineReserve() noexcept
+	{
+		return LayoutReserve() + (FinalDropRequested() ? Detail::FinalDropRoute::StubBytes : 0);
 	}
 
 	bool Install() noexcept
@@ -395,6 +441,24 @@ namespace FramePipeline::Sources
 			(void)REL::safe_write(image + DropSlot, stockDrop, std::bit_cast<PointerBytes>(dropThunk));
 			status.store("make-slot");
 			return false;
+		}
+		if (FinalDropRequested()) {
+			// BeforeDevice runs before factory interception. A live renderer device
+			// means the narrow startup installation opportunity has already closed.
+			constexpr auto rendererDevice = 0x30284D8;
+			std::memcpy(verifiedMake.data(), reinterpret_cast<const void*>(image + NativeMake), verifiedMake.size());
+			const auto result = *reinterpret_cast<const std::uintptr_t*>(image + rendererDevice) ||
+			                    HashBytes(verifiedMake.data(), verifiedMake.size()) != MakeHash ?
+				Detail::FinalDropRoute::Result::Unavailable : finalDrop.Install(image, FinalFreeThunk);
+			if (result == Detail::FinalDropRoute::Result::Unsafe) {
+				(void)REL::safe_write(image + MakeSlot, stockMake, std::bit_cast<PointerBytes>(makeThunk));
+				(void)REL::safe_write(image + DropSlot, stockDrop, std::bit_cast<PointerBytes>(dropThunk));
+				status.store("final-drop-unsafe");
+				return false;
+			}
+			logger::info("[StaticSources] final drop {}", result == Detail::FinalDropRoute::Result::Installed ?
+				(finalDrop.UsesEngineFixesTbb() ? "active, Engine Fixes 7.0.20 TBB" : "active, native allocator") :
+				"unavailable; conservative retirement");
 		}
 		installed.store(true, std::memory_order_release);
 		status.store(awaitingWriters);
@@ -491,7 +555,7 @@ namespace FramePipeline::Sources
 	std::uint64_t CpuSourceEpoch() noexcept
 	{
 		const auto* store = live.load(std::memory_order_acquire);
-		return store ? store->Epoch() : 0;
+		return store && !finalDrop.Lost() ? store->Epoch() : 0;
 	}
 
 	bool ValidateDraw(const Snapshot& snapshot, const DrawWitness& draw, const UtilityQueryObserver::DrawGuard& guard) noexcept
@@ -516,6 +580,10 @@ namespace FramePipeline::Sources
 		report.wideStride = wideStride.load(std::memory_order_relaxed);
 		for (std::size_t i = 0; i < outcomes.size(); ++i)
 			report.enrollment[i] = outcomes[i].load(std::memory_order_relaxed);
+		if (finalDrop.Lost()) {
+			report.status = "final-drop-authority-lost";
+			report.epoch = 0;
+		}
 		return report;
 	}
 }

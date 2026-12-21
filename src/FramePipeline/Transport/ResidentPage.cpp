@@ -201,7 +201,9 @@ namespace FramePipeline::Transport
 		    scope.original.format != DXGI_FORMAT_R16_UINT || scope.original.offset)
 			return { CommandStatus::Unready };
 		ImmediateDepth state;
-		if (!scope.Current() || !state.BeginDrawOnly(scope.context, scope.original.shader, &scope.original))
+		if (!scope.Current())
+			return { .status = CommandStatus::Scope, .preflightDenied = true };
+		if (!state.BeginDrawOnly(scope.context, scope.original.shader, &scope.original))
 			return { CommandStatus::Scope };
 		DepthBindings bind{
 			physical ? kernels.native.Get() : kernels.resident.Get(),

@@ -431,7 +431,7 @@ namespace
 						{ "name", r.name },
 						{ "gpuMs", r.gpuTimeMs },
 						{ "gpuAvgMs", r.avgMs },
-						{ "gpuSampleCount", r.totalGpuSamples },
+						{ "gpuSampleCount", r.totalGpuSamples }, { "sampledInLatestFrame", r.sampledInLatestFrame },
 						{ "gpuP95Ms", r.p95Ms },
 						{ "gpuP99Ms", r.p99Ms },
 						{ "cpuMs", r.cpuTimeMs },

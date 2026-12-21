@@ -40,7 +40,7 @@ namespace FramePipeline
 	struct CommandResult
 	{
 		CommandStatus status{};
-		bool issued{}, restoreFailed{}, hoisted{}, hoistDispatch{}, restoredAfterFailure{};
+		bool issued{}, restoreFailed{}, hoisted{}, hoistDispatch{}, restoredAfterFailure{}, preflightDenied{};
 	};
 
 	[[nodiscard]] inline CommandResult FinishDepth(Transport::ImmediateDepth& state, const DrawScope& scope,

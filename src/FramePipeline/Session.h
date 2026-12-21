@@ -2,6 +2,7 @@
 
 #include "RenderProxy.h"
 #include "Visibility/Hierarchy/Mode.h"
+#include "Visibility/UtilityVisibility.h"
 
 namespace FramePipeline
 {
@@ -35,6 +36,15 @@ namespace FramePipeline
 			return mode == Mode::Stock || preview || packet || hierarchy != Visibility::Hierarchy::Mode::Off;
 		}
 
+		[[nodiscard]] Word RequiredSuffixFlags() const noexcept
+		{
+			if (!hizSuffix)
+				return 0;
+			if (visibility == Cull::Side)
+				return Visibility::Side;
+			return visibility == Cull::HiZ ? Visibility::Side | Visibility::HierarchicalDepth : 0;
+		}
+
 		[[nodiscard]] bool UsesGpu() const noexcept { return mode != Mode::Stock; }
 		[[nodiscard]] bool CanDispatch() const noexcept { return mode >= Mode::Prepare; }
 		[[nodiscard]] bool Valid() const noexcept
@@ -55,8 +65,9 @@ namespace FramePipeline
 			// A cleared private crop has no matching preceding depth samples.
 			return (!packet || (mode == Mode::Verify && path == Path::Tagged && visibility == Cull::None)) &&
 			       (visibility != Cull::HiZ || mode == Mode::Prepare) &&
-			       (!hizMinOrdinal || (hizMinOrdinal <= 8192 && mode == Mode::Prepare && visibility == Cull::HiZ)) &&
-			       (!hizSuffix || (mode == Mode::Prepare && visibility == Cull::HiZ && path == Path::Tagged && readback &&
+			       (!hizMinOrdinal || (hizMinOrdinal <= 8192 && mode == Mode::Prepare &&
+			                          (visibility == Cull::HiZ || (visibility == Cull::Side && hizSuffix)))) &&
+			       (!hizSuffix || (mode == Mode::Prepare && RequiredSuffixFlags() && path == Path::Tagged && readback &&
 			                       hierarchy == Visibility::Hierarchy::Mode::Off)) &&
 			       (!readback || mode == Mode::Prepare) && (!hoist || (CanDispatch() && visibility == Cull::None));
 		}

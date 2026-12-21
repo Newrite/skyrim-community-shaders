@@ -1,4 +1,5 @@
 #include "Runtime.h"
+#include "PassTiming.h"
 #include "DrawSurvey.h"
 #include "Parity/ProjectedCrop.h"
 
@@ -290,12 +291,15 @@ namespace FramePipeline::Detail
 				return proof.ForwardAfterRepair("computeRestoreRecovered", "computeNativeFallback");
 			return failed && output.totals.restoreFailures;
 		}
+		// A single Pilot checks live authority immediately before BeginDrawOnly.
+		// Between this point and that check it only reads render-owner metadata.
+		const bool pilotPreflight = Settings().mode == Mode::Pilot && !Settings().hizSuffix;
 		if (!prepared || queryCamera != selectedCamera || !upload->Matches(plan, index, proxy) ||
-		    !gpu.atlas.Validate(proxy.slice) || !proof.Current()) {
+		    !gpu.atlas.Validate(proxy.slice) || (!pilotPreflight && !proof.Current())) {
 			++totals.unavailable;
 			return false;
 		}
-		if (Settings().hizSuffix && suffixCut.key.token && ordinal > suffixCut.key.cut &&
+		if (Settings().hizSuffix && SuffixScopeCurrent() && ordinal > suffixCut.key.cut &&
 		    queryCamera == suffixCut.camera && binding.depth.Get() == suffixCut.depth.Get() &&
 		    gpu.arguments->TracksSuffix(suffixCut.key)) {
 			suffixDraw.emplace(SuffixDraw{ p, binding, source, witness, ordinal, index });
@@ -307,6 +311,14 @@ namespace FramePipeline::Detail
 			return proof.Pilot(proxy);
 		return false;
 	}
+	bool Trial::SuffixScopeCurrent() const noexcept
+	{
+		const auto& key = suffixCut.key;
+		return key.token && key.token == Settings().id && key.flags == Settings().RequiredSuffixFlags() &&
+		       key.depthEpoch == depthEpoch && key.frame == scene.frame && key.ticket == ticket.serial &&
+		       reader && key.planFrame == reader.OutputData().stamp.frame;
+	}
+
 	bool Trial::ForwardSuffix(Word issuedOrdinal, ID3D11DeviceContext* ctx, OriginalDraw original,
 		UINT count, UINT first, INT base) noexcept
 	{
@@ -315,7 +327,7 @@ namespace FramePipeline::Detail
 		const auto draw = std::exchange(suffixDraw, std::nullopt);
 		const auto key = suffixCut.key;
 		if (!Active() || !capturing || busy || first || base || count != draw->record.indexCount ||
-		    depthEpoch != key.depthEpoch || scene.frame != key.frame || ticket.serial != key.ticket ||
+		    !SuffixScopeCurrent() ||
 		    ctx != draw->record.context || !resources || ctx != resources->context.Get() ||
 		    !resources->arguments->TracksSuffix(key) || !UtilityWorldCapture::Current(draw->record))
 			return false;
@@ -342,7 +354,7 @@ namespace FramePipeline::Detail
 			return false;
 
 		original(ctx, count, first, base);
-		if (ordinal == issuedOrdinal && proof.Current())
+		if (ordinal == issuedOrdinal && SuffixScopeCurrent() && proof.Current())
 			resources->arguments->NoteSuffix(key, issuedOrdinal, draw->index, count);
 		return true;
 	}
@@ -437,12 +449,15 @@ namespace FramePipeline::Detail
 			return false;
 		}
 		const auto earlier = draw.firstOrdinal - 1;
+		const auto timing = PassTiming::Begin("FramePipelineGPU::DepthCopyAndPyramid", true);
 		const auto built = gpu.pyramid.Build({ stamp, binding.depth.Get(), nullptr, earlier, draw.firstOrdinal, draw.direction, true,
 			{ [](void* data, const Visibility::ViewStamp& key) noexcept {
 				const auto& proof = *static_cast<const Authority*>(data);
 				return proof.Current() && key.frame == proof.trial.scene.frame && key.depthEpoch == proof.record.depthEpoch &&
 				       key.projectionGeneration == proof.camera && key.depthTarget == proof.binding.depth.Get();
 			}, this } });
+		if (built.status == Visibility::BuildStatus::Built)
+			PassTiming::End(timing);
 		trial.output.pyramidReason = static_cast<Word>(built.status);
 		totals.pyramidCopies += built.copied;
 		totals.pyramidDispatches += built.dispatches;
@@ -536,8 +551,11 @@ namespace FramePipeline::Detail
 			}
 			if (!deviceCurrent())
 				return false;
+			const auto timing = PassTiming::Begin("FramePipelineGPU::TaggedPage", true);
 			result = trial.page->Prepare(Scope(), gpu.pool.Programs(), views, plan, *trial.upload, input, trial.ticket,
 				HoistInput(), { gpu.hierarchy.get(), options.hierarchy });
+			if (result.status == CommandStatus::Dispatched && !result.restoreFailed)
+				PassTiming::End(timing);
 			hierarchySelection = trial.page->SelectedHierarchy();
 			selected = trial.page->Selected();
 			bytes = trial.page->UploadedBytes();
@@ -556,7 +574,10 @@ namespace FramePipeline::Detail
 			trial.alternative = &page;
 			const auto mode = options.path == Path::Native ? Transport::ResidentMode::NativePosition :
 			                                                Transport::ResidentMode::ResidentPosition;
+			const auto timing = PassTiming::Begin("FramePipelineGPU::PositionPage", true);
 			result = page.Prepare(Scope(), gpu.resident, views, plan, *trial.upload, input, trial.ticket, mode, HoistInput());
+			if (result.status == CommandStatus::Dispatched && !result.restoreFailed)
+				PassTiming::End(timing);
 			selected = page.Selected();
 			bytes = page.UploadedBytes();
 		}
@@ -666,8 +687,11 @@ namespace FramePipeline::Detail
 		Parity::ProjectionWords view{};
 		const bool focus = !binding.cameraFirst && UtilityFrame::ReadProjection(c, binding.frame.Get(), camera, view);
 		const Parity::CropProjection crop{ *source, record.words, view };
+		const auto timing = PassTiming::Begin("FramePipelineGPU::PrivateDepthPair", true);
 		const bool queued = trial.oracle.TryCompare(c, binding.count, lease,
 			{ PrivateCommand, this, true, focus ? &crop : nullptr });
+		if (queued)
+			PassTiming::End(timing);
 		report.parity = trial.oracle.Status();
 		const auto reason = report.parity.reason;
 		if (reason == Parity::Reason::RestoreMismatch || totals.restoreFailures ||
@@ -711,13 +735,17 @@ namespace FramePipeline::Detail
 			++report.totals.proofMiss;
 			return false;
 		}
-		// Process already checked the live authority. The selected page
-		// rechecks before its first graphics command or binding inspection.
+		// The page checks live authority before its first graphics getter.
+		// A denial at that point can still forward the untouched stock draw.
 		const Measure measure(report.totals.cpuSubmitTicks);
 		CommandResult result;
 		{
 			const Invocation scratch(trial.privateState);
 			result = Draw();
+		}
+		if (result.preflightDenied && !options.hizSuffix) {
+			++report.totals.unavailable;
+			return false;
 		}
 		++report.commands[static_cast<std::size_t>(result.status)];
 		if (result.issued) {

@@ -1,4 +1,5 @@
 #include "Profiler.h"
+#include "UtilityQueryObserver.h"
 
 #include <algorithm>
 #include <span>
@@ -85,6 +86,8 @@ void Profiler::Release()
 	cpuTotalTimeMs = 0.0f;
 	initialized = false;
 	frameActive = false;
+	++diagnosticEpoch;
+	frameThread = 0;
 	context = nullptr;
 }
 
@@ -102,7 +105,9 @@ void Profiler::BeginFrame()
 	}
 
 	auto& frame = frames[writeFrame];
-	frame.activeCount = 0;
+	frame.activeCount = frame.diagnosticCount = 0;
+	++diagnosticEpoch;
+	frameThread = GetCurrentThreadId();
 	frame.overflowed = false;
 	frame.skipped.count = 0;
 	std::swap(frame.skipped, pendingSkipped);
@@ -121,7 +126,7 @@ void Profiler::BeginPass(std::string_view name)
 
 	if (frameActive) {
 		auto& frame = frames[writeFrame];
-		if (frame.activeCount < kMaxTimers) {
+		if (frame.activeCount + frame.diagnosticCount < kMaxTimers) {
 			auto& timer = frame.timers[frame.activeCount];
 			timer.name.assign(name);
 			context->End(timer.begin.get());
@@ -143,7 +148,7 @@ void Profiler::EndPass()
 
 	if (frameActive) {
 		auto& frame = frames[writeFrame];
-		if (frame.activeCount < kMaxTimers && std::exchange(passOpen, false)) {
+		if (frame.activeCount + frame.diagnosticCount < kMaxTimers && std::exchange(passOpen, false)) {
 			auto& timer = frame.timers[frame.activeCount];
 
 			LARGE_INTEGER cpuEnd;
@@ -157,6 +162,71 @@ void Profiler::EndPass()
 
 	if (endPerfEvent)
 		endPerfEvent({});
+}
+
+Profiler::DiagnosticToken Profiler::BeginDiagnosticPass(ID3D11DeviceContext* expected, const char* name, bool guarded) noexcept
+{
+	if (!initialized || !context || context != expected || !name || !IsActive())
+		return {};
+	if (!guarded && !UtilityQueryObserver::CanProfileOutsideGuard())
+		return {};
+	if (!frameActive && !guarded) {
+		try {
+			BeginFrame();
+		} catch (...) {
+			return {};
+		}
+	}
+	if (!frameActive || frameThread != GetCurrentThreadId())
+		return {};
+
+	auto& frame = frames[writeFrame];
+	constexpr uint32_t maxDiagnostics = 10;
+	if (frame.diagnosticCount >= maxDiagnostics ||
+	    frame.activeCount + frame.diagnosticCount + uint32_t(passOpen) >= kMaxTimers)
+		return {};
+	for (const auto& timer : std::span(frame.timers).last(frame.diagnosticCount))
+		if (std::string_view(name) == timer.diagnosticName)
+			return {};
+
+	const auto slot = kMaxTimers - frame.diagnosticCount - 1;
+	auto& timer = frame.timers[slot];
+	timer.diagnosticName = name;
+	timer.diagnosticComplete = false;
+	timer.guarded = guarded;
+	QueryPerformanceCounter(&timer.cpuBegin);
+	if (guarded) {
+		if (!UtilityQueryObserver::EndProfilerTimestamp(context, timer.begin.get()))
+			return {};
+	} else {
+		context->End(timer.begin.get());
+	}
+	++frame.diagnosticCount;
+	return { diagnosticEpoch, slot };
+}
+
+void Profiler::EndDiagnosticPass(DiagnosticToken token) noexcept
+{
+	if (!frameActive || !context || !token || token.epoch != diagnosticEpoch || frameThread != GetCurrentThreadId())
+		return;
+	auto& frame = frames[writeFrame];
+	if (token.slot >= kMaxTimers || token.slot < kMaxTimers - frame.diagnosticCount)
+		return;
+	auto& timer = frame.timers[token.slot];
+	if (timer.diagnosticComplete)
+		return;
+	LARGE_INTEGER end{};
+	QueryPerformanceCounter(&end);
+	if (timer.guarded) {
+		if (!UtilityQueryObserver::EndProfilerTimestamp(context, timer.end.get()))
+			return;
+	} else {
+		if (!UtilityQueryObserver::CanProfileOutsideGuard())
+			return;
+		context->End(timer.end.get());
+	}
+	timer.cpuMs = static_cast<float>(static_cast<double>(end.QuadPart - timer.cpuBegin.QuadPart) * cpuTicksToMs);
+	timer.diagnosticComplete = true;
 }
 
 void Profiler::MarkPassSkipped(std::string_view name)
@@ -252,33 +322,43 @@ void Profiler::CollectResults()
 			}
 		}
 
-		if (disjointData.Disjoint)
+		if (disjointData.Disjoint || !disjointData.Frequency)
 			continue;
 
 		double ticksToMs = 1000.0 / static_cast<double>(disjointData.Frequency);
 
-		for (uint32_t i = 0; i < frame.activeCount; i++) {
-			auto& timer = frame.timers[i];
+		const auto readTimer = [&](const FrameQueries::TimerPair& timer, const char* diagnosticName) {
 			UINT64 tsBegin = 0, tsEnd = 0;
 
-			if (context->GetData(timer.begin.get(), &tsBegin, sizeof(tsBegin), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
-				continue;
-			if (context->GetData(timer.end.get(), &tsEnd, sizeof(tsEnd), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
-				continue;
+			if (context->GetData(timer.begin.get(), &tsBegin, sizeof(tsBegin), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
+			    context->GetData(timer.end.get(), &tsEnd, sizeof(tsEnd), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK ||
+			    tsEnd < tsBegin)
+				return;
 
-			float ms = static_cast<float>(static_cast<double>(tsEnd - tsBegin) * ticksToMs);
-			auto& entry = activeTimers[timer.name];
+			const float ms = static_cast<float>(static_cast<double>(tsEnd - tsBegin) * ticksToMs);
+			std::string diagnostic;
+			if (diagnosticName)
+				diagnostic = diagnosticName;
+			const auto& name = diagnosticName ? diagnostic : timer.name;
+			auto& entry = activeTimers[name];
 			entry.gpuMs += ms;
 			entry.cpuMs += timer.cpuMs;
-			activeTotalMs += ms;
-			activeCpuTotalMs += timer.cpuMs;
+			if (!diagnosticName) {
+				activeTotalMs += ms;
+				activeCpuTotalMs += timer.cpuMs;
+			}
 
-			if (knownTimerIndex.try_emplace(timer.name, knownTimers.size()).second) {
+			if (knownTimerIndex.try_emplace(name, knownTimers.size()).second) {
 				KnownTimer kt;
-				kt.name = timer.name;
+				kt.name = name;
 				knownTimers.push_back(std::move(kt));
 			}
-		}
+		};
+		for (const auto& timer : std::span(frame.timers).first(frame.activeCount))
+			readTimer(timer, nullptr);
+		for (const auto& timer : std::span(frame.timers).last(frame.diagnosticCount))
+			if (timer.diagnosticComplete)
+				readTimer(timer, timer.diagnosticName);
 
 		// A name timed several times in one frame is one sample: its frame total.
 		for (const auto& [name, data] : activeTimers) {
@@ -304,6 +384,7 @@ void Profiler::CollectResults()
 		result.name = known.name;
 		auto it = activeTimers.find(known.name);
 		if (it != activeTimers.end()) {
+			result.sampledInLatestFrame = true;
 			result.gpuTimeMs = it->second.gpuMs;
 			result.cpuTimeMs = it->second.cpuMs;
 		} else {
