@@ -34,7 +34,7 @@
 			return true;
 		}
 
-		void SetFactoryWitness(const char* stage, const char* reason, const void* address, HMODULE module,
+		FactoryWitness DescribeFactoryEndpoint(const char* stage, const char* reason, const void* address, HMODULE module,
 			unsigned slot = UINT_MAX, std::size_t regions = 0, std::size_t offset = 0) noexcept
 		{
 			FactoryWitness report;
@@ -62,6 +62,13 @@
 					}
 				}
 			}
+			return report;
+		}
+
+		void SetFactoryWitness(const char* stage, const char* reason, const void* address, HMODULE module,
+			unsigned slot = UINT_MAX, std::size_t regions = 0, std::size_t offset = 0) noexcept
+		{
+			const auto report = DescribeFactoryEndpoint(stage, reason, address, module, slot, regions, offset);
 			const std::scoped_lock lock(metadata);
 			factoryWitness = report;
 		}

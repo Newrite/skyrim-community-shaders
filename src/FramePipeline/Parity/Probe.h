@@ -23,7 +23,11 @@ namespace FramePipeline::Parity
 		[[nodiscard]] bool TryComparePacket(ID3D11DeviceContext1* context, UINT finalCount, const Lease& lease,
 			const PacketComparison& packet) noexcept { return probe.TryComparePage(context, finalCount, lease, nullptr, &packet); }
 
-		void Poll(ID3D11DeviceContext* context, std::uint64_t successfulPresent) noexcept { probe.Poll(context, successfulPresent); }
+		void Poll(ID3D11DeviceContext* context, std::uint64_t successfulPresent, bool frameHeadroom = true) noexcept
+		{
+			probe.Poll(context, successfulPresent, frameHeadroom);
+		}
+		void ReleaseReusableFullTarget() noexcept { probe.ReleaseReusableFullTarget(); }
 		void Cancel() noexcept { probe.Cancel(); }
 		[[nodiscard]] const Report& Status() const noexcept { return probe.Status(); }
 

@@ -373,9 +373,10 @@ namespace DrawSurvey
 		{
 			static void WINAPI thunk(Context* ctx, UINT n, UINT first, INT base)
 			{
+				std::uint32_t suffix{};
 				if (UtilityWorldCapture::thread.depthEpoch && UtilityWorldCapture::Enabled() &&
 					UtilityTrial::Indexed(ctx, _ReturnAddress(), n, first, base,
-					    reinterpret_cast<UtilityTrial::Native>(func.address()), UtilityExclusive(ctx)))
+					    reinterpret_cast<UtilityTrial::Native>(func.address()), UtilityExclusive(ctx), suffix))
 					return;
 				if (trial == Trial::Water && ctx == immediate && (WaterNative::scopeDepth || WaterBatch::auditDraws) &&
 					WaterBatch::Indexed(ctx, n, first, base, [](Context* c, uint32_t count, uint32_t begin, int32_t offset) {
@@ -433,7 +434,9 @@ namespace DrawSurvey
 				}
 				if (FramePipeline::Lighting::Requested())
 					FramePipeline::Lighting::ObserveIndexed(ctx, _ReturnAddress(), n, first, base);
-				func(ctx, n, first, base);
+				if (!suffix || !FramePipeline::ForwardSuffix(suffix, ctx,
+				    reinterpret_cast<FramePipeline::OriginalDraw>(func.address()), n, first, base))
+					func(ctx, n, first, base);
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};

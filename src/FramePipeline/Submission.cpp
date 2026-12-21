@@ -2,6 +2,8 @@
 #include "DrawSurvey.h"
 #include "Parity/ProjectedCrop.h"
 
+#include <utility>
+
 namespace FramePipeline::Detail
 {
 	namespace
@@ -99,7 +101,7 @@ namespace FramePipeline::Detail
 		return self.record.context == context && self.original == original && self.Current();
 	}
 
-	bool Trial::Process(const Record* capture, ID3D11DeviceContext* ctx, OriginalDraw original, bool exclusive)
+	bool Trial::Process(const Record* capture, ID3D11DeviceContext* ctx, OriginalDraw original, bool exclusive, Word& suffix, Word setupNegative)
 	{
 		if (!capturing || owner != GetCurrentThreadId())
 			return false;
@@ -114,8 +116,19 @@ namespace FramePipeline::Detail
 			return false;
 		++totals.drawEntries;
 		++ordinal;
-		if (!capture)
+		if (!capture) {
+			if (setupNegative && output.setupSieve.enabled) {
+				++output.setupSieve.matchedNative;
+				// Charge a possible original World transaction conservatively.
+				// The exclusion itself carries no World data or submission authority.
+				if (exclusive && original && ticket && resources && ctx == resources->context.Get() &&
+				    setupNegative <= Settings().indexLimit) {
+					++output.setupSieve.budgetCandidates;
+					output.setupSieve.budgetSlots += scan.Admit(Settings().scans);
+				}
+			}
 			return false;
+		}
 		++totals.records;
 		const auto& p = *capture;
 		if (Settings().mode == Mode::Stock) {
@@ -141,11 +154,15 @@ namespace FramePipeline::Detail
 			return false;
 		}
 
-		// Pilot cannot add proofs. An unseen source cannot possibly match the
-		// full physical binding and resident slice required at submission.
-		if (Settings().mode == Mode::Pilot && Settings().prefilter && !HasSourceProof(source->id)) {
-			++totals.unprovedSource;
-			return false;
+		// Retain the same early source filter. The first matching proof is
+		// only a possible source of immutable widths for already pinned buffers.
+		const Proof* sourceProof{};
+		if (Settings().mode == Mode::Pilot && Settings().prefilter) {
+			sourceProof = FindSourceProof(source->id);
+			if (!sourceProof) {
+				++totals.unprovedSource;
+				return false;
+			}
 		}
 
 		auto& gpu = *resources;
@@ -157,12 +174,21 @@ namespace FramePipeline::Detail
 		}
 		++totals.guarded;
 		Binding binding;
-		const auto inspected = binding.Inspect(gpu.context.Get(), p);
+		Sources::DrawWitness witness;
+		bool sourceValid{};
+		auto& reuse = output.bindingReuse;
+		const auto inspected = reuse.enabled ?
+			binding.InspectSource(gpu.context.Get(), p, bindingWidths, reuse, source, guard, witness, sourceValid,
+				sourceProof ? &sourceProof->original : nullptr, Describe) :
+			binding.Inspect(gpu.context.Get(), p);
 		++output.binding[static_cast<std::size_t>(inspected)];
 		if (inspected != UtilityTrial::Result::Ready)
 			return false;
-		const auto witness = Describe(p, binding);
-		if (!Sources::ValidateDraw(source, witness, guard)) {
+		if (!reuse.enabled) {
+			witness = Describe(p, binding);
+			sourceValid = Sources::ValidateDraw(source, witness, guard);
+		}
+		if (!sourceValid) {
 			++totals.badSource;
 			return false;
 		}
@@ -269,11 +295,56 @@ namespace FramePipeline::Detail
 			++totals.unavailable;
 			return false;
 		}
+		if (Settings().hizSuffix && suffixCut.key.token && ordinal > suffixCut.key.cut &&
+		    queryCamera == suffixCut.camera && binding.depth.Get() == suffixCut.depth.Get() &&
+		    gpu.arguments->TracksSuffix(suffixCut.key)) {
+			suffixDraw.emplace(SuffixDraw{ p, binding, source, witness, ordinal, index });
+			suffix = ordinal;
+		}
 		if (Settings().mode == Mode::Verify)
 			return proof.Verify(proxy);
 		if (Settings().mode == Mode::Pilot)
 			return proof.Pilot(proxy);
 		return false;
+	}
+	bool Trial::ForwardSuffix(Word issuedOrdinal, ID3D11DeviceContext* ctx, OriginalDraw original,
+		UINT count, UINT first, INT base) noexcept
+	{
+		if (!suffixDraw || suffixDraw->ordinal != issuedOrdinal || issuedOrdinal != ordinal)
+			return false;
+		const auto draw = std::exchange(suffixDraw, std::nullopt);
+		const auto key = suffixCut.key;
+		if (!Active() || !capturing || busy || first || base || count != draw->record.indexCount ||
+		    depthEpoch != key.depthEpoch || scene.frame != key.frame || ticket.serial != key.ticket ||
+		    ctx != draw->record.context || !resources || ctx != resources->context.Get() ||
+		    !resources->arguments->TracksSuffix(key) || !UtilityWorldCapture::Current(draw->record))
+			return false;
+		Guard guard(resources->context.Get(), original, false);
+		if (!guard.Safe())
+			return false;
+		const Invocation call(busy);
+		Binding binding;
+		if (binding.Inspect(resources->context.Get(), draw->record) != UtilityTrial::Result::Ready ||
+		    !draw->binding.Same(binding) || binding.cameraFirst != draw->binding.cameraFirst ||
+		    binding.cameraCount != draw->binding.cameraCount ||
+		    binding.depth.Get() != suffixCut.depth.Get() ||
+		    utility_oracle::Inspect(ctx, binding.vs.Get(), binding.depth.Get(), count) != Parity::Reason::None)
+			return false;
+		D3D11_VIEWPORT viewports[2]{};
+		UINT viewCount{ 2 };
+		ctx->RSGetViewports(&viewCount, viewports);
+		const auto& v = viewports[0];
+		const Visibility::Viewport viewport{ v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth };
+		ComPtr<ID3D11RasterizerState> raster;
+		ctx->RSGetState(raster.GetAddressOf());
+		const Authority proof{ *this, guard, original, draw->record, binding, draw->source, draw->witness, suffixCut.camera };
+		if (viewCount != 1 || viewport != suffixCut.viewport || raster.Get() != suffixCut.raster.Get() || !proof.Current())
+			return false;
+
+		original(ctx, count, first, base);
+		if (ordinal == issuedOrdinal && proof.Current())
+			resources->arguments->NoteSuffix(key, issuedOrdinal, draw->index, count);
+		return true;
 	}
 }
 
@@ -361,6 +432,10 @@ namespace FramePipeline::Detail
 			}
 			gpu.pyramidExtent = stamp.target;
 		}
+		if (!guard.HiZDeviceReady()) {
+			trial.Abort("hizDeviceOwnership");
+			return false;
+		}
 		const auto earlier = draw.firstOrdinal - 1;
 		const auto built = gpu.pyramid.Build({ stamp, binding.depth.Get(), nullptr, earlier, draw.firstOrdinal, draw.direction, true,
 			{ [](void* data, const Visibility::ViewStamp& key) noexcept {
@@ -400,10 +475,26 @@ namespace FramePipeline::Detail
 		const auto& options = trial.Settings();
 		const Measure measure(totals.cpuDispatchTicks);
 		trial.attempted = true;
-		if (!Current() || !gpu.pool.Use(trial.ticket))
+		const bool hiz = options.visibility == Cull::HiZ;
+		const auto deviceCurrent = [&] {
+			if (!hiz || guard.HiZDeviceReady())
+				return true;
+			trial.Abort("hizDeviceOwnership");
+			return false;
+		};
+		if (!deviceCurrent() || !Current() || !gpu.pool.Use(trial.ticket))
 			return false;
 		++totals.pageCalls;
 		const bool valid = trial.upload->Prepare(plan, trial.scene, current.origin, gpu.atlas, trial.ticket);
+		auto& pageCpu = trial.output.pageCpu;
+		if (pageCpu.enabled) {
+			pageCpu.sliceChecks += trial.upload->sliceChecks;
+			pageCpu.reusedChecks += trial.upload->reusedChecks;
+			if (trial.upload->borrowed.Valid()) {
+				++pageCpu.borrowedPages;
+				pageCpu.borrowedRows += trial.upload->available;
+			}
+		}
 		totals.stale += trial.upload->stale;
 		totals.rebased += trial.upload->rebased;
 		if (!valid || !trial.upload->Matches(plan, index, current))
@@ -418,6 +509,8 @@ namespace FramePipeline::Detail
 		Visibility::Dispatch selected;
 		Visibility::Hierarchy::Selection hierarchySelection;
 		Word bytes = 0;
+		if (!deviceCurrent())
+			return false;
 		if (options.path == Path::Tagged) {
 			trial.page = gpu.pool.Page(trial.ticket);
 			if (!trial.page) {
@@ -441,6 +534,8 @@ namespace FramePipeline::Detail
 					return false;
 				}
 			}
+			if (!deviceCurrent())
+				return false;
 			result = trial.page->Prepare(Scope(), gpu.pool.Programs(), views, plan, *trial.upload, input, trial.ticket,
 				HoistInput(), { gpu.hierarchy.get(), options.hierarchy });
 			hierarchySelection = trial.page->SelectedHierarchy();
@@ -456,6 +551,8 @@ namespace FramePipeline::Detail
 				}
 				gpu.allocated[slot] = true;
 			}
+			if (!deviceCurrent())
+				return false;
 			trial.alternative = &page;
 			const auto mode = options.path == Path::Native ? Transport::ResidentMode::NativePosition :
 			                                                Transport::ResidentMode::ResidentPosition;
@@ -498,7 +595,7 @@ namespace FramePipeline::Detail
 		totals.side += (flags & Visibility::Side) != 0;
 		totals.hiz += (flags & Visibility::HierarchicalDepth) != 0;
 		trial.output.visibilityStatus = static_cast<Word>(selected.status);
-		InspectArguments(flags);
+		InspectArguments(flags, input.draw.stamp);
 		trial.pageIndependent = !(flags & Visibility::HierarchicalDepth) && options.hierarchy == Visibility::Hierarchy::Mode::Off;
 		trial.selectedCamera = camera;
 		trial.prepared = true;
@@ -514,8 +611,8 @@ namespace FramePipeline::Detail
 		// Until the page's full pre-Begin proof, only inspect the held
 		// plan and CPU-side atlas metadata under this owner scope.
 		const auto& plan = trial.reader.OutputData();
-		if (index >= plan.size.instances || !trial.upload->bounds[index].count ||
-		    !gpu.atlas.Validate(plan.rows[index].slice) || trial.upload->worlds[index] != record.words)
+		if (index >= plan.size.instances || !trial.upload->AvailableFor(plan) || !trial.upload->BoundsFor(plan)[index].count ||
+		    !gpu.atlas.Validate(plan.rows[index].slice) || trial.upload->WorldsFor(plan)[index] != record.words)
 			return { CommandStatus::Unready };
 		const auto views = gpu.atlas.Borrow();
 		if (trial.page)

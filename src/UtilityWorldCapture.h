@@ -2,6 +2,7 @@
 
 #include "Globals.h"
 #include "FramePipeline/Pipeline.h"
+#include "FramePipeline/SetupBufferFilter.h"
 #include "State.h"
 #include "UtilityWorldSequence.h"
 #include "UtilityWorldEpoch.h"
@@ -80,6 +81,9 @@ namespace UtilityWorldCapture
 		std::uint64_t depthEpoch{};
 		unsigned depthNesting{};
 		unsigned setupNesting{};
+		const FramePipeline::SetupBufferFilter* setupFilter{};
+		std::uint32_t setupNegative{}, setupNative{};
+		std::uint32_t skippedSetups{};
 	};
 	inline thread_local ThreadState thread;
 	inline ResourceLedger writers;
@@ -100,6 +104,8 @@ namespace UtilityWorldCapture
 	{
 		thread.sequence.Reset();
 		thread.takenReceipt = 0;
+		if (thread.setupFilter)
+			thread.setupNegative = thread.setupNative = 0;
 		ClearMap();
 	}
 
@@ -356,6 +362,7 @@ namespace UtilityWorldCapture
 				return;
 			entered = true;
 			Expire();
+			thread.setupFilter = nullptr;
 			if (++thread.depthNesting != 1) {
 				thread.depthEpoch = 0;
 				return;
@@ -377,6 +384,7 @@ namespace UtilityWorldCapture
 			if (entered) {
 				Expire();
 				--thread.depthNesting;
+				thread.setupFilter = nullptr;
 				thread.depthEpoch = 0;
 				thread.context = nullptr;
 				thread.dsv = nullptr;
@@ -428,6 +436,19 @@ namespace UtilityWorldCapture
 				Note(Reach::Event::UnavailableShader);
 				return;
 			}
+			auto* vertex = REX::W32::AsReal(data.rendererData->vertexBuffer);
+			auto* index = REX::W32::AsReal(data.rendererData->indexBuffer);
+			const auto count = 3u * static_cast<RE::BSTriShape*>(geometry)->GetTrishapeRuntimeData().triangleCount;
+			if (thread.setupFilter && vertex && index && count && Reach::OrdinaryDepthRaw(rawTechnique) &&
+			    state->currentShader == shader && state->modifiedVertexDescriptor == 0x2000 &&
+			    custom->id == 0x2000 && !*globals::game::currentPixelShader && !Reflected() && nativeVS->constantTable[0] == 4 &&
+			    !thread.setupFilter->MightContain(reinterpret_cast<std::uintptr_t>(vertex),
+				    reinterpret_cast<std::uintptr_t>(index))) {
+				// The original setup still runs. This records no World or binding proof.
+				thread.setupNegative = count;
+				++thread.skippedSetups;
+				return;
+			}
 			auto& p = thread.pending;
 			p = {};
 			p.pass = pass;
@@ -436,13 +457,13 @@ namespace UtilityWorldCapture
 			p.nativeVS = nativeVS;
 			p.gpuVS = REX::W32::AsReal(custom->shader);
 			p.worldBuffer = REX::W32::AsReal(nativeVS->constantBuffers[2].buffer);
-			p.vertexBuffer = REX::W32::AsReal(data.rendererData->vertexBuffer);
-			p.indexBuffer = REX::W32::AsReal(data.rendererData->indexBuffer);
+			p.vertexBuffer = vertex;
+			p.indexBuffer = index;
 			p.expectedMainDSV = thread.dsv;
 			p.context = thread.context;
 			p.depthEpoch = thread.depthEpoch;
 			p.rawTechnique = rawTechnique;
-			p.indexCount = 3u * static_cast<RE::BSTriShape*>(geometry)->GetTrishapeRuntimeData().triangleCount;
+			p.indexCount = count;
 			p.worldBytes = 16 * PoolBucket(p.worldBuffer);
 			thread.shader = shader;
 			thread.affineStack = nullptr;
@@ -469,7 +490,15 @@ namespace UtilityWorldCapture
 		{
 			if (!entered)
 				return;
-			if (--thread.setupNesting != 0 || thread.sequence.step != Step::Unmapped ||
+			--thread.setupNesting;
+			if (!thread.setupNesting && thread.setupFilter && thread.setupNegative && thread.depthEpoch &&
+			    thread.sequence.step == Step::Idle) {
+				const auto count = thread.setupNegative;
+				Expire();
+				thread.setupNative = count;
+				return;
+			}
+			if (thread.setupNesting != 0 || thread.sequence.step != Step::Unmapped ||
 				!thread.depthEpoch || !ShaderMatches() ||
 				!ContextMatches(thread.context) || !HooksMatch(thread.context) ||
 				!WriteCurrent(thread.pending, thread.pending.writeEpoch) ||
@@ -610,6 +639,15 @@ namespace UtilityWorldCapture
 		thread.affineStack = nullptr;
 		Note(Reach::Event::Copied);
 		return result;
+	}
+
+	inline UINT TakeSetupNegative(ID3D11DeviceContext* ctx, const void* caller, UINT count, UINT first, INT base) noexcept
+	{
+		if (!thread.setupFilter || !thread.setupNative)
+			return 0;
+		const auto expected = std::exchange(thread.setupNative, 0u);
+		return thread.depthNesting == 1 && !thread.setupNesting && thread.depthEpoch &&
+		       ctx == thread.context && PC(caller, kDraw) && !first && !base && count == expected ? count : 0;
 	}
 
 	inline std::optional<Pending> Take(ID3D11DeviceContext* ctx, const void* caller,

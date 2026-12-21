@@ -229,6 +229,7 @@ namespace FramePipeline::Lighting
 			const DWORD tid;
 			Word ordinal{}, draws{}, remaining{ kMaxWorlds };
 			bool setup{}, setupInterrupted{}, accepted{}, pendingEarly{}, capped{}, materialProbe{};
+			bool allowAlternateWorldFlags{};
 		};
 
 		constinit std::atomic<Owner*> coordinator{};
@@ -251,7 +252,7 @@ namespace FramePipeline::Lighting
 		FrameStampFn frameStamp{};
 		ResolveSourceFn resolveSource{};
 		std::uintptr_t image{}, shapeVtable{}, propertyVtable{}, materialVtable{}, shaderVtable{};
-		bool sceneAlternateWorldFlags{};
+		bool alternateWorldFlagsVerified{};
 		std::array<std::uintptr_t, 3> continuations{};
 		std::array<std::uintptr_t, 3> thunkAddresses{};
 
@@ -635,7 +636,7 @@ namespace FramePipeline::Lighting
 				return originalWorld(camera, acc, flags);
 			}
 			const bool flagsSupported = flags == kWorldFlags ||
-				(owner->sceneIndex && sceneAlternateWorldFlags && flags == (kWorldFlags | kWorldPreviousUsesCurrent));
+				(owner->allowAlternateWorldFlags && flags == (kWorldFlags | kWorldPreviousUsesCurrent));
 			if (!camera || !acc || !flagsSupported || !globals::state->inWorld ||
 				acc->GetRuntimeData().renderMode != RE::BSShaderAccumulator::RENDER_MODE::kNormal ||
 				!Code::Installed() || !Ready(*owner, globals::d3d::context, frameStamp()))
@@ -750,7 +751,7 @@ namespace FramePipeline::Lighting
 		}
 
 		// The native world call ORs its previous-transform selector into the main flags.
-		sceneAlternateWorldFlags = SceneRequested() &&
+		alternateWorldFlagsVerified = (SceneRequested() || MaterialProbe::ObserveRequested()) &&
 			REL::verify_code(image + kWorldCall - 23, REL::make_pattern<
 				"F6 DB 45 1B C0 41 83 E0 10 41 83 C8 41 49 8B D6 48 8B 88 28 01 00 00">());
 		shapeVtable = REL::Relocation<std::uintptr_t>{ RE::VTABLE_BSTriShape[0] }.address();
@@ -809,6 +810,8 @@ namespace FramePipeline::Lighting
 				owner->sceneIndex = std::move(capture);
 			}
 			owner->materialProbe = !owner->sceneIndex && MaterialProbe::Requested();
+			owner->allowAlternateWorldFlags = alternateWorldFlagsVerified &&
+				(owner->sceneIndex || (owner->materialProbe && MaterialProbe::ObserveRequested()));
 			if (originalBatch && Code::ChildInstalled(true)) {
 				auto schedule = std::make_unique<Child::Schedule>();
 				if (schedule->Start()) {
@@ -962,7 +965,7 @@ namespace FramePipeline::Lighting
 		}
 		if (pinned && owner->materialProbe && !native.scalar.alphaTestRequest) {
 			MaterialProbe::Observe({ vs.get(), ps.get(), views[0], views[1], row.material.vs, row.material.ps,
-				row.material.technique, row.material.rawTechnique });
+				row.material.technique, row.material.rawTechnique, native.pass->shader });
 		}
 		for (auto* view : views)
 			if (view)

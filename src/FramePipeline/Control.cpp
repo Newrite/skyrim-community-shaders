@@ -43,6 +43,11 @@ namespace FramePipeline::Detail
 			namespace Q = UtilityQueryObserver;
 			const auto query = Q::Read();
 			const auto factory = Q::ReadFactoryWitness();
+			const auto hizDevice = Q::ReadHiZDevice();
+			const auto endpoint = [](const Q::FactoryWitness& check) -> Json {
+				return { { "slot", check.slot }, { "stage", check.stage }, { "reason", check.reason },
+					{ "module", check.module.data() }, { "rva", check.rva }, { "systemImage", check.systemImage } };
+			};
 			const auto vertex = UtilityIdentity::GetSnapshot();
 			const auto sources = Sources::Read();
 			const auto layout = Sources::ReadLayout();
@@ -55,6 +60,11 @@ namespace FramePipeline::Detail
 					{ "state", factory.state }, { "kind", factory.kind }, { "protection", factory.protection },
 					{ "rva", factory.rva }, { "systemImage", factory.systemImage },
 					{ "embeddedCertified", factory.embeddedCertified }, { "steamRelease", factory.steamRelease }
+				} },
+				{ "hizDevice", {
+					{ "startupCertified", hizDevice.startupCertified }, { "rendererCertified", hizDevice.rendererCertified },
+					{ "ownershipLost", hizDevice.ownershipLost }, { "liveChecks", hizDevice.liveChecks },
+					{ "createUav", endpoint(hizDevice.methods[0]) }, { "createCompute", endpoint(hizDevice.methods[1]) }
 				} },
 				{ "frameWriter", { { "map", FrameWriterStatus(0) }, { "unmap", FrameWriterStatus(1) } } },
 				{ "phase", Q::PhaseName(query.phase) }, { "route", Q::RouteName(query.route) },
@@ -164,7 +174,11 @@ namespace FramePipeline::Detail
 				{ "sampled", m.sampled }, { "limited", m.limited }, { "stageMiss", m.stageMiss },
 				{ "windowMiss", m.windowMiss }, { "writerMiss", m.writerMiss }, { "immutablePair", m.immutablePair },
 				{ "copyIssued", m.copyIssued }, { "captured", m.captured }, { "uploaded", m.uploaded },
-				{ "repeat", m.repeat }, { "denied", m.denied }
+				{ "repeat", m.repeat }, { "denied", m.denied },
+				{ "nativeMapAttempts", m.nativeMapAttempts }, { "directPaired", m.directPaired },
+				{ "linearPaired", m.linearPaired }, { "exactCloseMiss", m.exactCloseMiss },
+				{ "nativeStages", m.nativeStages }, { "replacementVS", m.replacementVS },
+				{ "replacementPS", m.replacementPS }, { "effectivePaired", m.effectivePaired }
 			};
 		}
 
@@ -225,6 +239,11 @@ namespace FramePipeline::Detail
 				{ "residentOwners", t.residentOwners }, { "retainedOwners", t.retainedOwners },
 				{ "plannedIndices", t.plannedIndices }, { "residentIndices", t.residentIndices },
 				{ "retainedIndices", t.retainedIndices }, { "packetsChecked", t.packetsChecked },
+				{ "suffixReceipts", t.suffixReceipts }, { "suffixEvents", t.suffixEvents },
+				{ "suffixIssued", t.suffixIssued }, { "suffixIssuedIndices", t.suffixIssuedIndices },
+				{ "suffixAmbiguous", t.suffixAmbiguous }, { "suffixRepeated", t.suffixRepeated },
+				{ "suffixOwners", t.suffixOwners }, { "suffixIndices", t.suffixIndices },
+				{ "suffixZeroedOwners", t.suffixZeroedOwners }, { "suffixZeroedIndices", t.suffixZeroedIndices },
 				{ "focusesCulled", t.focusesCulled }, { "referenceDraws", t.referenceDraws },
 				{ "confirmedPackets", t.confirmedPackets }, { "packetIndices", t.packetIndices }
 			};
@@ -256,12 +275,21 @@ namespace FramePipeline::Detail
 				{ "visibility", kCull[static_cast<Word>(o.visibility)] }, { "seal", kSeal[static_cast<Word>(o.seal)] },
 				{ "async", o.background }, { "maxFrames", o.frames }, { "frames", s.totals.frames },
 				{ "scans", o.scans }, { "indexLimit", o.indexLimit }, { "cursor", o.cursor }, { "readback", o.readback },
-				{ "hizMinOrdinal", o.hizMinOrdinal }, { "hoist", o.hoist }, { "packet", o.packet }, { "preview", o.UsesPreview() }, { "prefilter", o.prefilter },
+				{ "hizMinOrdinal", o.hizMinOrdinal }, { "hizSuffix", o.hizSuffix }, { "hoist", o.hoist }, { "packet", o.packet }, { "preview", o.UsesPreview() }, { "prefilter", o.prefilter },
 				{ "stamp", { { "frame", s.stamp.frame }, { "scene", s.stamp.scene }, { "device", s.stamp.device },
 					{ "arena", s.stamp.arena } } },
 				{ "totals", Statistics(s.totals) },
+				{ "setupSieve", { { "enabled", s.setupSieve.enabled }, { "skippedSetups", s.setupSieve.skippedSetups },
+					{ "matchedNative", s.setupSieve.matchedNative }, { "budgetCandidates", s.setupSieve.budgetCandidates },
+					{ "budgetSlots", s.setupSieve.budgetSlots } } },
+				{ "pageCpu", { { "enabled", s.pageCpu.enabled }, { "sliceChecks", s.pageCpu.sliceChecks },
+					{ "reusedChecks", s.pageCpu.reusedChecks }, { "borrowedPages", s.pageCpu.borrowedPages },
+					{ "borrowedRows", s.pageCpu.borrowedRows } } },
 				{ "commands", Histogram(s.commands, [](auto i) { return commands[i]; }) },
 				{ "binding", Histogram(s.binding, [](auto i) { return UtilityTrial::labels[i]; }) },
+				{ "bindingReuse", { { "enabled", s.bindingReuse.enabled }, { "sourcePairs", s.bindingReuse.sourcePairs },
+					{ "proofWidthHits", s.bindingReuse.proofWidthHits }, { "widthHits", s.bindingReuse.widthHits },
+					{ "widthReads", s.bindingReuse.widthReads } } },
 				{ "unsupported", Histogram(s.rejected, [](auto i) {
 					return utility_oracle::Name(static_cast<Parity::Reason>(i));
 				}) },
@@ -310,6 +338,8 @@ namespace FramePipeline::Detail
 				{ "sourceStrideUnsupported", s.preview.sourceStrideUnsupported }, { "sourceCountsUnsupported", s.preview.sourceCountsUnsupported },
 				{ "sourceMeshOversize", s.preview.sourceMeshOversize }, { "sourceQualifiedMissing", s.preview.sourceQualifiedMissing },
 				{ "sourceMissingWithin6144", s.preview.sourceMissingWithin6144 }, { "sourceMissingWithin12288", s.preview.sourceMissingWithin12288 },
+				{ "dropUnseen", s.preview.dropUnseen }, { "dropShared", s.preview.dropShared }, { "dropSingle", s.preview.dropSingle },
+				{ "dropMesh", s.preview.dropMesh }, { "dropBuffers", s.preview.dropBuffers }, { "dropUnavailable", s.preview.dropUnavailable },
 				{ "sourceMissingDistinct", s.preview.sourceMissingDistinct }, { "sourceMissingDistinctClipped", s.preview.sourceMissingDistinctClipped },
 				{ "setup", s.preview.setup }, { "changed", s.preview.changed }, { "matching", s.preview.matching },
 				{ "confirmed", s.preview.confirmed }, { "unmatched", s.preview.unmatched },
@@ -327,10 +357,15 @@ namespace FramePipeline::Detail
 				{ "materialBufferPresent", s.preview.materialBufferPresent },
 				{ "materialBufferAbsent", s.preview.materialBufferAbsent }
 			};
+			s.before.Visit([&](const char* name, Serial value) { out["owners"]["before"][name] = value; });
 			out["packetParity"] = {
 				{ "recorded", s.packet.recorded }, { "complete", s.packet.complete },
 				{ "rejected", s.packet.rejected }, { "comparisonRejected", s.packet.comparisonRejected },
 				{ "pendingOwners", s.packet.pendingOwners }, { "pendingIndices", s.packet.pendingIndices },
+				{ "fullAttempts", s.packet.fullAttempts }, { "fullVerified", s.packet.fullVerified },
+				{ "fullNoCoverage", s.packet.fullNoCoverage }, { "fullZeroCoverage", s.packet.fullZeroCoverage },
+				{ "fullExtentDenied", s.packet.fullExtentDenied },
+				{ "fullPressureDenied", s.packet.fullPressureDenied },
 				{ "maxOwners", kPrivatePacket.owners }, { "maxIndices", kPrivatePacket.indices }
 			};
 			out["parity"] = {
@@ -347,6 +382,11 @@ namespace FramePipeline::Detail
 				{ "candidateClearTag", static_cast<unsigned>(parity.clearTags.candidate) },
 				{ "nativeTagErrors", parity.pixels.nativeTagErrors }, { "candidateTagErrors", parity.pixels.candidateTagErrors },
 				{ "lastRejected", utility_oracle::Name(parity.lastRejected) },
+				{ "fullTarget", {
+					{ "width", parity.fullTarget.extent.width }, { "height", parity.fullTarget.extent.height },
+					{ "rows", parity.fullTarget.rows }, { "pixels", parity.fullTarget.pixels },
+					{ "complete", parity.fullTarget.Complete() }
+				} },
 				{ "ticket", {
 					{ "token", parity.ticket.token }, { "frame", parity.ticket.frame }, { "sceneEpoch", parity.ticket.sceneEpoch },
 					{ "present", parity.ticket.lastSuccessfulPresent }, { "cursor", parity.ticket.cursor },
@@ -379,6 +419,15 @@ namespace FramePipeline::Detail
 				{ "focusRetained", s.arguments.totals.focusRetained },
 				{ "checkedPackets", s.arguments.totals.checkedPackets },
 				{ "failingCommand", s.arguments.totals.failingCommand }
+			};
+			const auto& suffix = s.arguments.totals.suffix;
+			out["arguments"]["suffix"] = {
+				{ "sealed", suffix.sealed }, { "events", suffix.events },
+				{ "scanStart", suffix.scanStart }, { "scanTotal", suffix.scanTotal }, { "scanExamined", suffix.scanExamined },
+				{ "issued", suffix.issued }, { "issuedIndices", suffix.issuedIndices },
+				{ "ambiguousCalls", suffix.ambiguousCalls }, { "repeatedCalls", suffix.repeatedCalls },
+				{ "uniqueOwners", suffix.uniqueOwners }, { "uniqueIndices", suffix.uniqueIndices },
+				{ "zeroedOwners", suffix.zeroedOwners }, { "zeroedIndices", suffix.zeroedIndices }
 			};
 			out["hierarchy"] = Visibility::Hierarchy::names[static_cast<Word>(o.hierarchy)];
 			out["roots"] = {

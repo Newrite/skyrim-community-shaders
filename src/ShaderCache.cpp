@@ -1,6 +1,7 @@
 #include "Features/ExtendedHorizon/WaterZeroPass.h"
 #include "WaterBatch.h"
 #include "ShaderCache.h"
+#include "TruePBR/IdentityMaterialD3D.h"
 #include "Globals.h"
 #include "ShaderFileWatcher.h"
 #include "UtilityIdentity.h"
@@ -1979,7 +1980,7 @@ namespace SIE
 		}
 
 		VertexShaderPtr CreateVertexShader(ID3DBlob& shaderData,
-			const RE::BSShader& shader, uint32_t descriptor)
+			const RE::BSShader& shader, uint32_t descriptor, bool& pbrIdentityLayout)
 		{
 			static const auto perTechniqueBuffersArray =
 				REL::Relocation<ID3D11Buffer**>(RELOCATION_ID(524755, 411371));
@@ -2010,6 +2011,9 @@ namespace SIE
 				std::fill(newShader->constantTable.begin(), newShader->constantTable.end(), static_cast<uint8_t>(0));
 				ReflectConstantBuffers(*reflector.get(), bufferSizes, newShader->constantTable, newShader->vertexDesc,
 					ShaderClass::Vertex, descriptor, shader);
+				pbrIdentityLayout = shader.shaderType == RE::BSShader::Type::Lighting &&
+					PbrMaterialVs::ConfiguredMode() != PbrMaterialVs::Mode::Off && PbrMaterialVs::ReflectLayout(*reflector.get()) &&
+					PbrMaterialVs::CertifyInstructions(shaderData.GetBufferPointer(), shaderData.GetBufferSize());
 				if (bufferSizes[0] != 0) {
 					newShader->constantBuffers[0].buffer =
 						(REX::W32::ID3D11Buffer*)perTechniqueBuffersArray.get()[bufferSizes[0]];
@@ -3174,8 +3178,9 @@ namespace SIE
 				SShaderCache::CompileShader(ShaderClass::Vertex, shader, descriptor, isDiskCache, dependencyTracker.get())) {
 			auto device = globals::d3d::device;
 
+			bool pbrIdentityLayout{};
 			auto newShader = SShaderCache::CreateVertexShader(*shaderBlob, shader,
-				descriptor);
+				descriptor, pbrIdentityLayout);
 
 			const auto result = device->CreateVertexShader(shaderBlob->GetBufferPointer(),
 				newShader->byteCodeSize, nullptr, reinterpret_cast<ID3D11VertexShader**>(&newShader->shader));
@@ -3186,6 +3191,8 @@ namespace SIE
 					newShader->shader->Release();
 				}
 			} else {
+				if (pbrIdentityLayout)
+					PbrMaterialVs::Mark(REX::W32::AsReal(newShader->shader));
 				if (shader.shaderType == RE::BSShader::Type::Water) {
 					WaterZeroPass::CertifyVertexShader(REX::W32::AsReal(newShader->shader),
 						{ static_cast<const std::byte*>(shaderBlob->GetBufferPointer()), shaderBlob->GetBufferSize() });

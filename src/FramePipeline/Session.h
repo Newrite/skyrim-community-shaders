@@ -26,7 +26,7 @@ namespace FramePipeline
 		Visibility::Hierarchy::Mode hierarchy{};
 		Word frames{ 120 }, scans{ 4096 }, indexLimit{ 6144 }, cursor{}, hizMinOrdinal{};
 		Serial id{}, proof{}, expires{};
-		bool background{ true }, readback{}, hoist{}, packet{}, preview{}, prefilter{ true };
+		bool background{ true }, readback{}, hoist{}, packet{}, preview{}, prefilter{ true }, hizSuffix{};
 
 		/** A single-owner submission already has a current DrawIndexed receipt.
 		 *  Whole-bucket discovery is only needed for group planning or an explicit census. */
@@ -56,6 +56,8 @@ namespace FramePipeline
 			return (!packet || (mode == Mode::Verify && path == Path::Tagged && visibility == Cull::None)) &&
 			       (visibility != Cull::HiZ || mode == Mode::Prepare) &&
 			       (!hizMinOrdinal || (hizMinOrdinal <= 8192 && mode == Mode::Prepare && visibility == Cull::HiZ)) &&
+			       (!hizSuffix || (mode == Mode::Prepare && visibility == Cull::HiZ && path == Path::Tagged && readback &&
+			                       hierarchy == Visibility::Hierarchy::Mode::Off)) &&
 			       (!readback || mode == Mode::Prepare) && (!hoist || (CanDispatch() && visibility == Cull::None));
 		}
 
@@ -115,5 +117,7 @@ namespace FramePipeline
 		Serial hoistDispatch{}, hoistPrepared{}, hoistDraws{}, argumentCopies{}, argumentSkips{}, argumentResults{};
 		Serial plannedOwners{}, residentOwners{}, retainedOwners{}, plannedIndices{}, residentIndices{}, retainedIndices{};
 		Serial packetsChecked{}, focusesCulled{}, referenceDraws{}, confirmedPackets{}, packetIndices{};
+		Serial suffixReceipts{}, suffixEvents{}, suffixIssued{}, suffixIssuedIndices{}, suffixAmbiguous{}, suffixRepeated{};
+		Serial suffixOwners{}, suffixIndices{}, suffixZeroedOwners{}, suffixZeroedIndices{};
 	};
 }

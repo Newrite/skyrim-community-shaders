@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SourceData.h"
+#include "DropHistory.h"
 
 #include <array>
 #include <memory>
@@ -45,6 +46,7 @@ namespace FramePipeline::Sources
 	bool Requested() noexcept;
 	bool Install() noexcept;
 	Report Read() noexcept;
+	[[nodiscard]] DropMatch RecentDrop(std::uintptr_t key, Mesh mesh) noexcept;
 	Snapshot Acquire(const void* renderer, bool* negative = nullptr) noexcept;
 	// CPU discovery only. A returned historical identity grants no live draw or upload authority.
 	[[nodiscard]] SourceId IdentifyCpuDraw(const DrawWitness&) noexcept;

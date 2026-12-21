@@ -54,6 +54,9 @@ namespace FramePipeline::Sources
 		std::uintptr_t image{};
 		Make make{};
 		Drop drop{};
+		std::atomic<DropHistory*> history{};
+
+		bool DescribeDrop(std::uintptr_t key, Mesh mesh, DropDescription& d) noexcept;
 		std::mutex activation;
 		std::atomic<Store*> live{};
 		std::atomic<Store*> reportingStore{};
@@ -168,6 +171,16 @@ namespace FramePipeline::Sources
 				REL::verify_code(image + DropEntry,
 				std::array<std::uint8_t, 12>{ 0x48, 0x8D, 0x0D, 0xD9, 0x04, 0xD0, 0x01, 0xE9, 0x64, 0x43, 0xA4, 0xFF }) &&
 				HashCode(NativeMake, MakeBytes) == MakeHash && HashCode(NativeDrop, DropBytes) == DropHash;
+		}
+
+		bool DescribeDrop(std::uintptr_t key, Mesh mesh, DropDescription& d) noexcept
+		{
+			NativeHeader h{};
+			if (!ReadOwned(reinterpret_cast<void*>(key), &h, sizeof(h)) || mesh.descriptor != h.descriptor)
+				return false;
+			d = { key, reinterpret_cast<std::uintptr_t>(h.vb), reinterpret_cast<std::uintptr_t>(h.ib),
+				reinterpret_cast<std::uintptr_t>(h.rawVB), reinterpret_cast<std::uintptr_t>(h.rawIB), mesh, h.refCount };
+			return true;
 		}
 
 		bool Disjoint(const void* left, std::size_t leftSize, const void* right, std::size_t rightSize) noexcept
@@ -287,6 +300,8 @@ namespace FramePipeline::Sources
 			}
 			auto* result = make(provider, stream, descriptor, vertices, indices);
 			eligibleCreates.fetch_add(1, std::memory_order_relaxed);
+			if (auto* ledger = history.load(std::memory_order_acquire))
+				ledger->Created(reinterpret_cast<std::uintptr_t>(result));
 			// A new producer return invalidates the previous identity even
 			// when this result cannot be retained or uploaded.
 			if (result && store->HasEntries())
@@ -311,8 +326,15 @@ namespace FramePipeline::Sources
 
 		void DropThunk(void* provider, void* shape)
 		{
-			if (auto* store = live.load(std::memory_order_acquire); store && store->HasEntries())
+			if (auto* store = live.load(std::memory_order_acquire); store && store->HasEntries()) {
+				if (auto* ledger = history.load(std::memory_order_acquire)) {
+					const auto held = store->Acquire(shape);
+					DropDescription value{};
+					if (held && DescribeDrop(reinterpret_cast<std::uintptr_t>(shape), held->mesh, value))
+						ledger->Retired(value);
+				}
 				store->Drop(shape);
+			}
 			drop(provider, shape);
 		}
 	}
@@ -353,6 +375,11 @@ namespace FramePipeline::Sources
 		}
 
 		std::error_code error;
+		if (std::filesystem::is_regular_file(
+		        "Data/SKSE/Plugins/CommunityShaders/FramePipelineDropHistory.observe", error)) {
+			static DropHistory ledger;
+			history.store(&ledger, std::memory_order_release);
+		}
 		wideStride.store(std::filesystem::is_regular_file(
 			"Data/SKSE/Plugins/CommunityShaders/FramePipelineSourceWideStride.enable", error), std::memory_order_relaxed);
 		make = reinterpret_cast<Make>(stockMake);
@@ -444,6 +471,14 @@ namespace FramePipeline::Sources
 			*negative = false;
 		const auto* store = live.load(std::memory_order_acquire);
 		return renderer && store && store->HasEntries() ? store->Acquire(renderer, negative) : Snapshot{};
+	}
+
+	DropMatch RecentDrop(std::uintptr_t key, Mesh mesh) noexcept
+	{
+		auto* ledger = history.load(std::memory_order_acquire);
+		if (!ledger)
+			return DropMatch::Off;
+		return ledger->Compare(key, mesh, [=](DropDescription& d) noexcept { return DescribeDrop(key, mesh, d); });
 	}
 
 	SourceId IdentifyCpuDraw(const DrawWitness& draw) noexcept

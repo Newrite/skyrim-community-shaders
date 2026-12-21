@@ -1,4 +1,5 @@
 #include "TruePBR.h"
+#include "TruePBR/IdentityMaterialD3D.h"
 
 #include "TruePBR/BSLightingShaderMaterialPBR.h"
 #include "TruePBR/BSLightingShaderMaterialPBRLandscape.h"
@@ -420,6 +421,7 @@ void TruePBR::SetupResources()
 {
 	SetupTextureSetData();
 	SetupMaterialObjectData();
+	PbrMaterialVs::Initialize();
 }
 
 void TruePBR::Prepass()
@@ -1047,7 +1049,20 @@ bool TruePBR::BSLightingShader_SetupMaterial(RE::BSLightingShader* shader, RE::B
 			CHECK_PBR_TEXTURE(rmaosTexture);
 		}
 
-		RE::BSGraphics::Renderer::PrepareVSConstantGroup(RE::BSGraphics::ConstantGroupLevel::PerMaterial);
+		const auto textureTransform = [&](uint32_t bufferIndex) {
+			return PbrMaterialVs::Transform{ material->texCoordOffset[bufferIndex].x, material->texCoordOffset[bufferIndex].y,
+				material->texCoordScale[bufferIndex].x, material->texCoordScale[bufferIndex].y };
+		};
+		PbrMaterialVs::Selection identityVS;
+		const auto identityMode = PbrMaterialVs::ConfiguredMode();
+		if (identityMode != PbrMaterialVs::Mode::Off && lightingType == None && smState->textureTransformCurrentBuffer < 2 &&
+			!(lightingFlags & static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::Skinned))) {
+			identityVS = PbrMaterialVs::Select(textureTransform(smState->textureTransformCurrentBuffer),
+				REX::W32::AsReal(renderer->GetRuntimeData().context), shader);
+		}
+		const bool deferredVSPrepare = identityMode == PbrMaterialVs::Mode::Apply && identityVS.shader;
+		if (!deferredVSPrepare)
+			RE::BSGraphics::Renderer::PrepareVSConstantGroup(RE::BSGraphics::ConstantGroupLevel::PerMaterial);
 		RE::BSGraphics::Renderer::PreparePSConstantGroup(RE::BSGraphics::ConstantGroupLevel::PerMaterial);
 
 		if (lightingType == MTLand || lightingType == MTLandLODBlend) {
@@ -1296,14 +1311,11 @@ bool TruePBR::BSLightingShader_SetupMaterial(RE::BSLightingShader* shader, RE::B
 			}
 		}
 
-		{
-			const uint32_t bufferIndex = smState->textureTransformCurrentBuffer;
-
-			std::array<float, 4> texCoordOffsetScale;
-			texCoordOffsetScale[0] = material->texCoordOffset[bufferIndex].x;
-			texCoordOffsetScale[1] = material->texCoordOffset[bufferIndex].y;
-			texCoordOffsetScale[2] = material->texCoordScale[bufferIndex].x;
-			texCoordOffsetScale[3] = material->texCoordScale[bufferIndex].y;
+		const auto texCoordOffsetScale = textureTransform(smState->textureTransformCurrentBuffer);
+		const bool useIdentityVS = identityVS.shader && PbrMaterialVs::ShouldBind(identityVS, texCoordOffsetScale);
+		if (!useIdentityVS) {
+			if (deferredVSPrepare)
+				RE::BSGraphics::Renderer::PrepareVSConstantGroup(RE::BSGraphics::ConstantGroupLevel::PerMaterial);
 			shadowState->SetVSConstant(texCoordOffsetScale, RE::BSGraphics::ConstantGroupLevel::PerMaterial, 11);
 		}
 
@@ -1315,9 +1327,13 @@ bool TruePBR::BSLightingShader_SetupMaterial(RE::BSLightingShader* shader, RE::B
 			shadowState->SetPSConstant(characterLightParams, RE::BSGraphics::ConstantGroupLevel::PerMaterial, lightingPSConstants.CharacterLightParams);
 		}
 
-		RE::BSGraphics::Renderer::FlushVSConstantGroup(RE::BSGraphics::ConstantGroupLevel::PerMaterial);
+		if (!useIdentityVS)
+			RE::BSGraphics::Renderer::FlushVSConstantGroup(RE::BSGraphics::ConstantGroupLevel::PerMaterial);
 		RE::BSGraphics::Renderer::FlushPSConstantGroup(RE::BSGraphics::ConstantGroupLevel::PerMaterial);
-		RE::BSGraphics::Renderer::ApplyVSConstantGroup(RE::BSGraphics::ConstantGroupLevel::PerMaterial);
+		if (useIdentityVS)
+			PbrMaterialVs::Bind(identityVS.context);
+		else
+			RE::BSGraphics::Renderer::ApplyVSConstantGroup(RE::BSGraphics::ConstantGroupLevel::PerMaterial);
 		RE::BSGraphics::Renderer::ApplyPSConstantGroup(RE::BSGraphics::ConstantGroupLevel::PerMaterial);
 
 		return true;

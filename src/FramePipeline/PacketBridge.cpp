@@ -4,9 +4,20 @@
 #include "Parity/ProjectedCrop.h"
 
 #include <bit>
+#include <filesystem>
 
 namespace FramePipeline::Detail
 {
+	bool PacketFullTargetRequested() noexcept
+	{
+		static const bool requested = [] {
+			std::error_code error;
+			return std::filesystem::is_regular_file(
+				"Data/SKSE/Plugins/CommunityShaders/FramePipelinePacketFullTarget.enable", error);
+		}();
+		return requested;
+	}
+
 	Word PacketBridge::Expected(const RenderProxy& draw, Word actualOrdinal) const noexcept
 	{
 		return next != kMissing && bucket && bucket == draw.bucket && draw.ordinal > ordinal &&
@@ -167,6 +178,20 @@ namespace FramePipeline::Detail
 			}
 		};
 
+		[[nodiscard]] utility_oracle::FullTarget::Extent FullExtent(const Binding& binding) noexcept
+		{
+			ComPtr<ID3D11Resource> resource;
+			ComPtr<ID3D11Texture2D> texture;
+			if (!binding.depth)
+				return {};
+			binding.depth->GetResource(resource.GetAddressOf());
+			if (!resource || FAILED(resource.As(&texture)))
+				return {};
+			D3D11_TEXTURE2D_DESC desc{};
+			texture->GetDesc(&desc);
+			return { desc.Width, desc.Height };
+		}
+
 		bool Compare(Authority& proof, const Owners::PrivateDepthKey& key, Word packet,
 			PacketBridge::Collection::Draws draws, PacketBridge::Collection::Proofs pins, Word indices) noexcept
 		{
@@ -193,10 +218,27 @@ namespace FramePipeline::Detail
 			auto& totals = report.totals;
 			const Measure measure(totals.cpuSubmitTicks);
 			const Word cursor = (config.cursor + static_cast<Word>(totals.privatePairs)) % utility_oracle::kCursorCount;
-			const Parity::Ticket request{ config.id, trial.serial, trial.depthEpoch, trial.serial,
+			Parity::Ticket request{ config.id, trial.serial, trial.depthEpoch, trial.serial,
 				256, cursor, kPrivatePacket.indices };
+			const bool full = PacketFullTargetRequested();
+			if (full) {
+				if (!trial.fullTargetCadence.Claim(trial.serial))
+					return false;
+				++report.packet.fullAttempts;
+				request.fullTarget = FullExtent(proof.binding);
+				if (!request.fullTarget.Valid()) {
+					++report.packet.fullExtentDenied;
+					return false;
+				}
+				request.readbackPresents = utility_oracle::FullTarget::kReadbackPresents;
+			}
 			auto* context = trial.resources->context.Get();
 			if (!trial.oracle.Arm(context, request)) {
+				report.parity = trial.oracle.Status();
+				if (full && report.parity.reason == Parity::Reason::FramePressure) {
+					++report.packet.fullPressureDenied;
+					return false;
+				}
 				trial.Abort("packetComparisonAllocation");
 				return false;
 			}
@@ -206,7 +248,7 @@ namespace FramePipeline::Detail
 			};
 			const ScratchScope scratch(trial.privateState);
 			Parity::ProjectionWords view{};
-			const bool focus = !key.cameraFirst && UtilityFrame::ReadProjection(
+			const bool focus = !full && !key.cameraFirst && UtilityFrame::ReadProjection(
 				context, proof.binding.frame.Get(), key.cameraEpoch, view);
 			const Parity::PacketCrop crop{ std::span<const Parity::CropOwner>(owners.data(), draws.size()), view };
 			const bool queued = trial.oracle.TryComparePacket(context, proof.binding.count, lease,
@@ -228,16 +270,21 @@ namespace FramePipeline::Detail
 				return false;
 			}
 			if (!queued) {
+				if (full && reason == Parity::Reason::FramePressure)
+					++report.packet.fullPressureDenied;
 				if (report.parity.privateDraws || report.parity.phase == Parity::Phase::Failed)
 					trial.Abort("packetComparisonSubmission");
 				trial.oracle.Cancel();
 				return false;
 			}
 			++totals.privatePairs;
-			if (report.parity.region.focused)
-				++totals.projectedCrops;
-			else
-				++totals.fallbackCrops;
+			if (!full) {
+				if (report.parity.region.focused)
+					++totals.projectedCrops;
+				else
+					++totals.fallbackCrops;
+			}
+			report.packet.pendingFull = request.fullTarget;
 			report.packet.pendingOwners = static_cast<Word>(draws.size());
 			report.packet.pendingIndices = indices;
 			trial.pendingParity = trial.submitted = true;
@@ -257,6 +304,8 @@ namespace FramePipeline::Detail
 			++counts.rejected;
 			return false;
 		};
+		if (PacketFullTargetRequested() && (trial.Settings().hoist || !trial.fullTargetCadence.Available(trial.serial)))
+			return reject();
 		if (!trial.resources->packetReplay || !draw.bucket || !actualOrdinal || proof.index >= plan.size.instances ||
 		    !proof.Current(Authority::Capability::Replay))
 			return reject();

@@ -336,7 +336,7 @@ namespace UtilityTrial
 		}
 	}
 
-	bool Indexed(Context* ctx, const void* returnPC, UINT count, UINT first, INT base, Native original, bool exclusive) noexcept
+	bool Indexed(Context* ctx, const void* returnPC, UINT count, UINT first, INT base, Native original, bool exclusive, std::uint32_t& suffix) noexcept
 	{
 		if (!World::Enabled() || !World::thread.depthEpoch)
 			return false;
@@ -348,9 +348,10 @@ namespace UtilityTrial
 			return local.scratch;
 		}
 		const bool pending = World::thread.sequence.step == World::Step::Pending;
+		const auto setupNegative = World::TakeSetupNegative(ctx, returnPC, count, first, base);
 		const auto record = World::Take(ctx, returnPC, count, first, base);
 		if (FramePipeline::Requested())
-			return FramePipeline::Indexed(record ? &*record : nullptr, ctx, original, exclusive);
+			return FramePipeline::Indexed(record ? &*record : nullptr, ctx, original, exclusive, suffix, setupNegative);
 		if (!Active())
 			return false;
 		auto& s = local.state;

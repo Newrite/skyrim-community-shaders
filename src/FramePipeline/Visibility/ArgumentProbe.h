@@ -25,6 +25,7 @@ namespace FramePipeline::Visibility
 		Word effectiveFlags{};
 		Serial planFrame{}, depthEpoch{};
 		Word prepareOrdinal{};
+		SuffixKey suffix;
 	};
 
 	enum class ArgumentPhase : Word { Idle, Pending, Ready, Invalid, Expired, Cancelled, Failed };
@@ -56,6 +57,20 @@ namespace FramePipeline::Visibility
 		void Poll(ID3D11DeviceContext1*, Serial successfulPresent, ArgumentAuthority) noexcept;
 		void Cancel() noexcept;
 		[[nodiscard]] const ArgumentReport& Status() const noexcept { return report_; }
+		[[nodiscard]] bool TracksSuffix(SuffixKey key) const noexcept
+		{
+			return pending_ && report_.phase == ArgumentPhase::Pending && expected_.TracksSuffix(key);
+		}
+		void NoteSuffix(SuffixKey key, Word ordinal, Word index, Word indices) noexcept
+		{
+			if (TracksSuffix(key))
+				expected_.NoteSuffix(key, ordinal, index, indices);
+		}
+		void CloseSuffix(SuffixKey key, bool valid, Word ordinal, Word start, Word total, Word examined) noexcept
+		{
+			if (TracksSuffix(key))
+				expected_.CloseSuffix(key, valid, ordinal, start, total, examined);
+		}
 
 	private:
 		[[nodiscard]] bool Owner(ID3D11DeviceContext1*) const noexcept;

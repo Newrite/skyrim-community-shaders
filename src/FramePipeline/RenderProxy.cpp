@@ -1,6 +1,7 @@
 #include "RenderProxy.h"
 
 #include <algorithm>
+#include <new>
 
 #include <immintrin.h>
 
@@ -78,6 +79,54 @@ namespace FramePipeline
 					return;
 			}
 			++plan.stats.collisions;
+		}
+
+		bool PrepareImage(const ScenePlan& output, std::unique_ptr<PreparedPageImage>& storage, const std::atomic_bool& stop) noexcept
+		{
+			if (!storage) {
+				storage.reset(new (std::nothrow) PreparedPageImage);
+				if (!storage)
+					return false;
+			}
+			auto& image = *storage;
+			std::array<Word, ScenePlan::kBuckets> groups;
+			groups.fill(kMissing);
+			image.groups = 0;
+			image.hasOrigin = false;
+			image.uniformOrigin = true;
+			for (Word i = 0; i < output.size.instances; ++i) {
+				if ((i & 31u) == 0 && stop.load(std::memory_order_relaxed))
+					return false;
+				const auto& row = output.rows[i];
+				image.worlds[i] = row.world;
+				if (row.canRebase) {
+					if (!image.hasOrigin) {
+						image.origin = row.origin;
+						image.hasOrigin = true;
+					} else if (image.origin != row.origin) {
+						image.uniformOrigin = false;
+					}
+				}
+				const auto& slice = row.slice;
+				const auto key = slice.source.serial ^ std::rotl(slice.version, 19);
+				const auto start = static_cast<Word>((key * 0x9E3779B185EBCA87ull) >> 32);
+				Word found = kMissing;
+				for (Word probe = 0; probe < ScenePlan::kProbes; ++probe) {
+					auto& at = groups[(start + probe) & (ScenePlan::kBuckets - 1)];
+					if (at == kMissing) {
+						at = image.groups++;
+						image.representative[at] = i;
+					}
+					if (output.rows[image.representative[at]].slice == slice) {
+						found = at;
+						break;
+					}
+				}
+				if (found == kMissing)
+					return false;
+				image.group[i] = found;
+			}
+			return image.groups != 0;
 		}
 	}
 
@@ -162,6 +211,8 @@ namespace FramePipeline
 		output.materialCount = 0;
 		output.indexedHeads = 0;
 		output.headsEnabled = false;
+		if (output.image)
+			output.image->ready = false;
 		if (stop.load(std::memory_order_relaxed) || !input.stamp.Valid() || input.count > input.rows.size() ||
 		    !input.packetLimits.Valid())
 			return false;
@@ -239,6 +290,13 @@ namespace FramePipeline
 				});
 			output.headsEnabled = true;
 		}
+		if (input.prepareImage && output.size.instances) {
+			const auto ready = PrepareImage(output, output.image, stop);
+			if (output.image)
+				output.image->ready = ready;
+		}
+		if (stop.load(std::memory_order_relaxed))
+			return false;
 		output.stamp = input.stamp;
 		return true;
 	}

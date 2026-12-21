@@ -108,7 +108,7 @@ namespace FramePipeline::Transport
 		uploadedBytes_ = 0;
 		const auto rows = plan.size.instances;
 		const bool native = mode == ResidentMode::NativePosition;
-		if (!ticket || !controls_ || !kernels.select || !live.available || live.available > rows ||
+		if (!ticket || !controls_ || !kernels.select || !live.available || !live.AvailableFor(plan) || live.available > rows ||
 		    !rows || rows > kMaxInstances || !scope.camera.buffer || !atlas.arena ||
 		    atlas.arena != plan.stamp.arena || (!native && (!atlas.residentIndex || !atlas.positions)))
 			return { CommandStatus::Unready };
@@ -158,8 +158,8 @@ namespace FramePipeline::Transport
 		const Controls controls{ rows, static_cast<Word>(native) };
 		c->UpdateSubresource(controls_.Get(), 0, nullptr, &controls, 0, 0);
 		uploadedBytes_ += sizeof(Controls);
-		uploadedBytes_ += Upload(*c, bounds_.Get(), live.bounds.data(), rows);
-		uploadedBytes_ += Upload(*c, worlds_.Get(), live.worlds.data(), rows);
+		uploadedBytes_ += Upload(*c, bounds_.Get(), live.BoundsFor(plan).data(), rows);
+		uploadedBytes_ += Upload(*c, worlds_.Get(), live.WorldsFor(plan).data(), rows);
 		uploadedBytes_ += Upload(*c, instances_.Get(), plan.instances.data(), rows);
 
 		const ComputeBindings choose{ selector,

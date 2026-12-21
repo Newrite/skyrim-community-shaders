@@ -38,6 +38,14 @@ namespace UtilityQueryObserver
 		constexpr std::size_t kFingerprintBytes = 16;
 		constexpr std::array kThreadSlots{ 3u, 4u, 5u, 6u };
 		constexpr std::array kDeviceSlots{ 0u, 1u, 2u, 3u, 5u, 7u, 10u, 12u, 24u, 37u, 40u };
+		// ID3D11Device C vtable, Windows d3d11 19041.5794.
+		constexpr std::array kHiZDeviceSlots{ 8u, 18u };
+		constexpr std::uintptr_t kHiZDeviceTable = 0x1D0D68;
+		constexpr std::array<std::uintptr_t, 2> kHiZDeviceRvas{ 0xE1290, 0xDEA0 };
+		constexpr std::array<std::array<unsigned char, kFingerprintBytes>, 2> kHiZDeviceBytes{ {
+			{ 0x48, 0x83, 0xEC, 0x58, 0x4C, 0x8B, 0xD9, 0x4C, 0x8B, 0xD2, 0x33, 0xC9, 0x4D, 0x85, 0xC0, 0x74 },
+			{ 0x48, 0x8B, 0xC4, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC, 0x30, 0x01, 0x00, 0x00 }
+		} };
 		constexpr std::array kDevice3Slots{ 0u, 1u, 2u, 43u, 50u, 61u };
 		// Native calls on the Utility scratch/submit path. Ordinary CS Map
 		// and Unmap are not part of this guarded mutation surface.
@@ -150,6 +158,7 @@ namespace UtilityQueryObserver
 		std::mutex metadata;
 		Policy policy;
 		FactoryWitness factoryWitness;
+		HiZDeviceReport hizDeviceReport;
 		Endpoints endpoints;
 		std::atomic<ID3D11DeviceContext*> installed{};
 		std::atomic<WaterQuery> waterQuery{};
@@ -261,6 +270,63 @@ namespace UtilityQueryObserver
 				method = target;
 			}
 			return false;
+		}
+
+		bool HiZDeviceImage(HMODULE module) noexcept
+		{
+			using namespace NativeClone19041;
+			const auto base = reinterpret_cast<std::uintptr_t>(module);
+			const auto* header = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + kNtOffset);
+			return SafeRange(header, sizeof(*header), module, false) && header->Signature == IMAGE_NT_SIGNATURE &&
+			       header->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 && header->FileHeader.TimeDateStamp == kTimestamp &&
+			       header->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
+			       header->OptionalHeader.SizeOfImage == kImageBytes && header->OptionalHeader.CheckSum == kChecksum &&
+			       (header->OptionalHeader.ImageBase == kPreferredBase || header->OptionalHeader.ImageBase == base);
+		}
+
+		bool CheckHiZDevice(const Endpoints& proof, const char* stage, std::array<FactoryWitness, 2>& witnesses) noexcept
+		{
+			const auto module = proof.module;
+			const auto base = reinterpret_cast<std::uintptr_t>(module);
+			auto** const table = Table(proof.device);
+			const auto* expectedTable = reinterpret_cast<void**>(base + kHiZDeviceTable);
+			bool ready = true;
+			for (std::size_t i = 0; i < kHiZDeviceSlots.size(); ++i) {
+				const auto slot = kHiZDeviceSlots[i];
+				const auto* expected = reinterpret_cast<const void*>(base + kHiZDeviceRvas[i]);
+				const void* observed = nullptr;
+				const char* reason = nullptr;
+				SpanWitness span;
+				if (!ReadImageSpan(table, (slot + 1) * sizeof(void*), module, span))
+					reason = "deviceTable";
+				else {
+					observed = table[slot];
+					if (table != expectedTable || observed != expected)
+						reason = "slotIdentity";
+					else if (!SafeRange(observed, kHiZDeviceBytes[i].size(), module, true) ||
+					         std::memcmp(observed, kHiZDeviceBytes[i].data(), kHiZDeviceBytes[i].size()))
+						reason = "entryBytes";
+				}
+				if (reason || witnesses[i].slot == UINT_MAX || std::strcmp(witnesses[i].stage, stage) != 0)
+					witnesses[i] = DescribeFactoryEndpoint(stage, reason ? reason : "native", observed ? observed : table,
+					                                       module, slot);
+				ready &= !reason;
+			}
+			return ready;
+		}
+
+		void CaptureHiZDevice(const Endpoints& proof) noexcept
+		{
+			HiZDeviceReport report;
+			if (REL::Module::get().version() == SKSE::RUNTIME_SSE_1_5_97 && HiZDeviceImage(proof.module)) {
+				report.startupCertified = CheckHiZDevice(proof, "factoryReturn", report.methods);
+			} else {
+				for (std::size_t i = 0; i < kHiZDeviceSlots.size(); ++i)
+					report.methods[i] = DescribeFactoryEndpoint("factoryReturn", "unsupportedImage",
+					                                           proof.module, proof.module, kHiZDeviceSlots[i]);
+			}
+			const std::scoped_lock lock(metadata);
+			hizDeviceReport = report;
 		}
 
 		// In the controlled test profile Steam routes only Device::Release through
@@ -826,6 +892,7 @@ namespace UtilityQueryObserver
 		candidate.device = device;
 		candidate.module = module;
 		candidate.factoryProof = factoryProof;
+		CaptureHiZDevice(candidate);
 		auto** observed = Table(context);
 		if (!CaptureContextTable(context, observed, candidate)) {
 			Reject(Denial::ForeignTable);
@@ -1099,6 +1166,10 @@ namespace UtilityQueryObserver
 			else {
 				policy.Indexed(true, true);
 				policy.Claim();
+				if (hizDeviceReport.startupCertified) {
+					hizDeviceReport.rendererCertified = CheckHiZDevice(endpoints, "rendererClaim", hizDeviceReport.methods);
+					hizDeviceReport.ownershipLost = !hizDeviceReport.rendererCertified;
+				}
 				publishWriters = endpoints.writersStaged;
 			}
 		}
@@ -1115,6 +1186,12 @@ namespace UtilityQueryObserver
 	{
 		const std::scoped_lock lock(metadata);
 		return factoryWitness;
+	}
+
+	HiZDeviceReport ReadHiZDevice() noexcept
+	{
+		const std::scoped_lock lock(metadata);
+		return hizDeviceReport;
 	}
 
 	Report Read() noexcept
@@ -1277,6 +1354,20 @@ namespace UtilityQueryObserver
 	bool DrawGuard::AtlasOwnerInputReady() const noexcept
 	{
 		return Check(Capability::OwnerInput);
+	}
+
+	bool DrawGuard::HiZDeviceReady() const noexcept
+	{
+		if (!Check(Capability::Atlas))
+			return false;
+		const std::scoped_lock lock(metadata);
+		if (policy.Read().phase != Phase::Certified || !hizDeviceReport.rendererCertified || hizDeviceReport.ownershipLost)
+			return false;
+		++hizDeviceReport.liveChecks;
+		if (CheckHiZDevice(endpoints, "guardedUse", hizDeviceReport.methods))
+			return true;
+		hizDeviceReport.ownershipLost = true;
+		return false;
 	}
 
 	bool DrawGuard::ReplayReady(IndexedCall expected) const noexcept

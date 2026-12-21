@@ -40,7 +40,11 @@ namespace FramePipeline::Motion
 		MOTION_COUNTER(plannedOwners), MOTION_COUNTER(residentOwners), MOTION_COUNTER(retainedOwners),
 		MOTION_COUNTER(plannedIndices), MOTION_COUNTER(residentIndices), MOTION_COUNTER(retainedIndices),
 		MOTION_COUNTER(packetsChecked), MOTION_COUNTER(focusesCulled), MOTION_COUNTER(referenceDraws),
-		MOTION_COUNTER(confirmedPackets), MOTION_COUNTER(packetIndices)
+		MOTION_COUNTER(confirmedPackets), MOTION_COUNTER(packetIndices),
+		MOTION_COUNTER(suffixReceipts), MOTION_COUNTER(suffixEvents), MOTION_COUNTER(suffixIssued),
+		MOTION_COUNTER(suffixIssuedIndices), MOTION_COUNTER(suffixAmbiguous), MOTION_COUNTER(suffixRepeated),
+		MOTION_COUNTER(suffixOwners), MOTION_COUNTER(suffixIndices),
+		MOTION_COUNTER(suffixZeroedOwners), MOTION_COUNTER(suffixZeroedIndices)
 	};
 #undef MOTION_COUNTER
 	static_assert(counters.size() * sizeof(Serial) == sizeof(Counts));

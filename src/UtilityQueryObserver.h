@@ -34,6 +34,13 @@ namespace UtilityQueryObserver
 		bool systemImage{}, embeddedCertified{}, steamRelease{};
 	};
 	[[nodiscard]] FactoryWitness ReadFactoryWitness() noexcept;
+	struct HiZDeviceReport
+	{
+		std::array<FactoryWitness, 2> methods;
+		std::uint64_t liveChecks{};
+		bool startupCertified{}, rendererCertified{}, ownershipLost{};
+	};
+	[[nodiscard]] HiZDeviceReport ReadHiZDevice() noexcept;
 	[[nodiscard]] Report Read() noexcept;
 	[[nodiscard]] const char* PhaseName(Phase) noexcept;
 	[[nodiscard]] const char* RouteName(Route) noexcept;
@@ -58,6 +65,7 @@ namespace UtilityQueryObserver
 		[[nodiscard]] bool AtlasReady() const noexcept;
 		[[nodiscard]] bool AtlasReady(IndexedCall expected, bool ownerInput) const noexcept;
 		[[nodiscard]] bool AtlasOwnerInputReady() const noexcept;
+		[[nodiscard]] bool HiZDeviceReady() const noexcept;
 		// Native private replay also saves and restores whole/ranged VS bindings.
 		[[nodiscard]] bool ReplayReady(IndexedCall expected) const noexcept;
 		[[nodiscard]] IndexedCall Original() const noexcept;

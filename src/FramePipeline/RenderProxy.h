@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <limits>
+#include <memory>
 #include <type_traits>
 
 namespace FramePipeline
@@ -51,6 +52,7 @@ namespace FramePipeline
 	{
 		Serial frame{}, scene{}, device{}, arena{};
 		[[nodiscard]] bool Valid() const noexcept { return frame && scene && device && arena; }
+		friend bool operator==(const SceneGeneration&, const SceneGeneration&) = default;
 		[[nodiscard]] bool Precedes(const SceneGeneration& current) const noexcept
 		{
 			return Valid() && current.Valid() && frame == current.frame - 1 &&
@@ -75,12 +77,14 @@ namespace FramePipeline
 		SceneGeneration stamp;
 		Word count{}, dropped{};
 		PacketLimits packetLimits;
+		bool prepareImage{};
 		std::array<RenderProxy, kMaxInstances> rows;
 
-		void Begin(SceneGeneration generation, PacketLimits limits = {}) noexcept
+		void Begin(SceneGeneration generation, PacketLimits limits = {}, bool image = false) noexcept
 		{
 			stamp = generation;
 			packetLimits = limits;
+			prepareImage = image;
 			count = dropped = 0;
 		}
 		[[nodiscard]] bool Append(const RenderProxy& proxy) noexcept
@@ -120,6 +124,17 @@ namespace FramePipeline
 		Word invalid{}, capacity{}, singles{}, grouped{}, collisions{};
 	};
 
+	/** CPU-owned exact page data. It holds no renderer state, atlas pins or commands. */
+	struct PreparedPageImage
+	{
+		std::array<World, kMaxInstances> worlds;
+		std::array<Word, kMaxInstances> representative;
+		std::array<Word, kMaxInstances> group;
+		Translation origin{};
+		Word groups{};
+		bool ready{}, hasOrigin{}, uniformOrigin{};
+	};
+
 	/** @brief Prepared in frame order. A packet is a candidate until all of its current owners agree. */
 	struct ScenePlan
 	{
@@ -154,6 +169,14 @@ namespace FramePipeline
 		[[nodiscard]] Word Find(const RenderProxy& current) const noexcept;
 		[[nodiscard]] Word FindPacketHead(const RenderProxy& current) const noexcept;
 		[[nodiscard]] bool Matches(Word index, const RenderProxy& current, const World& uploaded) const noexcept;
+		[[nodiscard]] const PreparedPageImage* PageImage() const noexcept
+		{
+			return image && image->ready ? image.get() : nullptr;
+		}
+
+	private:
+		friend struct PrepareScene;
+		std::unique_ptr<PreparedPageImage> image;
 	};
 
 	/** @brief Pure CPU packet construction for Publication. This functor owns no native or GPU objects. */

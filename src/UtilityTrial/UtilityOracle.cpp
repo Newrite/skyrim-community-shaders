@@ -2,7 +2,10 @@
 #include "FramePipeline/Parity/Command.h"
 #include "FramePipeline/Parity/ProjectedCrop.h"
 
+#include <algorithm>
 #include <array>
+#include <memory>
+#include <new>
 
 namespace utility_oracle
 {
@@ -288,13 +291,48 @@ namespace utility_oracle
 		return false;
 	}
 
+	namespace
+	{
+		[[nodiscard]] bool Exceeded(LARGE_INTEGER start, LARGE_INTEGER frequency, std::uint64_t micros) noexcept
+		{
+			LARGE_INTEGER now{};
+			if (!start.QuadPart || frequency.QuadPart <= 0 || !QueryPerformanceCounter(&now) || now.QuadPart < start.QuadPart)
+				return true;
+			const auto budget = static_cast<std::uint64_t>(frequency.QuadPart) * micros / 1000000u;
+			return static_cast<std::uint64_t>(now.QuadPart - start.QuadPart) >= budget;
+		}
+	}
+
+	void Probe::ReleaseReusableFullTarget() noexcept
+	{
+		if (!encoding && !owner && reusableFull.Requested()) {
+			reusableFull = {};
+			reusableDevice.Reset();
+			candidate = {};
+			native = {};
+		}
+	}
+
 	void Probe::Finish(Phase phase, Reason reason) noexcept
 	{
+		const bool full = report.ticket.fullTarget.Requested();
+		const bool reuse = full && fullGpuReady && (phase == Phase::Verified || phase == Phase::NoCoverage);
+		if (full && report.phase == Phase::AwaitingReadback && !fullGpuReady && event) {
+			retiringFull = std::move(event);
+			retiringOwner = owner;
+		}
 		report.phase = phase;
 		report.reason = reason;
 		event.Reset();
-		candidate = {};
-		native = {};
+		if (reuse) {
+			reusableFull = report.ticket.fullTarget;
+			reusableDevice = device;
+		} else {
+			reusableFull = {};
+			reusableDevice.Reset();
+			candidate = {};
+			native = {};
+		}
 		device.Reset();
 		owner.Reset();
 	}
@@ -306,12 +344,35 @@ namespace utility_oracle
 			return false;
 		report = {};
 		report.ticket = ticket;
+		const bool full = ticket.fullTarget.Requested();
+		const auto pixels = full ? ticket.fullTarget.Pixels() : std::uint64_t{ ticket.side } * ticket.side;
+		fullGpuReady = false;
+		fullNoProgress = 0;
+		if (full && fullUnsealed) {
+			Finish(Phase::Failed, Reason::FramePressure);
+			return false;
+		}
 		if (!ctx || !ticket.token || !ticket.frame || !ticket.sceneEpoch ||
-			!ticket.side || ticket.side > kMaxSide || ticket.cursor >= kCursorCount ||
-			ticket.maxIndices < 3 || ticket.maxIndices > kMaxIndices ||
-			!ticket.minCovered || ticket.minCovered > ticket.side * ticket.side ||
-			!ticket.readbackPresents || ticket.readbackPresents > kMaxPresents) {
+			(full ? !ticket.fullTarget.Valid() : !ticket.side || ticket.side > kMaxSide) ||
+			ticket.cursor >= kCursorCount || ticket.maxIndices < 3 || ticket.maxIndices > kMaxIndices ||
+			!ticket.minCovered || ticket.minCovered > pixels || !ticket.readbackPresents ||
+			ticket.readbackPresents > (full ? FullTarget::kReadbackPresents : kMaxPresents)) {
 			Finish(Phase::Failed, Reason::BadTicket);
+			return false;
+		}
+		if (retiringFull) {
+			BOOL complete{};
+			if (retiringOwner.Get() != ctx || ctx->GetData(retiringFull.Get(), &complete, sizeof(complete),
+				D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK || !complete) {
+				Finish(Phase::Failed, Reason::FramePressure);
+				return false;
+			}
+			retiringFull.Reset();
+			retiringOwner.Reset();
+		}
+		LARGE_INTEGER fullArmStart{};
+		if (full && (!QueryPerformanceFrequency(&fullFrequency) || !QueryPerformanceCounter(&fullArmStart))) {
+			Finish(Phase::Failed, Reason::FramePressure);
 			return false;
 		}
 		ctx->GetDevice(&device);
@@ -321,15 +382,29 @@ namespace utility_oracle
 			return false;
 		}
 
-		const auto allocate = [&](Target& target) {
+		const auto exact = [](ID3D11Texture2D* texture, const D3D11_TEXTURE2D_DESC& expected) noexcept {
+			if (!texture)
+				return false;
+			D3D11_TEXTURE2D_DESC actual{};
+			texture->GetDesc(&actual);
+			return actual.Width == expected.Width && actual.Height == expected.Height &&
+			       actual.MipLevels == expected.MipLevels && actual.ArraySize == expected.ArraySize &&
+			       actual.Format == expected.Format && actual.SampleDesc.Count == expected.SampleDesc.Count &&
+			       actual.SampleDesc.Quality == expected.SampleDesc.Quality && actual.Usage == expected.Usage &&
+			       actual.BindFlags == expected.BindFlags && actual.CPUAccessFlags == expected.CPUAccessFlags &&
+			       actual.MiscFlags == expected.MiscFlags;
+		};
+		const auto allocate = [&](Target& target, const D3D11_SUBRESOURCE_DATA* initial) {
 			D3D11_TEXTURE2D_DESC desc{};
-			desc.Width = desc.Height = ticket.side;
+			desc.Width = full ? ticket.fullTarget.width : ticket.side;
+			desc.Height = full ? ticket.fullTarget.height : ticket.side;
 			desc.MipLevels = desc.ArraySize = 1;
 			desc.Format = DXGI_FORMAT_R24G8_TYPELESS;
 			desc.SampleDesc.Count = 1;
 			desc.Usage = D3D11_USAGE_DEFAULT;
 			desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-			if (FAILED(device->CreateTexture2D(&desc, nullptr, &target.depth)))
+			const auto renderResult = device->CreateTexture2D(&desc, initial, &target.depth);
+			if (FAILED(renderResult) || (initial && (renderResult != S_OK || !exact(target.depth.Get(), desc))))
 				return false;
 			D3D11_DEPTH_STENCIL_VIEW_DESC view{};
 			view.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
@@ -339,11 +414,61 @@ namespace utility_oracle
 			desc.Usage = D3D11_USAGE_STAGING;
 			desc.BindFlags = 0;
 			desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-			return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &target.staging));
+			const auto stagingResult = device->CreateTexture2D(&desc, initial, &target.staging);
+			return SUCCEEDED(stagingResult) && (!initial || (stagingResult == S_OK && exact(target.staging.Get(), desc)));
 		};
-		const D3D11_QUERY_DESC query{ D3D11_QUERY_EVENT, 0 };
-		if (!allocate(native) || !allocate(candidate) || FAILED(device->CreateQuery(&query, &event))) {
+		const bool reuse = full && reusableFull == ticket.fullTarget && reusableDevice.Get() == device.Get();
+		if (!reuse) {
+			native = {};
+			candidate = {};
+		}
+		reusableFull = {};
+		reusableDevice.Reset();
+		// Zero stencil is outside every attempt tag. Initialize both copies
+		// and both render targets before any clear, draw, or CopyResource.
+		static_assert(sizeof(std::uint32_t) == 4 && FullTarget::kMaxSurfaceBytes / 4 <= 20ull * 1024 * 1024);
+		static_assert(TagsForArm(0).native == 1 && TagsForArm(126).native == 127 && TagsForArm(127).candidate == 129);
+		std::unique_ptr<std::uint32_t[]> cold;
+		D3D11_SUBRESOURCE_DATA data{};
+		if (full && !reuse) {
+			const auto count = static_cast<std::size_t>(ticket.fullTarget.Pixels());
+			cold.reset(new (std::nothrow) std::uint32_t[count]{});
+			if (!cold) {
+				Finish(Phase::Failed, Reason::Allocation);
+				return false;
+			}
+			data = { cold.get(), ticket.fullTarget.width * 4u, static_cast<UINT>(count * 4u) };
+		}
+		const auto* initial = cold ? &data : nullptr;
+		if (!reuse && (!allocate(native, initial) || !allocate(candidate, initial))) {
 			Finish(Phase::Failed, Reason::Allocation);
+			return false;
+		}
+		cold.reset();
+
+		if (full) {
+			const std::array textures{ native.depth.Get(), native.staging.Get(), candidate.depth.Get(), candidate.staging.Get() };
+			for (auto it = textures.begin(); it != textures.end(); ++it) {
+				if (!*it || std::find(textures.begin(), it, *it) != it) {
+					Finish(Phase::Failed, Reason::Allocation);
+					return false;
+				}
+			}
+		}
+		const D3D11_QUERY_DESC query{ D3D11_QUERY_EVENT, 0 };
+		if (FAILED(device->CreateQuery(&query, &event))) {
+			Finish(Phase::Failed, Reason::Allocation);
+			return false;
+		}
+		if (full && Exceeded(fullArmStart, fullFrequency, 5000)) {
+			// This cold allocation issued no GPU work. Retain the empty surfaces
+			// for a later headroom-approved attempt instead of allocating them again.
+			reusableFull = ticket.fullTarget;
+			reusableDevice = device;
+			event.Reset();
+			device.Reset();
+			report.phase = Phase::Failed;
+			report.reason = Reason::FramePressure;
 			return false;
 		}
 		owner = ctx;
@@ -365,6 +490,8 @@ namespace utility_oracle
 			return Deny(Reason::Lease);
 		if (!AllowedCount(count, report.ticket.maxIndices))
 			return Deny(Reason::DrawCount);
+		if (report.ticket.fullTarget.Requested())
+			return Deny(Reason::BadTicket);
 		if (!variant || variant == lease.originalShader)
 			return Deny(Reason::ShaderStages);
 		ComPtr<ID3D11Device> variantDevice;
@@ -459,10 +586,19 @@ namespace utility_oracle
 		const auto reject = ReadLive(ctx, lease.originalShader, lease.liveDepth, count, live);
 		if (reject != Reason::None)
 			return Deny(reject);
-		if (!MakeRegion(ToViewport(live.viewport), live.target.Width, live.target.Height,
-			report.ticket.side, report.ticket.cursor, report.region))
+		const auto full = report.ticket.fullTarget;
+		if (full.Requested()) {
+			if (!packet || full != FullTarget::Extent{ live.target.Width, live.target.Height } ||
+				!FullTarget::AdmitViewport(full, ToViewport(live.viewport)) ||
+				!QueryPerformanceCounter(&fullSubmitStart))
+				return Deny(Reason::Crop);
+			report.fullTarget.extent = full;
+			report.region.shifted = ToViewport(live.viewport);
+		} else if (!MakeRegion(ToViewport(live.viewport), live.target.Width, live.target.Height,
+			report.ticket.side, report.ticket.cursor, report.region)) {
 			return Deny(Reason::Crop);
-		if ((single && single->crop) || (packet && packet->crop)) {
+		}
+		if (!full.Requested() && ((single && single->crop) || (packet && packet->crop))) {
 			using FramePipeline::Parity::CullFace;
 			const auto cull = live.cull == D3D11_CULL_FRONT ? CullFace::Front :
 			                  live.cull == D3D11_CULL_BACK ? CullFace::Back : CullFace::None;
@@ -574,9 +710,12 @@ namespace utility_oracle
 			return matching && SameOutput(ctx, live.depth.Get(), live.viewport);
 		};
 		constexpr UINT clear = D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL;
+		if (full.Requested())
+			fullUnsealed = true;
 		ctx->ClearDepthStencilView(native.view.Get(), clear, 1.0f, report.clearTags.native);
 		ctx->ClearDepthStencilView(candidate.view.Get(), clear, 1.0f, report.clearTags.candidate);
-		ctx->RSSetViewports(1, &shifted);
+		if (!full.Requested())
+			ctx->RSSetViewports(1, &shifted);
 		return FinishPair(ctx, RunVerifiedPair(bind, bound, recheck, draw, restore, restored));
 	}
 
@@ -599,15 +738,21 @@ namespace utility_oracle
 		ctx->CopyResource(native.staging.Get(), native.depth.Get());
 		ctx->CopyResource(candidate.staging.Get(), candidate.depth.Get());
 		ctx->End(event.Get());
+		if (report.ticket.fullTarget.Requested())
+			fullUnsealed = false;
 		encoding = false;
 
 		report.phase = Phase::AwaitingReadback;
 		report.reason = Reason::None;
 		report.privateCopies = 2;
+		if (report.ticket.fullTarget.Requested() && Exceeded(fullSubmitStart, fullFrequency, 3000)) {
+			Finish(Phase::Failed, Reason::FramePressure);
+			return false;
+		}
 		return true;
 	}
 
-	void Probe::Poll(ID3D11DeviceContext* ctx, std::uint64_t serial) noexcept
+	void Probe::Poll(ID3D11DeviceContext* ctx, std::uint64_t serial, bool frameHeadroom) noexcept
 	{
 		if (!Owner(ctx) || encoding || serial <= lastPolledPresent)
 			return;
@@ -619,12 +764,30 @@ namespace utility_oracle
 		}
 		if (report.phase != Phase::AwaitingReadback)
 			return;
+		const bool full = report.ticket.fullTarget.Requested();
+		if (full && !frameHeadroom) {
+			Finish(Phase::Failed, Reason::FramePressure);
+			return;
+		}
+		LARGE_INTEGER pollStart{};
+		if (full && !QueryPerformanceCounter(&pollStart)) {
+			Finish(Phase::Failed, Reason::FramePressure);
+			return;
+		}
 		++report.nonblockingPolls;
 		BOOL complete{};
 		const HRESULT ready = ctx->GetData(event.Get(), &complete, sizeof(complete), D3D11_ASYNC_GETDATA_DONOTFLUSH);
-		if (ready == S_FALSE || (ready == S_OK && !complete))
+		fullGpuReady = full && ready == S_OK && complete;
+		if (full && Exceeded(pollStart, fullFrequency, 1500)) {
+			Finish(Phase::Failed, Reason::FramePressure);
 			return;
-		if (FAILED(ready)) {
+		}
+		if (ready == S_FALSE || (ready == S_OK && !complete)) {
+			if (full && elapsed >= FullTarget::kEventPresents)
+				Finish(Phase::Expired, Reason::Deadline);
+			return;
+		}
+		if (ready != S_OK) {
 			Finish(Phase::Failed, Reason::Readback);
 			return;
 		}
@@ -644,10 +807,37 @@ namespace utility_oracle
 				Finish(Phase::Failed, Reason::Readback);
 			return;
 		}
-		const auto verdict = Compare(left.pData, left.RowPitch, right.pData, right.RowPitch,
-			report.ticket.side, report.ticket.minCovered, report.pixels, report.clearTags);
+		Verdict verdict = Verdict::Invalid;
+		bool partial{};
+		if (full) {
+			auto& rectangle = report.fullTarget;
+			const auto before = rectangle.rows;
+			const auto limit = (std::min)(rectangle.extent.height, rectangle.rows + FullTarget::kRowsPerPoll);
+			bool valid = true;
+			while (rectangle.rows < limit && !Exceeded(pollStart, fullFrequency, 350)) {
+				const auto rows = (std::min)(FullTarget::kRowsPerClockCheck, limit - rectangle.rows);
+				if (!FullTarget::CompareRows(rectangle, report.pixels, report.clearTags,
+					left.pData, left.RowPitch, right.pData, right.RowPitch, rows)) {
+					valid = false;
+					break;
+				}
+			}
+			partial = valid && !rectangle.Complete();
+			fullNoProgress = rectangle.rows == before ? fullNoProgress + 1 : 0;
+			if (valid && !partial)
+				verdict = FullTarget::Grade(rectangle, report.pixels, report.ticket.minCovered);
+		} else {
+			verdict = Compare(left.pData, left.RowPitch, right.pData, right.RowPitch,
+				report.ticket.side, report.ticket.minCovered, report.pixels, report.clearTags);
+		}
 		ctx->Unmap(candidate.staging.Get(), 0);
 		ctx->Unmap(native.staging.Get(), 0);
+		if (full && (fullNoProgress >= 3 || Exceeded(pollStart, fullFrequency, 1500))) {
+			Finish(Phase::Failed, Reason::FramePressure);
+			return;
+		}
+		if (partial)
+			return;
 		switch (verdict) {
 		case Verdict::Verified:
 			Finish(Phase::Verified);
@@ -712,6 +902,7 @@ namespace utility_oracle
 		case Reason::RestoreMismatch: return "restore_mismatch";
 		case Reason::Deadline: return "deadline";
 		case Reason::Candidate: return "candidate";
+		case Reason::FramePressure: return "frame_pressure";
 		}
 		return "invalid";
 	}

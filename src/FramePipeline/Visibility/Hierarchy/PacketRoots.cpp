@@ -76,9 +76,11 @@ namespace FramePipeline::Visibility::Hierarchy
 	RootStats BuildPacketRoots(const ScenePlan& plan, const PageUpload& live, std::span<PacketRoot> roots) noexcept
 	{
 		const auto& size = plan.size;
-		if (size.packets > roots.size() || size.packets > size.instances || size.instances > kMaxInstances)
+		if (!live.AvailableFor(plan) || size.packets > roots.size() || size.packets > size.instances || size.instances > kMaxInstances)
 			return {};
 		std::ranges::fill(roots.first(size.packets), PacketRoot{});
+		const auto& bounds = live.BoundsFor(plan);
+		const auto& worlds = live.WorldsFor(plan);
 		RootStats result;
 		for (Word i = 0; i < size.packets; ++i) {
 			const auto& packet = plan.packets[i];
@@ -89,10 +91,10 @@ namespace FramePipeline::Visibility::Hierarchy
 			Word residents{}, indices{};
 			bool valid = true;
 			for (Word k = packet.first; k < packet.first + packet.count; ++k) {
-				const auto& leaf = live.bounds[k];
+				const auto& leaf = bounds[k];
 				if (!leaf.count)
 					continue;
-				if (leaf.count > kMaxMeshIndices || leaf.count % 3 || !box.Add(leaf, live.worlds[k])) {
+				if (leaf.count > kMaxMeshIndices || leaf.count % 3 || !box.Add(leaf, worlds[k])) {
 					valid = false;
 					break;
 				}

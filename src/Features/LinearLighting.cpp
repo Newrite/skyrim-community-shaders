@@ -1,9 +1,11 @@
 #include "LinearLighting.h"
+#include "FramePipeline/Lighting/MaterialProbe.h"
 #include "ExtendedHorizon/WaterNative.h"
 
 #include <DirectXTex.h>
 #include <cmath>
 #include <fstream>
+#include <intrin.h>
 
 #include "../I18n/I18n.h"
 #include "State.h"
@@ -469,6 +471,12 @@ namespace
 				(descriptor & static_cast<uint>(SIE::ShaderCache::LightingShaderFlags::Specular)) &&
 				!(descriptor & static_cast<uint>(SIE::ShaderCache::LightingShaderFlags::TruePbr)))
 				WriteRGB(Group::PerMaterial, 25, ll.SRGBToWorking(material->specularColor) * material->specularColorScale);
+			if (FramePipeline::Lighting::MaterialProbe::ObservingWriter()) {
+				const FramePipeline::Lighting::MaterialProbe::LinearMaterialUnmap origin{
+					_ReturnAddress(), _AddressOfReturnAddress(), context, buffer, subresource };
+				context->Unmap(buffer, subresource);
+				return;
+			}
 			context->Unmap(buffer, subresource);
 		}
 	};

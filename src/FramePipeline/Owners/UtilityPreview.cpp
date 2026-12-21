@@ -4,6 +4,7 @@
 #include "FramePipeline/Sources/StaticSources.h"
 #include "OrdinaryFast.h"
 #include "UtilityIdentity.h"
+#include "UtilityBeforeRelay.h"
 #include "UtilityPassLoop.h"
 #include "UtilityPreviewMath.h"
 #include "UtilityWorldCapture.h"
@@ -112,6 +113,7 @@ namespace FramePipeline::Owners
 		struct Loop
 		{
 			Address stub{}, callback{};
+			bool before{};
 			explicit operator bool() const noexcept { return stub != 0; }
 			bool operator==(const Loop&) const = default;
 		};
@@ -132,8 +134,19 @@ namespace FramePipeline::Owners
 			HintStub code{};
 			if (!Read(site + 6 + displacement, stub) || !Read(stub, code))
 				return {};
-			const Address callback = HintCallback(code, site + StockPassLoop.size());
+			Address callback = HintCallback(code, site + StockPassLoop.size());
 			const auto module = ::GetModuleHandleW(L"SkyrimRenderOptimizations.dll");
+			bool before = false;
+			if (!callback && module) {
+				UtilityBeforeRelay::Code observe{};
+				const auto endpoint = ::GetProcAddress(module, "SRO_OrderedUtilityObserveV1");
+				if (!endpoint || !Read(stub, observe))
+					return {};
+				callback = UtilityBeforeRelay::Match(observe, site + StockPassLoop.size());
+				if (callback != reinterpret_cast<Address>(endpoint))
+					return {};
+				before = true;
+			}
 			MEMORY_BASIC_INFORMATION info{};
 			if (!module || !callback || !::VirtualQuery(reinterpret_cast<const void*>(callback), &info, sizeof(info)) ||
 			    info.AllocationBase != module || info.Type != MEM_IMAGE || info.State != MEM_COMMIT ||
@@ -143,7 +156,7 @@ namespace FramePipeline::Owners
 			if (protection != PAGE_EXECUTE_READ && protection != PAGE_EXECUTE_READWRITE &&
 			    protection != PAGE_EXECUTE_WRITECOPY)
 				return {};
-			return { stub, callback };
+			return { stub, callback, before };
 		}
 
 		struct BatchHeader
@@ -254,6 +267,9 @@ namespace FramePipeline::Owners
 		{
 			Serial serial{}, depth{}, shader{};
 			Word first{}, cursor{}, live{ kMissing }, previous{ kMissing }, flags{}, controls{}, firstPrediction{}, key{};
+			BeforeObserve::Pair before;
+			Word beforeAlpha{}, beforeCursor{}, beforeTail{};
+			bool beforeSettled{};
 			WorldOrigin origin{};
 			Address previousBuffer{}, previousShader{};
 			Serial previousWrite{};
@@ -274,7 +290,7 @@ namespace FramePipeline::Owners
 			Loop loop{};
 			Address sharedTarget{};
 			Word used{};
-			bool live{};
+			bool live{}, beforeEnabled{};
 		};
 		thread_local std::unique_ptr<Frame> frame;
 		thread_local const char* beginStatus{};
@@ -297,6 +313,15 @@ namespace FramePipeline::Owners
 				++counts.sourceMeshOversize;
 			else {
 				++counts.sourceQualifiedMissing;
+				switch (Sources::RecentDrop(geometry.renderer, mesh)) {
+				case Sources::DropMatch::Unseen: ++counts.dropUnseen; break;
+				case Sources::DropMatch::Shared: ++counts.dropShared; break;
+				case Sources::DropMatch::Single: ++counts.dropSingle; break;
+				case Sources::DropMatch::MeshChanged: ++counts.dropMesh; break;
+				case Sources::DropMatch::BuffersChanged: ++counts.dropBuffers; break;
+				case Sources::DropMatch::ReadFailed: ++counts.dropUnavailable; break;
+				case Sources::DropMatch::Off: break;
+				}
 				counts.sourceMissingWithin6144 += mesh.indexCount <= 6144;
 				counts.sourceMissingWithin12288 += mesh.indexCount <= 12288;
 			}
@@ -419,7 +444,8 @@ namespace FramePipeline::Owners
 			bucket = {
 				.serial = nextBucket.fetch_add(1, std::memory_order_relaxed) + 1,
 				.depth = depth, .first = out->used, .cursor = out->used,
-				.flags = flags, .firstPrediction = out->predictions.count, .key = technique, .open = true
+				.flags = flags, .firstPrediction = out->predictions.count, .key = technique,
+				.beforeCursor = out->used, .open = true
 			};
 			Address head{};
 			{
@@ -441,6 +467,8 @@ namespace FramePipeline::Owners
 					++out->counts.unresolved;
 					out->predictions.count = bucket.firstPrediction;
 				}
+				if (out->beforeEnabled)
+					bucket.before.Close(out->counts.before);
 				bucket.open = false;
 			});
 			return original(batch, key, index, opaque, flags);
@@ -504,7 +532,7 @@ namespace FramePipeline::Owners
 		return intact;
 	}
 
-	void BeginFrame(SceneGeneration generation, const Residency::Atlas* atlas) noexcept
+	void BeginFrame(SceneGeneration generation, const Residency::Atlas* atlas, bool observeBefore) noexcept
 	{
 		if (!installed)
 			return;
@@ -541,6 +569,9 @@ namespace FramePipeline::Owners
 		frame->sharedTarget = sharedNow;
 		frame->loop = loopNow;
 		frame->counts = {};
+		frame->beforeEnabled = observeBefore && loopNow.before;
+		if (frame->beforeEnabled)
+			++frame->counts.before.scopes;
 		frame->missingRenderers.fill(0);
 		frame->sourceWideStride = Sources::Read().wideStride;
 		frame->used = 0;
@@ -558,12 +589,112 @@ namespace FramePipeline::Owners
 		if (!TrampolineIntact() || !NativeSites() || PassLoop() != frame->loop ||
 		    CallTarget(kSharedCall) != frame->sharedTarget) {
 			frame->predictions.count = 0;
+			frame->counts.before = {};
 			return { .counts = frame->counts, .status = "provider-changed" };
 		}
 		beginStatus = "closed";
 		if (!frame->counts.buckets)
 			return { &frame->predictions, frame->counts, "no-ordinary-bucket" };
-		return { &frame->predictions, frame->counts, frame->loop.callback ? "observed-sro-hints" : "observed" };
+		return { &frame->predictions, frame->counts, frame->loop.before ? "observed-sro-before" : frame->loop.callback ? "observed-sro-hints" : "observed" };
+	}
+
+	bool BeforeSettled(Word technique, Word alpha, const Candidate& row) noexcept
+	{
+		Word nativeTechnique{}, savedCull{};
+		Address shader{}, material{}, vs{}, ps{};
+		return technique == 0x202B && alpha == 0 &&
+		       Read(image + 0x3283BA4, nativeTechnique) && nativeTechnique == technique &&
+		       Read(image + 0x3283BA8, shader) && shader == row.pass.shader &&
+		       Read(image + 0x3490BB0, material) && material == row.material &&
+		       Read(image + 0x1E10660, savedCull) && savedCull == 0xD &&
+		       Read(image + kNativeVS, vs) && vs && Read(image + kNativePS, ps) && !ps;
+	}
+
+	void ObserveBefore(const RE::BSRenderPass* pass, Word technique, Word alpha, Word flags) noexcept
+	{
+		auto* out = frame.get();
+		if (!out || !out->live || !out->beforeEnabled || !out->bucket.open)
+			return;
+		const PreserveObserverState preserve;
+		auto& bucket = out->bucket;
+		auto& n = out->counts.before;
+		++n.raw;
+		const auto address = reinterpret_cast<Address>(pass);
+		const bool call = !bucket.invalid && !bucket.closedPrefix &&
+		                  UtilityWorldCapture::thread.depthEpoch == bucket.depth &&
+		                  technique == bucket.key && flags == bucket.flags && alpha <= 1;
+		if (bucket.before.Enter(address, call && alpha == bucket.beforeAlpha, n)) {
+			if (bucket.beforeSettled && !BeforeSettled(technique, alpha, out->candidates[bucket.beforeTail])) {
+				++n.settledLostAtSecond;
+				bucket.beforeSettled = false;
+			}
+			return;
+		}
+		if (!call || bucket.live != kMissing) {
+			++n.callMismatch;
+			return;
+		}
+		auto slot = std::max(bucket.cursor, bucket.beforeCursor);
+		while (slot < out->used && out->candidates[slot].address != address)
+			++slot;
+		bucket.beforeCursor = slot;
+		if (slot == out->used) {
+			++n.outsidePrefix;
+			return;
+		}
+		const auto& head = out->candidates[slot];
+		if (!head.pass.successor) {
+			++n.noSuccessor;
+			return;
+		}
+		if (slot + 1 >= out->used || out->candidates[slot + 1].address != head.pass.successor) {
+			++n.outsidePrefix;
+			return;
+		}
+		const auto& tail = out->candidates[slot + 1];
+		if (!head.quiet || !tail.quiet || head.material != tail.material || head.pass.shader != tail.pass.shader) {
+			++n.unquiet;
+			return;
+		}
+		if (!head.source || !tail.source) {
+			++n.missingSource;
+			return;
+		}
+		if (!out->atlas || head.prediction == kMissing || tail.prediction == kMissing) {
+			++n.missingResident;
+			return;
+		}
+		if (n.sampled >= BeforeObserve::kSamplesPerScope) {
+			++n.budgetExhausted;
+			return;
+		}
+		++n.sampled;
+		WorldOrigin origin{};
+		const auto unchanged = [&](const Candidate& row) noexcept {
+			Pass live{};
+			Geometry geometry{};
+			Address material{};
+			if (!Read(row.address, live) || live != row.pass ||
+			    !ReadGeometry(live.geometry, geometry) || geometry != row.geometry ||
+			    !Read(live.property + 0x78, material) || material != row.material)
+				return false;
+			const auto source = Sources::Acquire(reinterpret_cast<const void*>(geometry.renderer));
+			const auto slice = out->atlas->Lookup(row.source);
+			return source && source->id == row.source && source->mesh == row.geometry.mesh &&
+			       slice && *slice == out->predictions.rows[row.prediction].slice;
+		};
+		if (!Read(image + kOrigin, origin) || origin != bucket.origin || PreviewControls() != bucket.controls ||
+		    !UtilityIdentity::Ready() || UtilityIdentity::Generation() != bucket.shader || !unchanged(head) || !unchanged(tail)) {
+			++n.changedBefore;
+			return;
+		}
+		bucket.beforeAlpha = alpha;
+		bucket.beforeTail = slot + 1;
+		bucket.beforeSettled = BeforeSettled(technique, alpha, head);
+		n.settledReady += bucket.beforeSettled;
+		bucket.before.Start(head.address, tail.address, n);
+		n.alphaOnReady += alpha != 0;
+		n.key202BReady += technique == 0x202B;
 	}
 
 	void Setup(const RE::BSShader* shader, const RE::BSRenderPass* pass,
@@ -596,6 +727,8 @@ namespace FramePipeline::Owners
 			return;
 		}
 		bucket.live = slot;
+		if (out->beforeEnabled)
+			bucket.before.Setup(address, out->counts.before);
 		Geometry geometry{};
 		Word technique{};
 		WorldOrigin origin{};
@@ -640,6 +773,17 @@ namespace FramePipeline::Owners
 		    reinterpret_cast<Address>(returnPC) != image + kRestoreReturn) {
 			bucket.invalid = true;
 			return;
+		}
+		if (out->beforeEnabled) {
+			const auto joined = out->counts.before.joined;
+			const auto iaJoined = out->counts.before.iaOnlyJoined;
+			bucket.before.Restored(reinterpret_cast<Address>(pass), out->counts.before);
+			if (out->counts.before.joined != joined) {
+				out->counts.before.alphaOffJoined += bucket.beforeAlpha == 0;
+				out->counts.before.key202BJoined += bucket.key == 0x202B;
+				out->counts.before.settledJoined += bucket.beforeSettled;
+				out->counts.before.settledIaOnlyJoined += bucket.beforeSettled && iaJoined != out->counts.before.iaOnlyJoined;
+			}
 		}
 		bucket.live = kMissing;
 	}
@@ -727,9 +871,18 @@ namespace FramePipeline::Owners
 			bucket.previousLayout = layout;
 			bucket.previousLayoutKnown = knownLayout;
 		}
+		if (out->beforeEnabled && bucket.before)
+			bucket.before.Draw(row.address, proxy.ordinal, exact && row.exactEarlyProxy && row.quietAtSetup,
+				row.iaOnlyDirty, out->counts.before);
 		bucket.previous = exact ? bucket.live : kMissing;
 		if (ownerOrdinal)
 			*ownerOrdinal = bucket.live - bucket.first + 1;
 		return bucket.serial;
 	}
+}
+
+extern "C" __declspec(dllexport) void CS_ObserveOrderedUtilityV1(
+	const RE::BSRenderPass* pass, std::uint32_t technique, std::uint32_t alpha, std::uint32_t flags) noexcept
+{
+	FramePipeline::Owners::ObserveBefore(pass, technique, alpha, flags);
 }

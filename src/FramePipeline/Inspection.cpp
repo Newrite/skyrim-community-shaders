@@ -14,7 +14,7 @@ namespace FramePipeline::Detail
 			binding.vs.Get() };
 	}
 
-	void Authority::InspectArguments(Word flags) noexcept
+	void Authority::InspectArguments(Word flags, const Visibility::ViewStamp& stamp) noexcept
 	{
 		using namespace Visibility;
 		if (!trial.Settings().readback || !trial.resources->arguments || trial.Settings().mode != Mode::Prepare)
@@ -30,9 +30,15 @@ namespace FramePipeline::Detail
 		const auto path = trial.Settings().path;
 		const auto mode = path == Path::Tagged ? ArgumentMode::Compact :
 		                  path == Path::Native ? ArgumentMode::NativePosition : ArgumentMode::ResidentPosition;
+		const SuffixKey suffix = trial.Settings().hizSuffix && (flags & HierarchicalDepth) ?
+		    SuffixKey{ trial.Settings().id, trial.scene.frame, trial.reader.OutputData().stamp.frame,
+		               trial.depthEpoch, trial.ticket.serial, trial.ordinal } : SuffixKey{};
+		ComPtr<ID3D11RasterizerState> raster;
+		if (suffix.token)
+			record.context->RSGetState(raster.GetAddressOf());
 		const PreparedArgs args{ buffer, mode, &trial.reader.OutputData(), trial.upload.get(), index, trial.ticket,
 			trial.scene.frame, trial.serial, trial.Settings().id, flags,
-			trial.reader.OutputData().stamp.frame, trial.depthEpoch, trial.ordinal };
+			trial.reader.OutputData().stamp.frame, trial.depthEpoch, trial.ordinal, suffix };
 		const ArgumentAuthority authority{
 			[](void* data, ID3D11DeviceContext1* c) noexcept {
 				const auto& proof = *static_cast<const Authority*>(data);
@@ -44,6 +50,8 @@ namespace FramePipeline::Detail
 		if (queued) {
 			++totals.argumentCopies;
 			trial.pendingArguments = true;
+			if (suffix.token && probe.TracksSuffix(suffix))
+				trial.suffixCut = { suffix, stamp.viewport, camera, binding.depth, std::move(raster) };
 			trial.pendingHierarchyArguments = flags && trial.page &&
 				trial.page->SelectedHierarchy().mode != Hierarchy::Mode::Off;
 		} else {
@@ -103,5 +111,18 @@ namespace FramePipeline::Detail
 		totals.retainedIndices += batch.retainedIndices;
 		totals.packetsChecked += batch.checkedPackets;
 		totals.focusesCulled += batch.focusResident && !batch.focusRetained;
+		const auto& suffix = batch.suffix;
+		if (suffix.sealed) {
+			++totals.suffixReceipts;
+			totals.suffixEvents += suffix.events;
+			totals.suffixIssued += suffix.issued;
+			totals.suffixIssuedIndices += suffix.issuedIndices;
+			totals.suffixAmbiguous += suffix.ambiguousCalls;
+			totals.suffixRepeated += suffix.repeatedCalls;
+			totals.suffixOwners += suffix.uniqueOwners;
+			totals.suffixIndices += suffix.uniqueIndices;
+			totals.suffixZeroedOwners += suffix.zeroedOwners;
+			totals.suffixZeroedIndices += suffix.zeroedIndices;
+		}
 	}
 }

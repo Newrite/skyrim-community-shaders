@@ -1,6 +1,7 @@
 #pragma once
 
 #include "UtilityOraclePolicy.h"
+#include "FullTarget.h"
 
 #include <d3d11_3.h>
 #include <wrl/client.h>
@@ -24,7 +25,7 @@ namespace utility_oracle
 		None, BadTicket, Device, Allocation, FrameOrEpoch,
 		Lease, DrawCount, Geometry, ShaderStages, WorldView, Predication, StreamOutput,
 		OutputTargets, LiveDepth, DepthState, RasterState, Crop, Readback,
-		BindingMismatch, RestoreRecovered, RestoreMismatch, Deadline, Candidate
+		BindingMismatch, RestoreRecovered, RestoreMismatch, Deadline, Candidate, FramePressure
 	};
 
 	struct Ticket
@@ -38,6 +39,7 @@ namespace utility_oracle
 		UINT maxIndices{ 12288 };
 		UINT minCovered{ 8 };
 		UINT readbackPresents{ 12 };
+		FullTarget::Extent fullTarget;
 	};
 
 	using NativeIndexed = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, INT);
@@ -69,6 +71,7 @@ namespace utility_oracle
 		Region region{};
 		ClearTags clearTags{};
 		Comparison pixels{};
+		FullTarget::Report fullTarget;
 	};
 
 	class Probe
@@ -92,7 +95,8 @@ namespace utility_oracle
 
 		// Call on each real successful main Present with a monotonically increasing
 		// serial. Reject TEST, foreign, or failed Presents at the integration point.
-		void Poll(ID3D11DeviceContext*, std::uint64_t successfulPresentSerial) noexcept;
+		void Poll(ID3D11DeviceContext*, std::uint64_t successfulPresentSerial, bool frameHeadroom = true) noexcept;
+		void ReleaseReusableFullTarget() noexcept;
 		void Cancel() noexcept;
 		[[nodiscard]] const Report& Status() const noexcept { return report; }
 
@@ -119,6 +123,13 @@ namespace utility_oracle
 		std::uint64_t lastPolledPresent{};
 		std::uint64_t armSerial{};
 		bool encoding{};
+		FullTarget::Extent reusableFull;
+		Microsoft::WRL::ComPtr<ID3D11Device> reusableDevice;
+		Microsoft::WRL::ComPtr<ID3D11Query> retiringFull;
+		Microsoft::WRL::ComPtr<ID3D11DeviceContext> retiringOwner;
+		LARGE_INTEGER fullFrequency{}, fullSubmitStart{};
+		std::uint32_t fullNoProgress{};
+		bool fullGpuReady{}, fullUnsealed{};
 	};
 
 	const char* Name(Phase) noexcept;

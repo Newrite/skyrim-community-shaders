@@ -331,8 +331,8 @@ namespace globals
 				Subresource, MapType, MapFlags, hr, pMappedResource, world.Complete());
 			if (hr == S_OK) {
 				if (pMappedResource && pMappedResource->pData)
-					FramePipeline::Lighting::MaterialProbe::Mapped(_ReturnAddress(), This, pResource,
-						Subresource, MapType, MapFlags, pMappedResource->pData);
+					FramePipeline::Lighting::MaterialProbe::Mapped(_ReturnAddress(), _AddressOfReturnAddress(), This, pResource,
+						Subresource, MapType, MapFlags, pMappedResource, pMappedResource->pData);
 				if (*globals::game::perFrame.get() == pResource)
 					globals::game::mappedFrameBuffer = pMappedResource;
 			}
@@ -359,8 +359,11 @@ namespace globals
 			if (*globals::game::perFrame.get() == pResource && globals::game::mappedFrameBuffer) {
 				CacheFramebuffer();
 			}
-			FramePipeline::Lighting::MaterialProbe::Unmapping(This, pResource, Subresource);
+			const auto material = FramePipeline::Lighting::MaterialProbe::Unmapping(_ReturnAddress(),
+				_AddressOfReturnAddress(), This, pResource, Subresource);
 			func(This, pResource, Subresource);
+			if (material.serial)
+				FramePipeline::Lighting::MaterialProbe::Unmapped(material);
 			UtilityFrame::AfterUnmap(frame, This, pResource);
 			UtilityWorldCapture::UnmapResult(_ReturnAddress(), _AddressOfReturnAddress(), This, pResource,
 				Subresource, world.Complete());

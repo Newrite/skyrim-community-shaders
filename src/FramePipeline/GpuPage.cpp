@@ -184,7 +184,7 @@ namespace FramePipeline
 		selectedHierarchy = {};
 		uploadedBytes = 0;
 		const auto& size = plan.size;
-		if (!live.available || !ticket || !controls.data || !atlas.indices || !atlas.positions ||
+		if (!live.available || !live.AvailableFor(plan) || !ticket || !controls.data || !atlas.indices || !atlas.positions ||
 		    atlas.arena != plan.stamp.arena || !size.instances || size.instances > kMaxInstances ||
 		    !size.packets || size.packets > size.instances || !size.chunks || size.chunks > kMaxChunks ||
 		    !size.indices || size.indices > kMaxIndices || !scope.camera.buffer)
@@ -204,10 +204,10 @@ namespace FramePipeline
 
 		c->UpdateSubresource(controls.data.Get(), 0, nullptr, &size, 0, 0);
 		uploadedBytes = sizeof(Parameters) + sizeof(Visibility::Constants);
-		uploadedBytes += Upload(c, bounds.data.Get(), live.bounds, size.instances);
+		uploadedBytes += Upload(c, bounds.data.Get(), live.BoundsFor(plan), size.instances);
 		uploadedBytes += Upload(c, ranges.data.Get(), plan.packets, size.packets);
 		if (!rootsOnly) {
-			uploadedBytes += Upload(c, worlds.data.Get(), live.worlds, size.instances);
+			uploadedBytes += Upload(c, worlds.data.Get(), live.WorldsFor(plan), size.instances);
 			uploadedBytes += Upload(c, instances.data.Get(), plan.instances, size.instances);
 			uploadedBytes += Upload(c, chunks.data.Get(), plan.chunks, size.chunks);
 		}

@@ -14,6 +14,8 @@
 #include "UtilityTrial/Bindings.h"
 #include "UtilityQueryObserver.h"
 
+#include <optional>
+
 namespace FramePipeline::Detail
 {
 	using Exchange = Publication<SceneSnapshot, ScenePlan, PrepareScene>;
@@ -30,10 +32,25 @@ namespace FramePipeline::Detail
 		Serial readbacks{}, culledPackets{}, residentPackets{}, retainedPackets{};
 	};
 
+	struct PageCpuReport
+	{
+		Serial sliceChecks{}, reusedChecks{}, borrowedPages{}, borrowedRows{};
+		bool enabled{};
+	};
+
+	struct SetupSieveReport
+	{
+		Serial skippedSetups{}, matchedNative{}, budgetCandidates{}, budgetSlots{};
+		bool enabled{};
+	};
+
 	struct Report
 	{
 		Options options;
 		Counts totals;
+		SetupSieveReport setupSieve;
+		PageCpuReport pageCpu;
+		UtilityTrial::BindingReuseReport bindingReuse;
 		SceneGeneration stamp;
 		Exchange::Statistics jobs;
 		Timeline::Counters retirement;
@@ -42,13 +59,14 @@ namespace FramePipeline::Detail
 		Parity::Report parity;
 		Visibility::ArgumentReport arguments;
 		Owners::PreviewCounts preview;
+		Owners::BeforeObserve::Counts before;
 		PacketStatistics packet;
 		const char* owners{ "idle" };
 		const char* reason{ "idle" };
 		Serial proof{}, tickHz{};
 		Word verified{}, next{}, visibilityStatus{}, pyramidReason{};
 		std::array<Serial, static_cast<std::size_t>(UtilityTrial::Result::Count)> binding{};
-		std::array<Serial, static_cast<std::size_t>(Parity::Reason::Candidate) + 1> rejected{};
+		std::array<Serial, static_cast<std::size_t>(Parity::Reason::FramePressure) + 1> rejected{};
 		std::array<Serial, static_cast<std::size_t>(CommandStatus::LostAfterIssue) + 1> commands{};
 		HierarchyReport roots;
 	};
@@ -87,6 +105,24 @@ namespace FramePipeline::Detail
 		[[nodiscard]] bool Initialize(const Options&, ID3D11DeviceContext*, Serial deviceEpoch);
 	};
 
+	struct SuffixDraw
+	{
+		Record record;
+		Binding binding;
+		Sources::Snapshot source;
+		Sources::DrawWitness witness;
+		Word ordinal{}, index{};
+	};
+
+	struct SuffixCut
+	{
+		Visibility::SuffixKey key;
+		Visibility::Viewport viewport;
+		Serial camera{};
+		ComPtr<ID3D11DepthStencilView> depth;
+		ComPtr<ID3D11RasterizerState> raster;
+	};
+
 	struct Trial
 	{
 		/** A single render owner drives all non-atomic fields. */
@@ -97,10 +133,13 @@ namespace FramePipeline::Detail
 		Exchange::WriteLease writer;
 		Exchange::ReadLease reader;
 		Timeline::Ticket ticket;
+		UtilityTrial::BindingWidths bindingWidths;
 		Parity::Probe oracle;
 		PacketBridge packetBridge;
+		utility_oracle::FullTarget::Cadence fullTargetCadence;
 		Proof pending;
 		std::array<Proof, kMaxProofs> proofs{};
+		SetupBufferFilter setupFilter;
 		Word proofCount{};
 		// Owner-thread only. One-based chains keep zero initialization empty.
 		std::array<Word, 256> proofHeads{};
@@ -109,10 +148,12 @@ namespace FramePipeline::Detail
 		{
 			return static_cast<Word>(source.serial & 255u);
 		}
-		[[nodiscard]] bool HasSourceProof(Sources::SourceId source) const noexcept;
+		[[nodiscard]] const Proof* FindSourceProof(Sources::SourceId source) const noexcept;
 		Options certified;
 		SceneGeneration scene;
 		Scan scan;
+		SuffixCut suffixCut;
+		std::optional<SuffixDraw> suffixDraw;
 		GpuPage* page{};
 		Transport::ResidentPage* alternative{};
 		Serial depthEpoch{}, selectedCamera{}, serial{}, paritySeek{};
@@ -133,7 +174,8 @@ namespace FramePipeline::Detail
 		bool pendingHierarchyArguments{};
 		void Finish(Serial frame, bool healthy);
 		void Reset() noexcept;
-		[[nodiscard]] bool Process(const Record*, ID3D11DeviceContext*, OriginalDraw, bool exclusive);
+		[[nodiscard]] bool Process(const Record*, ID3D11DeviceContext*, OriginalDraw, bool exclusive, Word& suffix, Word setupNegative);
+		[[nodiscard]] bool ForwardSuffix(Word ordinal, ID3D11DeviceContext*, OriginalDraw, UINT, UINT, INT) noexcept;
 		[[nodiscard]] bool HasProof(const Binding&, const Slice&) const noexcept;
 	};
 
@@ -158,7 +200,7 @@ namespace FramePipeline::Detail
 		[[nodiscard]] bool RepairLease() const noexcept;
 		[[nodiscard]] bool ForwardAfterRepair(const char* recovered, const char* failed) noexcept;
 		[[nodiscard]] Hoist::PageOption HoistInput() const noexcept;
-		void InspectArguments(Word flags) noexcept;
+		void InspectArguments(Word flags, const Visibility::ViewStamp&) noexcept;
 		[[nodiscard]] CommandResult Draw() noexcept;
 		[[nodiscard]] bool Prepare(const RenderProxy& current);
 		[[nodiscard]] bool Verify(const RenderProxy& current);

@@ -2,8 +2,54 @@
 #include "Lifecycle.h"
 #include "Shaders/Bytecode.h"
 
+#include <filesystem>
+
 namespace FramePipeline::Detail
 {
+	namespace
+	{
+		bool SetupSieveRequested() noexcept
+		{
+			static const bool requested = []() noexcept {
+				try {
+					std::error_code error;
+					return std::filesystem::is_regular_file(
+						"Data/SKSE/Plugins/CommunityShaders/FramePipelinePilotSetupSieve.enable", error);
+				} catch (...) {
+					return false;
+				}
+			}();
+			return requested;
+		}
+
+		bool WorkerImageRequested() noexcept
+		{
+			static const bool requested = []() noexcept {
+				try {
+					std::error_code error;
+					return std::filesystem::is_regular_file(
+						"Data/SKSE/Plugins/CommunityShaders/FramePipelineWorkerPageImage.enable", error);
+				} catch (...) {
+					return false;
+				}
+			}();
+			return requested;
+		}
+
+		bool BindingReuseRequested() noexcept
+		{
+			static const bool requested = []() noexcept {
+				try {
+					std::error_code error;
+					return std::filesystem::is_regular_file(
+						"Data/SKSE/Plugins/CommunityShaders/FramePipelineUtilityBindingReuse.enable", error);
+				} catch (...) {
+					return false;
+				}
+			}();
+			return requested;
+		}
+	}
 	bool Resources::Initialize(const Options& options, ID3D11DeviceContext* ctx, Serial deviceEpoch)
 	{
 		if (!ctx || !deviceEpoch || ctx != globals::d3d::context ||
@@ -13,7 +59,8 @@ namespace FramePipeline::Detail
 		if (!device || device.Get() != globals::d3d::device)
 			return false;
 		Guard owner(context.Get());
-		if (!owner.Safe() || !owner.AtlasReady())
+		const bool hiz = options.visibility == Cull::HiZ;
+		if (!owner.Safe() || !owner.AtlasReady() || (hiz && !owner.HiZDeviceReady()))
 			return false;
 		Residency::Limits limits;
 		limits.indexStorage = options.packing == Packing::Typed ? Residency::IndexStorage::Typed16 :
@@ -22,7 +69,7 @@ namespace FramePipeline::Detail
 		limits.maxMeshIndices = options.indexLimit;
 		limits.backgroundPreparation = options.background;
 		if (!atlas.Initialize(device.Get(), context.Get(), deviceEpoch, limits) ||
-		    !pool.Initialize(device.Get(), context.Get(), true) || !owner.AtlasReady())
+		    !pool.Initialize(device.Get(), context.Get(), true) || !owner.AtlasReady() || (hiz && !owner.HiZDeviceReady()))
 			return false;
 		config = options;
 		epoch = deviceEpoch;
@@ -46,12 +93,12 @@ namespace FramePipeline::Detail
 		certified = {};
 	}
 
-	bool Trial::HasSourceProof(Sources::SourceId source) const noexcept
+	const Proof* Trial::FindSourceProof(Sources::SourceId source) const noexcept
 	{
 		for (auto n = proofHeads[ProofSlot(source)]; n; n = proofNext[n - 1])
 			if (proofs[n - 1].slice.source == source)
-				return true;
-		return false;
+				return &proofs[n - 1];
+		return nullptr;
 	}
 
 	bool Trial::HasProof(const Binding& binding, const Slice& candidate) const noexcept
@@ -84,6 +131,8 @@ namespace FramePipeline::Detail
 			DiscardProofs();
 		output = {};
 		output.options = options;
+		output.pageCpu.enabled = options.CanDispatch() && WorkerImageRequested();
+		output.bindingReuse.enabled = options.UsesGpu() && BindingReuseRequested();
 		output.reason = "starting";
 		LARGE_INTEGER frequency{};
 		QueryPerformanceFrequency(&frequency);
@@ -91,6 +140,19 @@ namespace FramePipeline::Detail
 		if (pilot) {
 			output.proof = certified.id;
 			output.verified = proofCount;
+			if (options.prefilter && options.visibility == Cull::None && !options.UsesPreview() && SetupSieveRequested()) {
+				setupFilter = {};
+				output.setupSieve.enabled = true;
+				for (Word i = 0; i < proofCount; ++i) {
+					const auto& retained = proofs[i].original;
+					if (!retained.vertex || !retained.index) {
+						output.setupSieve.enabled = false;
+						break;
+					}
+					setupFilter.Add(reinterpret_cast<std::uintptr_t>(retained.vertex.Get()),
+						reinterpret_cast<std::uintptr_t>(retained.index.Get()));
+				}
+			}
 		}
 
 		owner = GetCurrentThreadId();
@@ -98,6 +160,20 @@ namespace FramePipeline::Detail
 			if (!Lifecycle::ClaimOwner()) {
 				output.reason = "shutdownOwner";
 				return false;
+			}
+			const bool hiz = options.visibility == Cull::HiZ;
+			if (hiz) {
+				auto* ctx = globals::d3d::context;
+				ComPtr<ID3D11DeviceContext1> native;
+				if (!ctx || FAILED(ctx->QueryInterface(IID_PPV_ARGS(native.GetAddressOf()))) || native.Get() != ctx) {
+					output.reason = "hizDeviceOwnership";
+					return false;
+				}
+				Guard guard(native.Get());
+				if (!guard.HiZDeviceReady()) {
+					output.reason = "hizDeviceOwnership";
+					return false;
+				}
 			}
 			const auto sources = Sources::Read();
 			if (!sources.epoch) {
@@ -112,7 +188,8 @@ namespace FramePipeline::Detail
 				output.reason = "cameraUnqualified";
 				return false;
 			}
-			if (resources && (!resources->config.SameResources(options) || resources->epoch != sources.epoch)) {
+			if (resources && (!resources->config.SameResources(options) || resources->epoch != sources.epoch ||
+			                  (resources->config.visibility == Cull::HiZ) != hiz)) {
 				// Never replace resources while a previous command may still consume them.
 				if (!resources->pool.Collect(resources->atlas, frame) || !resources->pool.Schedule().Drained()) {
 					output.reason = "waitingForRetirement";
@@ -125,7 +202,8 @@ namespace FramePipeline::Detail
 			if (!resources) {
 				auto candidate = std::make_unique<Resources>();
 				if (!candidate->Initialize(options, globals::d3d::context, sources.epoch)) {
-					output.reason = "resourceInitialization";
+					output.reason = hiz && UtilityQueryObserver::ReadHiZDevice().ownershipLost ?
+					                    "hizDeviceOwnership" : "resourceInitialization";
 					return false;
 				}
 				resources = std::move(candidate);
@@ -143,11 +221,12 @@ namespace FramePipeline::Detail
 			}
 			if (options.path != Path::Tagged && !resources->resident.select) {
 				Guard guard(resources->context.Get());
-				if (!guard.AtlasOwnerInputReady() ||
+				if (!guard.AtlasOwnerInputReady() || (hiz && !guard.HiZDeviceReady()) ||
 				    !resources->resident.Initialize(resources->device.Get(), {
 				        Shaders::SelectOwners, Shaders::NativePosition, Shaders::ResidentPosition }) ||
-				    !guard.AtlasOwnerInputReady()) {
-					output.reason = "ownerInputInitialization";
+				    !guard.AtlasOwnerInputReady() || (hiz && !guard.HiZDeviceReady())) {
+					output.reason = hiz && UtilityQueryObserver::ReadHiZDevice().ownershipLost ?
+					                    "hizDeviceOwnership" : "ownerInputInitialization";
 					return false;
 				}
 			}
@@ -255,12 +334,12 @@ namespace FramePipeline::Detail
 			}
 			writer = worker->BeginWrite(scene.frame);
 			if (writer)
-				writer.InputData().Begin(scene, Settings().packet ? kPrivatePacket : PacketLimits{});
+				writer.InputData().Begin(scene, Settings().packet ? kPrivatePacket : PacketLimits{}, output.pageCpu.enabled);
 			else
 				++output.totals.busy;
 		}
 		if (Settings().UsesPreview())
-			Owners::BeginFrame(scene, Settings().UsesGpu() ? &resources->atlas : nullptr);
+			Owners::BeginFrame(scene, Settings().UsesGpu() ? &resources->atlas : nullptr, Settings().mode == Mode::Warm);
 		depthEpoch = epoch;
 		capturing = true;
 	}
@@ -283,14 +362,24 @@ namespace FramePipeline::Detail
 		if (!capturing || owner != GetCurrentThreadId())
 			return;
 		const bool valid = epoch == depthEpoch && UtilityWorldCapture::thread.depthEpoch == depthEpoch && Active() && !busy;
+		if (suffixCut.key.token) {
+			resources->arguments->CloseSuffix(suffixCut.key, valid, ordinal, scan.start, scan.total, scan.examined);
+			suffixCut = {};
+		}
+		if (suffixDraw)
+			suffixDraw.reset();
 		if (valid && Settings().visibility == Cull::HiZ && !attempted)
 			++output.totals.hizNoAttemptScopes;
 		capturing = false;
+		if (output.bindingReuse.enabled)
+			bindingWidths.Reset();
 		packetBridge.Reset();
 		const auto preview = Settings().UsesPreview() ? Owners::EndFrame() :
 		                                                Owners::PreviewReport{ .status = "single-owner" };
 		output.owners = preview.status;
 		output.preview = preview.counts;
+		if (valid && !failed)
+			output.before += preview.counts.before;
 		output.totals.earlySlots += preview.counts.slots;
 		output.totals.confirmed += preview.counts.confirmed;
 		output.totals.earlyWorld += preview.counts.exactWorld;
@@ -331,6 +420,14 @@ namespace FramePipeline::Detail
 			return;
 		auto* context = resources->context.Get();
 		const auto& last = output.parity.ticket;
+		const bool full = last.fullTarget.Requested();
+		if (full && !fullTargetCadence.Headroom()) {
+			++output.packet.fullPressureDenied;
+			oracle.Cancel();
+			output.parity = oracle.Status();
+			Abort("packetFullTargetFramePressure");
+			return;
+		}
 		const auto query = UtilityQueryObserver::Read();
 		if (query.phase == UtilityQueryObserver::Phase::Certified && query.activeQueries &&
 		    frame - last.lastSuccessfulPresent <= last.readbackPresents) {
@@ -342,7 +439,7 @@ namespace FramePipeline::Detail
 			Abort("readbackAuthority");
 			return;
 		}
-		oracle.Poll(context, frame);
+		oracle.Poll(context, frame, !full || fullTargetCadence.Headroom());
 		output.parity = oracle.Status();
 		if (!guard.AtlasReady() || !UtilityFrame::Stable(context)) {
 			Abort("readbackAuthorityLost");
@@ -355,21 +452,31 @@ namespace FramePipeline::Detail
 		output.totals.changedPixels += result.pixels.nativeCovered;
 		output.totals.differentPixels += result.pixels.depthMismatches;
 		if (Settings().packet) {
-			const bool countsMatch = output.packet.pendingOwners >= 2 &&
+			const bool fullMatch = full ? result.fullTarget.Complete() &&
+			                                   result.fullTarget.extent == output.packet.pendingFull &&
+			                                   result.fullTarget.extent == result.ticket.fullTarget :
+			                                   !output.packet.pendingFull.Requested();
+			const bool countsMatch = fullMatch && output.packet.pendingOwners >= 2 &&
 			                         result.privateNativeDraws == output.packet.pendingOwners &&
 			                         result.privateCandidateDraws == 1 &&
 			                         result.submittedIndices == output.packet.pendingIndices;
 			if (result.phase == Parity::Phase::Verified && countsMatch && result.ticket.token == Settings().id &&
 			    result.pixels.nativeCovered >= result.ticket.minCovered && !result.pixels.depthMismatches &&
 			    !result.pixels.coverageMismatches && !result.pixels.stencilMismatches && !result.pixels.stencilChanged) {
+				output.packet.fullVerified += full;
 				++output.totals.confirmedPackets;
 				output.totals.packetIndices += output.packet.pendingIndices;
 				++output.totals.passed;
 			} else if (result.phase == Parity::Phase::NoCoverage && countsMatch && result.ticket.token == Settings().id) {
+				output.packet.fullNoCoverage += full;
+				output.packet.fullZeroCoverage += full && !result.pixels.nativeCovered;
 				++output.totals.noCoverage;
 			} else {
-				Abort("packetDepthMismatchOrReadback");
+				const bool pressure = full && result.reason == Parity::Reason::FramePressure;
+				output.packet.fullPressureDenied += pressure;
+				Abort(pressure ? "packetFullTargetFramePressure" : "packetDepthMismatchOrReadback");
 			}
+			output.packet.pendingFull = {};
 			output.packet.pendingOwners = output.packet.pendingIndices = 0;
 			return;
 		}
@@ -398,6 +505,11 @@ namespace FramePipeline::Detail
 	{
 		if (!started)
 			return;
+		if (Settings().packet && PacketFullTargetRequested()) {
+			LARGE_INTEGER sample{};
+			const bool timed = healthy && QueryPerformanceCounter(&sample) && sample.QuadPart > 0;
+			fullTargetCadence.Observe(frame, timed ? static_cast<Serial>(sample.QuadPart) : 0, output.tickHz);
+		}
 		if (capturing || busy || ticket)
 			Abort("missingBoundary");
 		if (!healthy || scene.scene != generation.load(std::memory_order_acquire)) {
@@ -440,13 +552,20 @@ namespace FramePipeline::Detail
 
 	void Trial::Reset() noexcept
 	{
+		if (output.bindingReuse.enabled)
+			bindingWidths.Reset();
 		packetBridge.Reset();
+		fullTargetCadence = {};
+		output.packet.pendingFull = {};
 		output.packet.pendingOwners = output.packet.pendingIndices = 0;
+		suffixDraw.reset();
+		suffixCut = {};
 		if (resources && resources->arguments)
 			resources->arguments->Cancel();
 		pendingArguments = false;
 		if (pendingParity)
 			oracle.Cancel();
+		oracle.ReleaseReusableFullTarget();
 		pending = {};
 		writer.Cancel();
 		reader.Reset();

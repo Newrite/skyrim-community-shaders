@@ -27,6 +27,8 @@ namespace FramePipeline
 
 	/** @brief True only after the actual game command or loss of safe native state. */
 	[[nodiscard]] bool Indexed(const UtilityWorldCapture::Pending* capture, ID3D11DeviceContext* context,
-		OriginalDraw original, bool exclusive) noexcept;
+		OriginalDraw original, bool exclusive, std::uint32_t& suffix, std::uint32_t setupNegative = 0) noexcept;
+	/** @brief Forward the unchanged native call under the suffix witness, or let the caller forward it. */
+	[[nodiscard]] bool ForwardSuffix(std::uint32_t ordinal, ID3D11DeviceContext*, OriginalDraw, UINT, UINT, INT) noexcept;
 	[[nodiscard]] nlohmann::json Control(const nlohmann::json& args);
 }

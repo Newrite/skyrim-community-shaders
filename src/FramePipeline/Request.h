@@ -52,7 +52,7 @@ namespace FramePipeline::Detail
 	[[nodiscard]] inline std::optional<Options> Parse(const Json& args) noexcept
 	{
 		static constexpr std::array allowed{ "action", "mode", "path", "packing", "visibility", "seal", "hierarchy",
-			"frames", "indexLimit", "scans", "cursor", "proof", "async", "readback", "hoist", "packet", "preview", "prefilter", "hizMinOrdinal" };
+			"frames", "indexLimit", "scans", "cursor", "proof", "async", "readback", "hoist", "packet", "preview", "prefilter", "hizMinOrdinal", "hizSuffix" };
 		if (!args.is_object() || !args.contains("mode"))
 			return {};
 		for (auto it = args.begin(); it != args.end(); ++it)
@@ -66,7 +66,7 @@ namespace FramePipeline::Detail
 		    !Choice(args, "seal", options.seal, kSeal) || !Field(args, "frames", options.frames) ||
 		    !Field(args, "indexLimit", options.indexLimit) || !Field(args, "scans", options.scans) ||
 		    !Field(args, "cursor", options.cursor) || !Field(args, "proof", options.proof) ||
-		    !Field(args, "hizMinOrdinal", options.hizMinOrdinal) ||
+		    !Field(args, "hizMinOrdinal", options.hizMinOrdinal) || !Field(args, "hizSuffix", options.hizSuffix) ||
 		    !Field(args, "async", options.background) || !Field(args, "readback", options.readback) ||
 		    !Field(args, "hoist", options.hoist) || !Field(args, "packet", options.packet) ||
 		    !Field(args, "preview", options.preview) || !Field(args, "prefilter", options.prefilter) ||

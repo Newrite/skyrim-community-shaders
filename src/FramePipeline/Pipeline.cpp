@@ -243,6 +243,12 @@ namespace FramePipeline
 			return;
 		try {
 			trial->OpenDepth(epoch);
+			auto& world = UtilityWorldCapture::thread;
+			if (trial->output.setupSieve.enabled && trial->capturing && trial->depthEpoch == epoch &&
+			    !UtilityWorldCapture::reach.nesting) {
+				world.skippedSetups = 0;
+				world.setupFilter = &trial->setupFilter;
+			}
 		} catch (...) {
 			trial->Abort("openDepthException");
 		}
@@ -250,17 +256,24 @@ namespace FramePipeline
 
 	void EndDepth(Serial epoch) noexcept
 	{
-		if (Requested() && Owner() && trial && trial->started)
+		if (Requested() && Owner() && trial && trial->started) {
+			auto& world = UtilityWorldCapture::thread;
+			if (trial->output.setupSieve.enabled) {
+				trial->output.setupSieve.skippedSetups += std::exchange(world.skippedSetups, 0u);
+				world.setupFilter = nullptr;
+				world.setupNegative = world.setupNative = 0;
+			}
 			trial->CloseDepth(epoch);
+		}
 	}
 
 	bool Indexed(const UtilityWorldCapture::Pending* capture, ID3D11DeviceContext* context,
-		OriginalDraw original, bool exclusive) noexcept
+		OriginalDraw original, bool exclusive, std::uint32_t& suffix, std::uint32_t setupNegative) noexcept
 	{
 		if (!Owner() || !trial || !trial->capturing)
 			return false;
 		try {
-			const auto consumed = trial->Process(capture, context, original, exclusive);
+			const auto consumed = trial->Process(capture, context, original, exclusive, suffix, setupNegative);
 			if (!consumed && capture)
 				++trial->output.totals.original;
 			return consumed;
@@ -269,5 +282,11 @@ namespace FramePipeline
 			// Issuing functions are noexcept and restore their bindings before returning.
 			return trial->privateState;
 		}
+	}
+
+	bool ForwardSuffix(std::uint32_t ordinal, ID3D11DeviceContext* ctx, OriginalDraw original,
+		UINT count, UINT first, INT base) noexcept
+	{
+		return Owner() && trial && trial->ForwardSuffix(ordinal, ctx, original, count, first, base);
 	}
 }

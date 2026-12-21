@@ -62,6 +62,30 @@ namespace FramePipeline::Visibility
 			       (desc.BindFlags & (a_target ? D3D11_BIND_DEPTH_STENCIL : D3D11_BIND_SHADER_RESOURCE));
 		}
 
+		bool MatchesPrivateTexture(ID3D11Device* a_device, ID3D11Texture2D* a_texture,
+			const D3D11_TEXTURE2D_DESC& a_expected) noexcept
+		{
+			if (!SameDevice(a_texture, a_device))
+				return false;
+			D3D11_TEXTURE2D_DESC actual{};
+			a_texture->GetDesc(&actual);
+			return actual.Width == a_expected.Width && actual.Height == a_expected.Height &&
+			       actual.MipLevels == a_expected.MipLevels && actual.ArraySize == a_expected.ArraySize &&
+			       actual.Format == a_expected.Format && actual.SampleDesc.Count == a_expected.SampleDesc.Count &&
+			       actual.SampleDesc.Quality == a_expected.SampleDesc.Quality && actual.Usage == a_expected.Usage &&
+			       actual.BindFlags == a_expected.BindFlags && actual.CPUAccessFlags == a_expected.CPUAccessFlags &&
+			       actual.MiscFlags == a_expected.MiscFlags;
+		}
+
+		bool UsesPrivateTexture(ID3D11Device* a_device, ID3D11View* a_view, ID3D11Texture2D* a_texture) noexcept
+		{
+			if (!SameDevice(a_view, a_device))
+				return false;
+			Ref<ID3D11Resource> resource;
+			a_view->GetResource(resource.GetAddressOf());
+			return resource.Get() == a_texture;
+		}
+
 		bool CreateRead(ID3D11Device* a_device, ID3D11Texture2D* a_texture, DXGI_FORMAT a_format,
 			Word a_mip, Word a_mips, ID3D11ShaderResourceView** a_result) noexcept
 		{
@@ -69,7 +93,13 @@ namespace FramePipeline::Visibility
 			desc.Format = a_format;
 			desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
 			desc.Texture2D = { a_mip, a_mips };
-			return a_device->CreateShaderResourceView(a_texture, &desc, a_result) == S_OK && *a_result;
+			if (a_device->CreateShaderResourceView(a_texture, &desc, a_result) != S_OK ||
+			    !UsesPrivateTexture(a_device, *a_result, a_texture))
+				return false;
+			D3D11_SHADER_RESOURCE_VIEW_DESC actual{};
+			(*a_result)->GetDesc(&actual);
+			return actual.Format == a_format && actual.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D &&
+			       actual.Texture2D.MostDetailedMip == a_mip && actual.Texture2D.MipLevels == a_mips;
 		}
 
 		template <class T, std::size_t N>
@@ -331,7 +361,8 @@ namespace FramePipeline::Visibility
 			desc.MipLevels = 1;
 			desc.Format = family.texture;
 			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-			if (device_->CreateTexture2D(&desc, nullptr, next.copy.GetAddressOf()) != S_OK || !next.copy ||
+			if (device_->CreateTexture2D(&desc, nullptr, next.copy.GetAddressOf()) != S_OK ||
+			    !MatchesPrivateTexture(device_.Get(), next.copy.Get(), desc) ||
 				!CreateRead(device_.Get(), next.copy.Get(), family.sampled, 0, 1, next.copyRead.GetAddressOf()))
 				return false;
 			Util::SetResourceName(next.copy.Get(), "UtilityVisibility::Physical Depth Copy");
@@ -342,7 +373,9 @@ namespace FramePipeline::Visibility
 		desc.MipLevels = shape.mipCount;
 		desc.Format = DXGI_FORMAT_R32_FLOAT;
 		desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-		if (device_->CreateTexture2D(&desc, nullptr, next.texture.GetAddressOf()) != S_OK || !next.texture ||
+		if (device_->CreateTexture2D(&desc, nullptr, next.texture.GetAddressOf()) != S_OK ||
+		    !MatchesPrivateTexture(device_.Get(), next.texture.Get(), desc) ||
+		    (next.copy && next.texture.Get() == next.copy.Get()) ||
 			!CreateRead(device_.Get(), next.texture.Get(), desc.Format, 0, shape.mipCount, next.read.GetAddressOf()))
 			return false;
 		Util::SetResourceName(next.texture.Get(), "UtilityVisibility::Farthest Pyramid");
@@ -353,7 +386,12 @@ namespace FramePipeline::Visibility
 			view.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
 			view.Texture2D.MipSlice = i;
 			if (!CreateRead(device_.Get(), next.texture.Get(), desc.Format, i, 1, next.mipRead[i].GetAddressOf()) ||
-				device_->CreateUnorderedAccessView(next.texture.Get(), &view, next.mipWrite[i].GetAddressOf()) != S_OK || !next.mipWrite[i])
+				device_->CreateUnorderedAccessView(next.texture.Get(), &view, next.mipWrite[i].GetAddressOf()) != S_OK ||
+				!UsesPrivateTexture(device_.Get(), next.mipWrite[i].Get(), next.texture.Get()))
+				return false;
+			D3D11_UNORDERED_ACCESS_VIEW_DESC actual{};
+			next.mipWrite[i]->GetDesc(&actual);
+			if (actual.ViewDimension != view.ViewDimension || actual.Format != view.Format || actual.Texture2D.MipSlice != i)
 				return false;
 			Util::SetResourceName(next.mipRead[i].Get(), "UtilityVisibility::Pyramid Mip %u SRV", i);
 			Util::SetResourceName(next.mipWrite[i].Get(), "UtilityVisibility::Pyramid Mip %u UAV", i);
@@ -408,7 +446,8 @@ namespace FramePipeline::Visibility
 				return { {}, BuildStatus::MissingSource };
 		} else {
 			source = resources_.copyRead.Get();
-			if (!source)
+			if (!source || !resources_.copy || nativeDepth.Get() == resources_.copy.Get() ||
+			    nativeDepth.Get() == resources_.texture.Get())
 				return { {}, BuildStatus::MissingSource };
 		}
 

@@ -21,21 +21,23 @@ namespace FramePipeline::Visibility
 	}
 
 	bool ArgumentPolicy::Capture(const ScenePlan& plan, const PageUpload& upload, ArgumentMode mode,
-		Word focusOwner, Word effectiveFlags) noexcept
+		Word focusOwner, Word effectiveFlags, SuffixKey suffix) noexcept
 	{
 		owners_ = packetCount_ = 0;
+		suffix_.Reset();
 		const auto& size = plan.size;
 		if (mode != ArgumentMode::Compact && mode != ArgumentMode::NativePosition && mode != ArgumentMode::ResidentPosition)
 			return false;
-		if (!size.instances || size.instances > kMaxInstances || focusOwner >= size.instances ||
-			!upload.bounds[focusOwner].count || (effectiveFlags & ~(Side | HierarchicalDepth)) ||
+		if (!upload.AvailableFor(plan) || !size.instances || size.instances > kMaxInstances || focusOwner >= size.instances ||
+			!upload.BoundsFor(plan)[focusOwner].count || (effectiveFlags & ~(Side | HierarchicalDepth)) ||
 			!size.indices || size.indices > kMaxIndices)
 			return false;
 
+		const auto& liveBounds = upload.BoundsFor(plan);
 		Word resident{}, plannedIndices{};
 		for (Word i = 0; i < size.instances; ++i) {
 			const auto& expected = plan.bounds[i];
-			const auto& live = upload.bounds[i];
+			const auto& live = liveBounds[i];
 			if (!expected.count || expected.count % 3 || expected.count > kMaxMeshIndices ||
 				expected.count > size.indices - plannedIndices ||
 				(live.count && (live.count != expected.count || live.first != expected.first)) || (!live.count && live.first))
@@ -73,6 +75,15 @@ namespace FramePipeline::Visibility
 		focus_ = focusOwner;
 		flags_ = effectiveFlags;
 		mode_ = mode;
+		if (mode == ArgumentMode::Compact && (effectiveFlags & HierarchicalDepth) && suffix_.Begin(suffix, owners_)) {
+			for (Word i = 0; i < owners_; ++i) {
+				const auto representative = plan.Find(plan.rows[i]);
+				if (representative != i) {
+					suffix_.Ambiguous(i);
+					suffix_.Ambiguous(representative);
+				}
+			}
+		}
 		return true;
 	}
 
@@ -87,6 +98,7 @@ namespace FramePipeline::Visibility
 		if (!owners_ || bytes.size() < ArgumentBytes())
 			return false;
 		ArgumentTotals observed;
+		observed.suffix = suffix_.StartResult();
 		observed.plannedOwners = owners_;
 		observed.focusOwner = focus_;
 		observed.focusPlanned = rows_[focus_].plannedCount;
@@ -98,6 +110,8 @@ namespace FramePipeline::Visibility
 			observed.residentIndices += row.liveCount;
 			observed.retainedOwners += retained != 0;
 			observed.retainedIndices += retained;
+			if (observed.suffix.sealed)
+				suffix_.RowResult(observed.suffix, i, row.liveCount, retained);
 			if (focus_ == i)
 				observed.focusRetained = retained;
 		};
